@@ -4,9 +4,11 @@
 //! [`Command`]s always produces the same sequence of [`Event`]s. Prices and
 //! quantities are integer ticks and lots; floating point never enters the book.
 //!
-//! The baseline book keeps one `BTreeMap<Price, Level>` per side, each level a
-//! FIFO queue with a cached aggregate quantity, and an order-id index for O(log n)
-//! cancel lookup. Matching follows strict price-time priority.
+//! Two books implement the [`Book`] trait with identical, strict price-time
+//! priority semantics: [`BaselineBook`] (a `BTreeMap` of `VecDeque` levels, the
+//! readable reference) and [`DenseBook`] (a dense tick-indexed level array with
+//! cached best prices, a slab of intrusively linked order nodes and an FxHash id
+//! index). [`OrderBook`] is the runtime default, currently [`DenseBook`].
 //!
 //! [`runtime`] runs the book on a dedicated thread behind SPSC rings with a
 //! sequencer; [`replay`] and [`codec`] provide seeded command streams, a stable
@@ -19,10 +21,13 @@ pub mod replay;
 pub mod runtime;
 pub mod types;
 
-pub use book::{Depth, InvariantViolation, LevelView, Limits, OrderBook, OrderView};
+pub use book::{
+    BaselineBook, Book, DenseBook, DenseConfig, Depth, InvariantViolation, LevelView, Limits,
+    OrderBook, OrderView,
+};
 pub use messages::{CancelReason, Command, Event, RejectReason};
 pub use runtime::{
-    spawn, CommandSender, Engine, EngineConfig, EngineExit, EngineThread, EventReceiver, SendError,
-    SeqEvent, Sequencer,
+    spawn, spawn_with, CommandSender, Engine, EngineConfig, EngineExit, EngineThread,
+    EventReceiver, SendError, SeqEvent, Sequencer,
 };
 pub use types::{OrderId, OrderKind, Price, Qty, Side};

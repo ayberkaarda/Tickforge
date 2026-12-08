@@ -1,15 +1,13 @@
-//! Single-symbol limit order book with a price-time priority matcher.
+//! Baseline order book: the readable reference implementation.
 //!
-//! Baseline layout: one `BTreeMap<Price, Level>` per side, each [`Level`] a FIFO
+//! Layout: one `BTreeMap<Price, Level>` per side, each [`Level`] a FIFO
 //! `VecDeque` with a cached aggregate quantity, and a `HashMap` index from order id
 //! to its (side, price) location. The index is only ever used for lookups, so its
 //! iteration order never reaches the output.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fmt;
 
-use serde::{Deserialize, Serialize};
-
+use super::{reject, Depth, InvariantViolation, LevelView, Limits, OrderView};
 use crate::messages::{CancelReason, Command, Event, RejectReason};
 use crate::types::{OrderId, OrderKind, Price, Qty, Side};
 
@@ -55,74 +53,16 @@ struct Location {
     price: Price,
 }
 
-/// Aggregate view of one price level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct LevelView {
-    pub price: Price,
-    pub qty: Qty,
-    pub orders: usize,
-}
-
-/// Top-of-book levels per side, best price first.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Depth {
-    pub bids: Vec<LevelView>,
-    pub asks: Vec<LevelView>,
-}
-
-/// A live resting order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct OrderView {
-    pub id: OrderId,
-    pub side: Side,
-    pub price: Price,
-    pub qty: Qty,
-}
-
-/// Description of a broken book invariant.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvariantViolation(pub String);
-
-impl fmt::Display for InvariantViolation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for InvariantViolation {}
-
-/// Input bounds enforced on every `NewOrder` and `Amend`.
-///
-/// Orders outside these bounds are rejected before they touch the book. Level
-/// totals are additionally guarded with checked arithmetic, so even permissive
-/// limits cannot make an aggregate quantity wrap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Limits {
-    /// Largest accepted order quantity, in lots.
-    pub max_qty: Qty,
-    /// Largest accepted limit price, in ticks.
-    pub max_price: Price,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            max_qty: Qty(1_000_000_000_000),
-            max_price: Price(1_000_000_000_000),
-        }
-    }
-}
-
-/// Single-symbol order book and matching engine.
+/// Baseline single-symbol order book (`BTreeMap` levels, `VecDeque` queues).
 #[derive(Debug, Default)]
-pub struct OrderBook {
+pub struct BaselineBook {
     bids: BTreeMap<Price, Level>,
     asks: BTreeMap<Price, Level>,
     index: HashMap<OrderId, Location>,
     limits: Limits,
 }
 
-impl OrderBook {
+impl BaselineBook {
     /// An empty book with [`Limits::default`].
     #[must_use]
     pub fn new() -> Self {
@@ -148,7 +88,7 @@ impl OrderBook {
     ///
     /// Pure and deterministic: no clock, no randomness, and output order depends
     /// only on the command sequence. In debug builds every call ends with
-    /// [`OrderBook::check_invariants`].
+    /// [`BaselineBook::check_invariants`].
     pub fn process(&mut self, cmd: Command, out: &mut Vec<Event>) {
         match cmd {
             Command::NewOrder {
@@ -450,17 +390,7 @@ impl OrderBook {
 
     /// Validate a quantity and an optional limit price against [`Limits`].
     fn check_input(&self, qty: Qty, price: Option<Price>) -> Result<(), RejectReason> {
-        if !qty.is_positive() {
-            return Err(RejectReason::NonPositiveQty);
-        }
-        if qty > self.limits.max_qty {
-            return Err(RejectReason::QtyTooLarge);
-        }
-        match price {
-            Some(p) if p.0 <= 0 => Err(RejectReason::NonPositivePrice),
-            Some(p) if p > self.limits.max_price => Err(RejectReason::PriceOutOfRange),
-            _ => Ok(()),
-        }
+        self.limits.check(qty, price)
     }
 
     /// Ensure the level at `price` can absorb `adding` after `leaving` is taken
@@ -609,16 +539,12 @@ fn level_view((price, level): (&Price, &Level)) -> LevelView {
     }
 }
 
-fn reject(id: OrderId, reason: RejectReason, out: &mut Vec<Event>) {
-    out.push(Event::Rejected { id, reason });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn book_with_bid() -> OrderBook {
-        let mut book = OrderBook::new();
+    fn book_with_bid() -> BaselineBook {
+        let mut book = BaselineBook::new();
         let mut out = Vec::new();
         book.process(
             Command::NewOrder {
@@ -635,7 +561,7 @@ mod tests {
     #[test]
     fn invariant_checker_accepts_valid_book() {
         assert_eq!(book_with_bid().check_invariants(), Ok(()));
-        assert_eq!(OrderBook::new().check_invariants(), Ok(()));
+        assert_eq!(BaselineBook::new().check_invariants(), Ok(()));
     }
 
     #[test]
@@ -647,7 +573,7 @@ mod tests {
 
     #[test]
     fn invariant_checker_detects_empty_level() {
-        let mut book = OrderBook::new();
+        let mut book = BaselineBook::new();
         book.asks.insert(Price(101), Level::default());
         assert!(book.check_invariants().is_err());
     }
