@@ -1,0 +1,728 @@
+//! The bridge: the one thread that talks to the engine.
+//!
+//! The engine's rings are single-producer/single-consumer, so every connection
+//! funnels its validated requests into one bounded queue that only the bridge
+//! reads. The bridge owns both ends of the engine, which keeps all
+//! gateway-side order state single-threaded and free of locks:
+//!
+//! - assigns engine [`OrderId`]s and records who owns each live order;
+//! - checks ownership of cancels/amends before they reach the engine, and caps
+//!   live orders per owner;
+//! - cancels every live order of an owner that goes away (socket closed, REST
+//!   session expired);
+//! - turns engine events into execution reports and routes them to their owner;
+//! - applies `BookDelta`/`Trade` events to the market-data mirror and feed;
+//! - records the round-trip latency of every command.
+//!
+//! Engine sequence numbers are predictable: the bridge is the only sender and
+//! the engine numbers commands 1, 2, 3, ... in arrival order, so the n-th
+//! command the bridge sends has seq n. Every command yields at least one event
+//! and all events of seq n precede those of seq n+1, so seeing seq m on the
+//! outbound ring completes every command below m. The last command is complete
+//! once the inbound ring is empty and the outbound ring has been drained after
+//! that: the engine publishes its consumer index only after it has handled (and
+//! published every event of) the whole batch it popped.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use engine::{
+    CancelReason, Command, CommandSender, EngineThread, Event, EventReceiver, OrderId, OrderKind,
+    RejectReason, SendError, SeqEvent, Side,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{GatewayConfig, Request};
+use crate::md::{MarketData, MdUpdate};
+use crate::protocol::{ExecReport, Reason, ReportKind};
+use crate::stats::Stats;
+
+/// A connected WebSocket client that receives execution reports.
+///
+/// Reports go through an unbounded channel so a burst (a sweep filling
+/// hundreds of this client's orders) never disconnects a client that is
+/// reading. Growth is bounded by the stall rule: past `soft` unsent reports, a
+/// session that has not completed a socket write for `grace` is killed, and
+/// past `64 * soft` it is killed regardless.
+#[derive(Debug)]
+pub(crate) struct Session {
+    pub id: u64,
+    tx: mpsc::UnboundedSender<ExecReport>,
+    pending: AtomicUsize,
+    last_progress: Mutex<Instant>,
+    soft: usize,
+    grace: Duration,
+    /// Cancelled when the session must be closed (1008).
+    pub kill: CancellationToken,
+}
+
+impl Session {
+    pub(crate) fn new(
+        id: u64,
+        soft: usize,
+        grace: Duration,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<ExecReport>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = Arc::new(Self {
+            id,
+            tx,
+            pending: AtomicUsize::new(0),
+            last_progress: Mutex::new(Instant::now()),
+            soft: soft.max(1),
+            grace,
+            kill: CancellationToken::new(),
+        });
+        (session, rx)
+    }
+
+    /// The socket task took one report off the channel.
+    pub(crate) fn taken(&self) {
+        self.pending.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// The socket task completed a write.
+    pub(crate) fn progressed(&self) {
+        *self
+            .last_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    /// Too many unsent reports and no write progress for the grace period.
+    pub(crate) fn stalled(&self) -> bool {
+        self.pending.load(Ordering::Acquire) > self.soft
+            && self
+                .last_progress
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .elapsed()
+                > self.grace
+    }
+
+    fn push(&self, report: ExecReport) {
+        // Count first: the socket task may take the report (and decrement)
+        // before `send` returns.
+        let n = self.pending.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.tx.send(report).is_err() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            return; // socket task gone
+        }
+        if n > self.soft.saturating_mul(64) || self.stalled() {
+            if !self.kill.is_cancelled() {
+                tracing::warn!(
+                    session = self.id,
+                    pending = n,
+                    "session not draining reports"
+                );
+            }
+            self.kill.cancel();
+        }
+    }
+}
+
+/// Who owns an order and receives its reports.
+#[derive(Debug, Clone)]
+pub(crate) struct Owner {
+    /// Unique per WebSocket session or REST session.
+    pub id: u64,
+    /// `None` for REST: reports outside a REST request's own response are not
+    /// delivered anywhere.
+    pub session: Option<Arc<Session>>,
+}
+
+pub(crate) type RestReply = oneshot::Sender<Vec<ExecReport>>;
+
+/// A validated request on its way to the bridge.
+#[derive(Debug)]
+pub(crate) struct Submission {
+    pub request: Request,
+    pub owner: Owner,
+    /// t0: when the gateway accepted the request.
+    pub t0: Instant,
+    /// For REST: receives every report the command produced about its order.
+    pub reply: Option<RestReply>,
+}
+
+#[derive(Debug)]
+pub(crate) enum BridgeMsg {
+    Submit(Submission),
+    /// The owner is gone: cancel all its live orders.
+    OwnerClosed(u64),
+    Shutdown,
+}
+
+#[derive(Debug)]
+struct OrderInfo {
+    owner: Owner,
+    client_order_id: u64,
+    side: Side,
+    price: Option<i64>,
+    leaves: i64,
+}
+
+#[derive(Debug)]
+struct InFlight {
+    seq: u64,
+    t0: Instant,
+    /// When the latest event of this command arrived at the bridge.
+    t1: Option<Instant>,
+    owner: Owner,
+    is_new: bool,
+    order_id: u64,
+    client_order_id: u64,
+    reply: Option<RestReply>,
+    reports: Vec<ExecReport>,
+}
+
+/// Starts the engine and the bridge thread. Returns the bridge's inbox.
+pub(crate) fn start(
+    config: &GatewayConfig,
+    md: Arc<MarketData>,
+    stats: Arc<Stats>,
+) -> io::Result<(mpsc::Sender<BridgeMsg>, JoinHandle<()>)> {
+    let (sender, events, engine) = engine::spawn(config.engine)?;
+    let (tx, inbox) = mpsc::channel(config.command_queue.max(1));
+    let bridge = Bridge {
+        sender: Some(sender),
+        events,
+        engine: Some(engine),
+        inbox,
+        md,
+        stats,
+        max_open_orders: config.max_open_orders,
+        next_order_id: 1,
+        next_engine_seq: 1,
+        orders: HashMap::new(),
+        by_owner: HashMap::new(),
+        in_flight: VecDeque::new(),
+        backlog: VecDeque::new(),
+        scratch: Vec::with_capacity(BATCH),
+        md_buf: Vec::with_capacity(BATCH),
+        samples: Vec::with_capacity(BATCH),
+    };
+    let handle = thread::Builder::new()
+        .name("tickforge-bridge".into())
+        .spawn(move || bridge.run())?;
+    Ok((tx, handle))
+}
+
+const BATCH: usize = 1024;
+
+struct Bridge {
+    sender: Option<CommandSender>,
+    events: EventReceiver,
+    engine: Option<EngineThread>,
+    inbox: mpsc::Receiver<BridgeMsg>,
+    md: Arc<MarketData>,
+    stats: Arc<Stats>,
+    max_open_orders: usize,
+    next_order_id: u64,
+    next_engine_seq: u64,
+    orders: HashMap<u64, OrderInfo>,
+    /// Live order ids per owner id.
+    by_owner: HashMap<u64, HashSet<u64>>,
+    in_flight: VecDeque<InFlight>,
+    /// Commands not yet accepted by a full inbound ring, in order. Input is
+    /// not read while this is non-empty.
+    backlog: VecDeque<(Command, InFlight)>,
+    scratch: Vec<SeqEvent>,
+    md_buf: Vec<(u64, MdUpdate)>,
+    samples: Vec<Duration>,
+}
+
+/// Spin, then yield, then short sleeps while waiting for the engine. The yield
+/// phase is long because sleeps are coarse on some platforms (about 1 ms on
+/// Windows) and an in-flight command normally completes within microseconds.
+struct Idle(u32);
+
+impl Idle {
+    fn snooze(&mut self) {
+        match self.0 {
+            0..=6 => (0..1u32 << self.0).for_each(|_| std::hint::spin_loop()),
+            7..=1_000 => thread::yield_now(),
+            _ => thread::sleep(Duration::from_micros(50)),
+        }
+        self.0 = self.0.saturating_add(1);
+    }
+}
+
+/// Delivers a report that is the whole answer to a request.
+fn reply_now(owner: &Owner, reply: Option<RestReply>, report: ExecReport) {
+    if let Some(reply) = reply {
+        let _ = reply.send(vec![report]);
+    } else if let Some(s) = &owner.session {
+        s.push(report);
+    }
+}
+
+const fn engine_reason(reason: RejectReason) -> Reason {
+    match reason {
+        RejectReason::DuplicateId => Reason::DuplicateId,
+        RejectReason::UnknownId => Reason::UnknownOrder,
+        RejectReason::NonPositiveQty => Reason::InvalidQty,
+        RejectReason::NonPositivePrice => Reason::InvalidPrice,
+        RejectReason::QtyTooLarge => Reason::QtyTooLarge,
+        RejectReason::PriceOutOfRange => Reason::PriceOutOfRange,
+    }
+}
+
+impl Bridge {
+    fn sender(&mut self) -> &mut CommandSender {
+        self.sender.as_mut().expect("sender lives until shutdown")
+    }
+
+    fn run(mut self) {
+        let mut idle = Idle(0);
+        let mut stopping = false;
+        loop {
+            let mut progressed = self.retry_backlog();
+
+            if !stopping {
+                let mut taken = 0;
+                while self.backlog.is_empty() && taken < BATCH {
+                    match self.inbox.try_recv() {
+                        Ok(BridgeMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                            stopping = true;
+                            break;
+                        }
+                        Ok(msg) => self.handle(msg),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                    }
+                    taken += 1;
+                }
+                progressed |= taken > 0;
+            }
+
+            progressed |= self.drain() > 0;
+
+            // Completion of the last commands (see the module docs for why
+            // this order of checks is sound).
+            if !self.in_flight.is_empty() && self.backlog.is_empty() && self.sender().queued() == 0
+            {
+                if self.drain() == 0 {
+                    while let Some(done) = self.in_flight.pop_front() {
+                        self.finish(done);
+                    }
+                }
+                progressed = true;
+            }
+            self.flush_samples();
+
+            if progressed {
+                idle = Idle(0);
+                continue;
+            }
+            if self.in_flight.is_empty() && self.backlog.is_empty() {
+                if stopping {
+                    break;
+                }
+                // Nothing outstanding: no engine event can arrive until we
+                // send a command, so block on the inbox.
+                match self.inbox.blocking_recv() {
+                    Some(BridgeMsg::Shutdown) | None => stopping = true,
+                    Some(msg) => self.handle(msg),
+                }
+                idle = Idle(0);
+                continue;
+            }
+            idle.snooze();
+        }
+        self.stop();
+    }
+
+    /// Everything sent to the engine is complete. Reject what is still queued,
+    /// stop the engine and publish anything it emitted on the way out.
+    fn stop(mut self) {
+        self.inbox.close();
+        while let Ok(msg) = self.inbox.try_recv() {
+            if let BridgeMsg::Submit(sub) = msg {
+                let report = Self::local_reject(&sub.request, Reason::ShuttingDown);
+                reply_now(&sub.owner, sub.reply, report);
+            }
+        }
+        if let Some(sender) = self.sender.take() {
+            sender.shutdown();
+        }
+        let mut late = Vec::new();
+        self.events.drain_until_stopped(|e| late.push(e));
+        let arrived = Instant::now();
+        for e in late {
+            self.on_event(e, arrived);
+        }
+        self.publish_md();
+        while let Some(done) = self.in_flight.pop_front() {
+            self.finish(done);
+        }
+        self.flush_samples();
+        if let Some(engine) = self.engine.take() {
+            match engine.join() {
+                Ok(exit) => tracing::info!(last_seq = exit.engine.last_seq(), "engine stopped"),
+                Err(_) => tracing::error!("engine thread panicked"),
+            }
+        }
+    }
+
+    fn local_reject(request: &Request, reason: Reason) -> ExecReport {
+        match *request {
+            Request::New {
+                client_order_id, ..
+            } => ExecReport::rejected(None, client_order_id, reason),
+            Request::Cancel { order_id } | Request::Amend { order_id, .. } => {
+                ExecReport::rejected(Some(order_id), 0, reason)
+            }
+        }
+    }
+
+    fn handle(&mut self, msg: BridgeMsg) {
+        match msg {
+            BridgeMsg::Submit(sub) => self.submit(sub),
+            BridgeMsg::OwnerClosed(owner) => self.cancel_all(owner),
+            BridgeMsg::Shutdown => {}
+        }
+    }
+
+    fn insert_order(&mut self, id: u64, info: OrderInfo) {
+        self.by_owner.entry(info.owner.id).or_default().insert(id);
+        self.orders.insert(id, info);
+    }
+
+    fn remove_order(&mut self, id: u64) -> Option<OrderInfo> {
+        let info = self.orders.remove(&id)?;
+        if let Some(set) = self.by_owner.get_mut(&info.owner.id) {
+            set.remove(&id);
+            if set.is_empty() {
+                self.by_owner.remove(&info.owner.id);
+            }
+        }
+        Some(info)
+    }
+
+    fn cancel_all(&mut self, owner: u64) {
+        let Some(ids) = self.by_owner.get(&owner) else {
+            return;
+        };
+        let mut ids: Vec<u64> = ids.iter().copied().collect();
+        ids.sort_unstable();
+        tracing::debug!(owner, orders = ids.len(), "owner closed, cancelling orders");
+        for id in ids {
+            let Some(info) = self.orders.get(&id) else {
+                continue;
+            };
+            let flight = InFlight {
+                seq: 0,
+                t0: Instant::now(),
+                t1: None,
+                owner: info.owner.clone(),
+                is_new: false,
+                order_id: id,
+                client_order_id: info.client_order_id,
+                reply: None,
+                reports: Vec::new(),
+            };
+            self.send(Command::Cancel { id: OrderId(id) }, flight);
+        }
+    }
+
+    fn submit(&mut self, sub: Submission) {
+        let Submission {
+            request,
+            owner,
+            t0,
+            reply,
+        } = sub;
+        let mut flight = InFlight {
+            seq: 0,
+            t0,
+            t1: None,
+            owner,
+            is_new: false,
+            order_id: 0,
+            client_order_id: 0,
+            reply,
+            reports: Vec::new(),
+        };
+        let cmd = match request {
+            Request::New {
+                client_order_id,
+                side,
+                kind,
+                qty,
+            } => {
+                let open = self.by_owner.get(&flight.owner.id).map_or(0, HashSet::len);
+                if open >= self.max_open_orders {
+                    let report = ExecReport::rejected(None, client_order_id, Reason::TooManyOrders);
+                    reply_now(&flight.owner, flight.reply, report);
+                    return;
+                }
+                let id = self.next_order_id;
+                self.next_order_id += 1;
+                let price = match kind {
+                    OrderKind::Limit { price } => Some(price.0),
+                    OrderKind::Market => None,
+                };
+                self.insert_order(
+                    id,
+                    OrderInfo {
+                        owner: flight.owner.clone(),
+                        client_order_id,
+                        side,
+                        price,
+                        leaves: qty.0,
+                    },
+                );
+                flight.is_new = true;
+                flight.order_id = id;
+                flight.client_order_id = client_order_id;
+                Command::NewOrder {
+                    id: OrderId(id),
+                    side,
+                    kind,
+                    qty,
+                }
+            }
+            Request::Cancel { order_id } | Request::Amend { order_id, .. } => {
+                let owned = self
+                    .orders
+                    .get(&order_id)
+                    .filter(|info| info.owner.id == flight.owner.id);
+                let Some(info) = owned else {
+                    let report = ExecReport::rejected(Some(order_id), 0, Reason::UnknownOrder);
+                    reply_now(&flight.owner, flight.reply, report);
+                    return;
+                };
+                flight.order_id = order_id;
+                flight.client_order_id = info.client_order_id;
+                match request {
+                    Request::Amend { price, qty, .. } => Command::Amend {
+                        id: OrderId(order_id),
+                        new_price: price,
+                        new_qty: qty,
+                    },
+                    Request::Cancel { .. } | Request::New { .. } => Command::Cancel {
+                        id: OrderId(order_id),
+                    },
+                }
+            }
+        };
+        self.send(cmd, flight);
+    }
+
+    /// Sends now, or appends to the backlog (keeping order) if anything is
+    /// already waiting or the ring is full.
+    fn send(&mut self, cmd: Command, flight: InFlight) {
+        if self.backlog.is_empty() {
+            if let Some(back) = self.try_send(cmd, flight) {
+                self.backlog.push_back(back);
+            }
+        } else {
+            self.backlog.push_back((cmd, flight));
+        }
+    }
+
+    /// Returns the command if the ring is full.
+    fn try_send(&mut self, cmd: Command, mut flight: InFlight) -> Option<(Command, InFlight)> {
+        match self.sender().try_send(cmd) {
+            Ok(()) => {
+                flight.seq = self.next_engine_seq;
+                self.next_engine_seq += 1;
+                self.stats.command_sent();
+                self.in_flight.push_back(flight);
+                None
+            }
+            Err(SendError::Full(cmd)) => Some((cmd, flight)),
+            Err(SendError::Stopped(_)) => {
+                if flight.is_new {
+                    self.remove_order(flight.order_id);
+                }
+                let report = ExecReport::rejected(
+                    Some(flight.order_id),
+                    flight.client_order_id,
+                    Reason::ShuttingDown,
+                );
+                reply_now(&flight.owner, flight.reply, report);
+                None
+            }
+        }
+    }
+
+    fn retry_backlog(&mut self) -> bool {
+        let mut sent = false;
+        while let Some((cmd, flight)) = self.backlog.pop_front() {
+            if let Some(back) = self.try_send(cmd, flight) {
+                self.backlog.push_front(back);
+                break;
+            }
+            sent = true;
+        }
+        sent
+    }
+
+    /// Reads one batch of engine events and handles them. Returns how many.
+    fn drain(&mut self) -> usize {
+        let mut batch = std::mem::take(&mut self.scratch);
+        let n = self.events.recv_batch(BATCH, |e| batch.push(e));
+        if n > 0 {
+            let arrived = Instant::now();
+            for e in batch.drain(..) {
+                self.on_event(e, arrived);
+            }
+            self.publish_md();
+        }
+        self.scratch = batch;
+        n
+    }
+
+    fn publish_md(&mut self) {
+        if !self.md_buf.is_empty() {
+            self.md.publish(&self.md_buf);
+            self.md_buf.clear();
+        }
+    }
+
+    fn finish(&mut self, done: InFlight) {
+        let t1 = done.t1.unwrap_or_else(Instant::now);
+        self.samples.push(t1.saturating_duration_since(done.t0));
+        if let Some(reply) = done.reply {
+            let _ = reply.send(done.reports);
+        }
+    }
+
+    fn flush_samples(&mut self) {
+        if !self.samples.is_empty() {
+            self.stats.record(self.samples.drain(..));
+        }
+    }
+
+    /// Delivers a report to an order's owner. REST reports only reach the
+    /// response of the request currently being processed, and only when they
+    /// concern the order that request names.
+    fn route(&mut self, owner: &Owner, report: ExecReport) {
+        match &owner.session {
+            Some(s) => s.push(report),
+            None => {
+                if let Some(cur) = self.in_flight.front_mut() {
+                    if cur.reply.is_some()
+                        && cur.owner.id == owner.id
+                        && report.order_id == Some(cur.order_id)
+                    {
+                        cur.reports.push(report);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_event(&mut self, se: SeqEvent, arrived: Instant) {
+        let seq = se.seq;
+        while self.in_flight.front().is_some_and(|f| f.seq < seq) {
+            let done = self.in_flight.pop_front().expect("checked");
+            self.finish(done);
+        }
+        match self.in_flight.front_mut() {
+            Some(cur) if cur.seq == seq => cur.t1 = Some(arrived),
+            _ => debug_assert!(false, "event for a command the bridge did not send"),
+        }
+        let base = |kind, id: u64, info: &OrderInfo| ExecReport {
+            kind,
+            order_id: Some(id),
+            client_order_id: info.client_order_id,
+            side: Some(info.side),
+            price: info.price,
+            last_qty: 0,
+            leaves_qty: info.leaves,
+            reason: None,
+            engine_seq: seq,
+        };
+        match se.event {
+            Event::Accepted { id, .. } => {
+                if let Some(info) = self.orders.get(&id.0) {
+                    let report = base(ReportKind::Ack, id.0, info);
+                    let owner = info.owner.clone();
+                    self.route(&owner, report);
+                }
+            }
+            Event::Trade {
+                maker_id,
+                taker_id,
+                price,
+                qty,
+                aggressor,
+            } => {
+                self.md_buf.push((
+                    seq,
+                    MdUpdate::Trade {
+                        price: price.0,
+                        qty: qty.0,
+                        aggressor,
+                    },
+                ));
+                for id in [maker_id.0, taker_id.0] {
+                    let Some(info) = self.orders.get_mut(&id) else {
+                        continue;
+                    };
+                    info.leaves -= qty.0;
+                    let kind = if info.leaves > 0 {
+                        ReportKind::PartialFill
+                    } else {
+                        ReportKind::Fill
+                    };
+                    let mut report = base(kind, id, info);
+                    report.price = Some(price.0);
+                    report.last_qty = qty.0;
+                    let owner = info.owner.clone();
+                    if kind == ReportKind::Fill {
+                        self.remove_order(id);
+                    }
+                    self.route(&owner, report);
+                }
+            }
+            Event::Cancelled { id, reason, .. } => {
+                if let Some(info) = self.remove_order(id.0) {
+                    let mut report = base(ReportKind::Cancelled, id.0, &info);
+                    report.leaves_qty = 0;
+                    report.reason = Some(match reason {
+                        CancelReason::UserRequested => Reason::UserRequested,
+                        CancelReason::NoLiquidity => Reason::NoLiquidity,
+                    });
+                    self.route(&info.owner, report);
+                }
+            }
+            Event::Rejected { id, reason } => {
+                let Some(cur) = self.in_flight.front() else {
+                    return;
+                };
+                let (owner, client_order_id, is_new) =
+                    (cur.owner.clone(), cur.client_order_id, cur.is_new);
+                if is_new {
+                    self.remove_order(id.0);
+                }
+                let mut report =
+                    ExecReport::rejected(Some(id.0), client_order_id, engine_reason(reason));
+                report.engine_seq = seq;
+                self.route(&owner, report);
+            }
+            Event::Amended { id, price, qty, .. } => {
+                if let Some(info) = self.orders.get_mut(&id.0) {
+                    info.price = Some(price.0);
+                    info.leaves = qty.0;
+                    let report = base(ReportKind::Amended, id.0, info);
+                    let owner = info.owner.clone();
+                    self.route(&owner, report);
+                }
+            }
+            Event::BookDelta { side, price, qty } => self.md_buf.push((
+                seq,
+                MdUpdate::Level {
+                    side,
+                    price: price.0,
+                    qty: qty.0,
+                },
+            )),
+        }
+    }
+}
