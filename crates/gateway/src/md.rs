@@ -190,6 +190,14 @@ impl MarketData {
         (rx, Self::snapshot_locked(&inner, depth))
     }
 
+    /// Book depth per side: (levels, total quantity) for bids, then asks.
+    #[must_use]
+    pub fn depth(&self) -> ((usize, i64), (usize, i64)) {
+        let inner = self.lock();
+        let side = |m: &BTreeMap<i64, i64>| (m.len(), m.values().sum());
+        (side(&inner.book.bids), side(&inner.book.asks))
+    }
+
     /// (feed seq, engine seq) of the last published message.
     #[must_use]
     pub fn seqs(&self) -> (u64, u64) {

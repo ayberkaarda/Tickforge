@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{GatewayConfig, Request};
 use crate::md::{MarketData, MdUpdate};
 use crate::protocol::{ExecReport, Reason, ReportKind};
-use crate::stats::Stats;
+use crate::stats::{BridgeTimer, CommandKind, Sample, Stats};
 
 /// A connected WebSocket client that receives execution reports.
 ///
@@ -146,6 +146,8 @@ pub(crate) struct Submission {
     pub t0: Instant,
     /// For REST: receives every report the command produced about its order.
     pub reply: Option<RestReply>,
+    /// Trace span of the request; closed when the command completes.
+    pub span: tracing::Span,
 }
 
 #[derive(Debug)]
@@ -169,6 +171,12 @@ struct OrderInfo {
 struct InFlight {
     seq: u64,
     t0: Instant,
+    /// When the bridge took the command off its queue.
+    t_dequeued: Instant,
+    /// When the command was pushed onto the inbound ring.
+    t_sent: Instant,
+    kind: CommandKind,
+    span: tracing::Span,
     /// When the latest event of this command arrived at the bridge.
     t1: Option<Instant>,
     owner: Owner,
@@ -177,6 +185,27 @@ struct InFlight {
     client_order_id: u64,
     reply: Option<RestReply>,
     reports: Vec<ExecReport>,
+}
+
+impl InFlight {
+    fn new(owner: Owner, t0: Instant, reply: Option<RestReply>, span: tracing::Span) -> Self {
+        let now = Instant::now();
+        Self {
+            seq: 0,
+            t0,
+            t_dequeued: now,
+            t_sent: now,
+            kind: CommandKind::Cancel,
+            span,
+            t1: None,
+            owner,
+            is_new: false,
+            order_id: 0,
+            client_order_id: 0,
+            reply,
+            reports: Vec::new(),
+        }
+    }
 }
 
 /// Starts the engine and the bridge thread. Returns the bridge's inbox.
@@ -195,6 +224,7 @@ pub(crate) fn start(
         md,
         stats,
         max_open_orders: config.max_open_orders,
+        busy_poll: config.bridge_busy_poll,
         next_order_id: 1,
         next_engine_seq: 1,
         orders: HashMap::new(),
@@ -221,6 +251,8 @@ struct Bridge {
     md: Arc<MarketData>,
     stats: Arc<Stats>,
     max_open_orders: usize,
+    /// See [`GatewayConfig::bridge_busy_poll`].
+    busy_poll: Duration,
     next_order_id: u64,
     next_engine_seq: u64,
     orders: HashMap<u64, OrderInfo>,
@@ -232,18 +264,23 @@ struct Bridge {
     backlog: VecDeque<(Command, InFlight)>,
     scratch: Vec<SeqEvent>,
     md_buf: Vec<(u64, MdUpdate)>,
-    samples: Vec<Duration>,
+    samples: Vec<Sample>,
 }
 
-/// Spin, then yield, then short sleeps while waiting for the engine. The yield
-/// phase is long because sleeps are coarse on some platforms (about 1 ms on
-/// Windows) and an in-flight command normally completes within microseconds.
+/// Spin, then yield, then (only when `hot` is false) short sleeps while
+/// waiting. The yield phase is long because sleeps are coarse on some
+/// platforms (about 1 ms on Windows) and an in-flight command normally
+/// completes within microseconds.
+///
+/// While the bridge is `hot` (see `GatewayConfig::bridge_busy_poll`) it
+/// never sleeps, trading a core for not paying a thread wake-up per command.
 struct Idle(u32);
 
 impl Idle {
-    fn snooze(&mut self) {
+    fn snooze(&mut self, hot: bool) {
         match self.0 {
             0..=6 => (0..1u32 << self.0).for_each(|_| std::hint::spin_loop()),
+            _ if hot => thread::yield_now(),
             7..=1_000 => thread::yield_now(),
             _ => thread::sleep(Duration::from_micros(50)),
         }
@@ -251,8 +288,14 @@ impl Idle {
     }
 }
 
-/// Delivers a report that is the whole answer to a request.
-fn reply_now(owner: &Owner, reply: Option<RestReply>, report: ExecReport) {
+/// Delivers a report that is the whole answer to a request, counting rejects.
+fn reply_now(stats: &Stats, owner: &Owner, reply: Option<RestReply>, report: ExecReport) {
+    if let Some(reason) = report
+        .reason
+        .filter(|_| report.kind == ReportKind::Rejected)
+    {
+        stats.reject(reason);
+    }
     if let Some(reply) = reply {
         let _ = reply.send(vec![report]);
     } else if let Some(s) = &owner.session {
@@ -279,7 +322,15 @@ impl Bridge {
     fn run(mut self) {
         let mut idle = Idle(0);
         let mut stopping = false;
+        let mut last_work = Instant::now();
+        // End of the previous pass when it ended by polling (not parking).
+        let mut polled_since: Option<Instant> = None;
         loop {
+            let pass = Instant::now();
+            if let Some(since) = polled_since.take() {
+                self.stats
+                    .bridge_time(BridgeTimer::Gap, pass.saturating_duration_since(since));
+            }
             let mut progressed = self.retry_backlog();
 
             if !stopping {
@@ -312,25 +363,39 @@ impl Bridge {
                 progressed = true;
             }
             self.flush_samples();
+            let end = Instant::now();
+            self.stats
+                .bridge_time(BridgeTimer::Work, end.saturating_duration_since(pass));
+            polled_since = Some(end);
 
             if progressed {
                 idle = Idle(0);
+                last_work = end;
                 continue;
             }
+            let hot = last_work.elapsed() < self.busy_poll;
             if self.in_flight.is_empty() && self.backlog.is_empty() {
                 if stopping {
                     break;
                 }
+                if hot {
+                    // Recently busy: poll the inbox instead of parking, so
+                    // the next command does not wait for a thread wake-up.
+                    idle.snooze(true);
+                    continue;
+                }
                 // Nothing outstanding: no engine event can arrive until we
                 // send a command, so block on the inbox.
+                polled_since = None;
                 match self.inbox.blocking_recv() {
                     Some(BridgeMsg::Shutdown) | None => stopping = true,
                     Some(msg) => self.handle(msg),
                 }
                 idle = Idle(0);
+                last_work = Instant::now();
                 continue;
             }
-            idle.snooze();
+            idle.snooze(hot);
         }
         self.stop();
     }
@@ -342,7 +407,7 @@ impl Bridge {
         while let Ok(msg) = self.inbox.try_recv() {
             if let BridgeMsg::Submit(sub) = msg {
                 let report = Self::local_reject(&sub.request, Reason::ShuttingDown);
-                reply_now(&sub.owner, sub.reply, report);
+                reply_now(&self.stats, &sub.owner, sub.reply, report);
             }
         }
         if let Some(sender) = self.sender.take() {
@@ -413,17 +478,14 @@ impl Bridge {
             let Some(info) = self.orders.get(&id) else {
                 continue;
             };
-            let flight = InFlight {
-                seq: 0,
-                t0: Instant::now(),
-                t1: None,
-                owner: info.owner.clone(),
-                is_new: false,
-                order_id: id,
-                client_order_id: info.client_order_id,
-                reply: None,
-                reports: Vec::new(),
-            };
+            let mut flight = InFlight::new(
+                info.owner.clone(),
+                Instant::now(),
+                None,
+                tracing::Span::none(),
+            );
+            flight.order_id = id;
+            flight.client_order_id = info.client_order_id;
             self.send(Command::Cancel { id: OrderId(id) }, flight);
         }
     }
@@ -434,18 +496,9 @@ impl Bridge {
             owner,
             t0,
             reply,
+            span,
         } = sub;
-        let mut flight = InFlight {
-            seq: 0,
-            t0,
-            t1: None,
-            owner,
-            is_new: false,
-            order_id: 0,
-            client_order_id: 0,
-            reply,
-            reports: Vec::new(),
-        };
+        let mut flight = InFlight::new(owner, t0, reply, span);
         let cmd = match request {
             Request::New {
                 client_order_id,
@@ -456,7 +509,7 @@ impl Bridge {
                 let open = self.by_owner.get(&flight.owner.id).map_or(0, HashSet::len);
                 if open >= self.max_open_orders {
                     let report = ExecReport::rejected(None, client_order_id, Reason::TooManyOrders);
-                    reply_now(&flight.owner, flight.reply, report);
+                    reply_now(&self.stats, &flight.owner, flight.reply, report);
                     return;
                 }
                 let id = self.next_order_id;
@@ -476,6 +529,7 @@ impl Bridge {
                     },
                 );
                 flight.is_new = true;
+                flight.kind = CommandKind::New;
                 flight.order_id = id;
                 flight.client_order_id = client_order_id;
                 Command::NewOrder {
@@ -492,11 +546,14 @@ impl Bridge {
                     .filter(|info| info.owner.id == flight.owner.id);
                 let Some(info) = owned else {
                     let report = ExecReport::rejected(Some(order_id), 0, Reason::UnknownOrder);
-                    reply_now(&flight.owner, flight.reply, report);
+                    reply_now(&self.stats, &flight.owner, flight.reply, report);
                     return;
                 };
                 flight.order_id = order_id;
                 flight.client_order_id = info.client_order_id;
+                if matches!(request, Request::Amend { .. }) {
+                    flight.kind = CommandKind::Amend;
+                }
                 match request {
                     Request::Amend { price, qty, .. } => Command::Amend {
                         id: OrderId(order_id),
@@ -528,9 +585,12 @@ impl Bridge {
     fn try_send(&mut self, cmd: Command, mut flight: InFlight) -> Option<(Command, InFlight)> {
         match self.sender().try_send(cmd) {
             Ok(()) => {
+                flight.t_sent = Instant::now();
                 flight.seq = self.next_engine_seq;
                 self.next_engine_seq += 1;
-                self.stats.command_sent();
+                self.stats.command_sent(flight.kind);
+                let queued = self.sender().queued();
+                self.stats.inbound_occupancy(queued);
                 self.in_flight.push_back(flight);
                 None
             }
@@ -544,7 +604,7 @@ impl Bridge {
                     flight.client_order_id,
                     Reason::ShuttingDown,
                 );
-                reply_now(&flight.owner, flight.reply, report);
+                reply_now(&self.stats, &flight.owner, flight.reply, report);
                 None
             }
         }
@@ -565,6 +625,7 @@ impl Bridge {
     /// Reads one batch of engine events and handles them. Returns how many.
     fn drain(&mut self) -> usize {
         let mut batch = std::mem::take(&mut self.scratch);
+        self.stats.outbound_occupancy(self.events.queued());
         let n = self.events.recv_batch(BATCH, |e| batch.push(e));
         if n > 0 {
             let arrived = Instant::now();
@@ -579,14 +640,33 @@ impl Bridge {
 
     fn publish_md(&mut self) {
         if !self.md_buf.is_empty() {
+            let start = Instant::now();
             self.md.publish(&self.md_buf);
+            self.stats
+                .bridge_time(BridgeTimer::MdPublish, start.elapsed());
             self.md_buf.clear();
         }
     }
 
     fn finish(&mut self, done: InFlight) {
         let t1 = done.t1.unwrap_or_else(Instant::now);
-        self.samples.push(t1.saturating_duration_since(done.t0));
+        let sample = Sample {
+            total: t1.saturating_duration_since(done.t0),
+            stages: [
+                done.t_dequeued.saturating_duration_since(done.t0),
+                done.t_sent.saturating_duration_since(done.t_dequeued),
+                t1.saturating_duration_since(done.t_sent),
+            ],
+        };
+        self.samples.push(sample);
+        if !done.span.is_disabled() {
+            let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+            done.span.record("order_id", done.order_id);
+            done.span.record("engine_seq", done.seq);
+            done.span.record("latency_us", us(sample.total));
+            done.span.record("inbox_us", us(sample.stages[0]));
+            done.span.record("engine_us", us(sample.stages[2]));
+        }
         if let Some(reply) = done.reply {
             let _ = reply.send(done.reports);
         }
@@ -594,7 +674,10 @@ impl Bridge {
 
     fn flush_samples(&mut self) {
         if !self.samples.is_empty() {
-            self.stats.record(self.samples.drain(..));
+            let start = Instant::now();
+            self.stats.record(&self.samples);
+            self.stats.bridge_time(BridgeTimer::Record, start.elapsed());
+            self.samples.clear();
         }
     }
 
@@ -701,8 +784,9 @@ impl Bridge {
                 if is_new {
                     self.remove_order(id.0);
                 }
-                let mut report =
-                    ExecReport::rejected(Some(id.0), client_order_id, engine_reason(reason));
+                let reason = engine_reason(reason);
+                self.stats.reject(reason);
+                let mut report = ExecReport::rejected(Some(id.0), client_order_id, reason);
                 report.engine_seq = seq;
                 self.route(&owner, report);
             }
