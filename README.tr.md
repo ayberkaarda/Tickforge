@@ -9,7 +9,7 @@
 [![CI](https://github.com/ayberkaarda/Tickforge/actions/workflows/ci.yml/badge.svg)](https://github.com/ayberkaarda/Tickforge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-<img src="docs/images/hero.png" alt="Tickforge web terminali: derinlik grafiği, emir merdiveni, işlem şeridi ve gecikme paneli (görsel eklenecek)" width="900">
+<img src="docs/images/terminal-sweep.png" alt="Süpürme anında Tickforge web terminali: manşet, son fiyat, derinlik grafiği, emir defteri, gecikme paneli ve işlem şeridi" width="900">
 
 </div>
 

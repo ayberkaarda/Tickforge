@@ -9,7 +9,7 @@ English | [Türkçe](README.tr.md)
 [![CI](https://github.com/ayberkaarda/Tickforge/actions/workflows/ci.yml/badge.svg)](https://github.com/ayberkaarda/Tickforge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-<img src="docs/images/hero.png" alt="Tickforge web terminal: depth chart, order ladder, trade tape and latency panel (image to be added)" width="900">
+<img src="docs/images/terminal-sweep.png" alt="Tickforge web terminal during a sweep: headline, last price, depth chart, order book, latency panel and trade tape" width="900">
 
 </div>
 

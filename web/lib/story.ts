@@ -1,0 +1,91 @@
+// The live headline: a market report while the book is calm, the sweep's story for
+// 6.5 s after one lands. Every figure comes from the feed or /stats.
+
+import type { BookLevel } from "./book";
+import type { FeedState, Sweep } from "./feed";
+import { countWord, clockFull, fmt, px, us } from "./format";
+import { POUR } from "./heat";
+
+export interface StoryInput {
+  state: FeedState;
+  ready: boolean;
+  bids: readonly BookLevel[];
+  asks: readonly BookLevel[];
+  mid: number | null;
+  last: number | null;
+  sweep: Sweep | null;
+  ownSweep: boolean;
+  opsPerSec: number | null;
+  p99us: number | null;
+  now: number;
+}
+
+export interface Story {
+  kicker: string;
+  tone: "report" | "story";
+  hot: boolean;
+  headline: string;
+  deck: string;
+}
+
+const NEAR = 14;
+
+export function restingNear(levels: readonly BookLevel[], mid: number, ticks = NEAR): number {
+  let s = 0;
+  for (const l of levels) {
+    if (Math.abs(l.price - mid) > ticks) break;
+    s += l.qty;
+  }
+  return s;
+}
+
+export function story(i: StoryInput): Story {
+  const sw = i.sweep;
+  const age = sw ? i.now - sw.at : Infinity;
+  if (sw && age < POUR.story) {
+    const buy = sw.side === "buy";
+    const book = buy ? "offers" : "bids";
+    const who = i.ownSweep ? "Your order takes" : buy ? "Buyer lifts" : "Seller hits";
+    const lastTaken = sw.fills[sw.fills.length - 1]?.price;
+    const best = buy ? i.asks[0]?.price : i.bids[0]?.price;
+    const refilled = best !== undefined && lastTaken !== undefined && (buy ? best <= lastTaken : best >= lastTaken);
+    const tail =
+      age < POUR.cool
+        ? ` The ${book} near the touch are gone; makers are re-quoting.`
+        : refilled
+          ? ` The ${book} refilled; the new quotes start cold and warm up.`
+          : ` The ${book} have not refilled yet.`;
+    const lat = i.p99us ? ` Match latency p99 is ${us(i.p99us)} µs.` : "";
+    return {
+      kicker: `Pour at ${clockFull(sw.at)}`,
+      tone: "story",
+      hot: age < POUR.done,
+      headline: `${who} ${fmt(sw.qty)} lots through ${countWord(sw.levels)} levels`,
+      deck: `Average fill ${px(sw.avg)}.${lat}${tail}`,
+    };
+  }
+
+  // `mid` is the view centre, so a book with one side swept empty still gets a report.
+  if (!i.ready || i.mid === null) {
+    const waiting = i.state === "offline" ? "Gateway unreachable; retrying" : "Waiting for the gateway feed";
+    return {
+      kicker: i.state === "offline" ? "Feed offline" : "Connecting",
+      tone: "report",
+      hot: false,
+      headline: i.ready ? "The book is empty" : waiting,
+      deck: i.ready
+        ? "No orders rest on either side. Place a limit order to open the book."
+        : "The terminal subscribes to the gateway's conflated market data and redraws the book on every frame.",
+    };
+  }
+
+  const bids = restingNear(i.bids, i.mid);
+  const asks = restingNear(i.asks, i.mid);
+  const lat = i.p99us ? ` Match latency p99 is ${us(i.p99us)} µs.` : "";
+  const deck = `Bids of ${fmt(bids)} lots and offers of ${fmt(asks)} lots rest within ${NEAR} ticks.${lat}`;
+  if (i.last === null) {
+    return { kicker: "Market report", tone: "report", hot: false, headline: `Book opens around ${px(Math.round(i.mid))}, no trades yet`, deck };
+  }
+  const ops = i.opsPerSec !== null ? ` with ${fmt(i.opsPerSec)} orders a second` : "";
+  return { kicker: "Market report", tone: "report", hot: false, headline: `Book holds at ${px(i.last)}${ops}`, deck };
+}

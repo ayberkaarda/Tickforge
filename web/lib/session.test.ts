@@ -1,0 +1,148 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OrderSession } from "./session";
+import { FakeSocket } from "@/test/fake-socket";
+
+const report = (kind: string, o: Record<string, unknown>) => ({
+  type: "exec_report",
+  kind,
+  order_id: 17,
+  client_order_id: 1,
+  side: "buy",
+  price: 100,
+  last_qty: 0,
+  leaves_qty: 10,
+  reason: null,
+  engine_seq: 5,
+  ...o,
+});
+
+function setup() {
+  FakeSocket.all = [];
+  let t = 0;
+  const s = new OrderSession({ url: "ws://gw/ws", socketFactory: FakeSocket.factory, now: () => 1_000, clock: () => (t += 2) });
+  s.start();
+  const ws = FakeSocket.last();
+  ws.open();
+  return { s, ws };
+}
+
+describe("OrderSession", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("sends limit and market orders with increasing client ids", () => {
+    const { s, ws } = setup();
+    expect(s.state).toBe("live");
+    s.place({ side: "buy", type: "limit", price: 100, qty: 10 });
+    s.place({ side: "sell", type: "market", qty: 3 });
+    expect(ws.sent).toEqual([
+      { type: "new_order", client_order_id: 1, side: "buy", order_type: "limit", qty: 10, price: 100 },
+      { type: "new_order", client_order_id: 2, side: "sell", order_type: "market", qty: 3 },
+    ]);
+  });
+
+  it("tracks an order from ack through partial fill to fill", () => {
+    const { s, ws } = setup();
+    s.place({ side: "buy", type: "limit", price: 100, qty: 10 });
+    ws.push(report("ack", {}));
+    expect(s.openOrders()).toMatchObject([{ orderId: 17, price: 100, qty: 10, filled: 0, leaves: 10 }]);
+    expect(s.executions[0]).toMatchObject({ kind: "ack", orderId: 17 });
+    expect(s.executions[0].rttMs).toBeGreaterThan(0);
+    expect(s.isOwnEngineSeq(5)).toBe(true);
+
+    ws.push(report("partial_fill", { last_qty: 4, leaves_qty: 6, engine_seq: 9 }));
+    expect(s.openOrders()[0]).toMatchObject({ filled: 4, leaves: 6 });
+    ws.push(report("fill", { last_qty: 6, leaves_qty: 0, engine_seq: 12 }));
+    expect(s.openOrders()).toEqual([]);
+    expect(s.executions[0]).toMatchObject({ kind: "fill", qty: 6 });
+  });
+
+  it("merges one command's fills into one execution with an average price", () => {
+    const { s, ws } = setup();
+    s.place({ side: "buy", type: "market", qty: 9 });
+    ws.push(report("ack", { price: null, leaves_qty: 9, engine_seq: 30 }));
+    expect(s.openOrders()).toEqual([]);
+    ws.push(report("partial_fill", { price: 101, last_qty: 4, leaves_qty: 5, engine_seq: 30 }));
+    ws.push(report("partial_fill", { price: 102, last_qty: 2, leaves_qty: 3, engine_seq: 30 }));
+    ws.push(report("fill", { price: 104, last_qty: 3, leaves_qty: 0, engine_seq: 30 }));
+    expect(s.executions[0]).toMatchObject({ kind: "fill", qty: 9, levels: 3 });
+    expect(s.executions[0].price).toBeCloseTo((101 * 4 + 102 * 2 + 104 * 3) / 9);
+  });
+
+  it("cancels and amends by order id", () => {
+    const { s, ws } = setup();
+    s.place({ side: "sell", type: "limit", price: 105, qty: 8 });
+    ws.push(report("ack", { side: "sell", price: 105, leaves_qty: 8 }));
+    s.amend(17, 104, 5);
+    expect(ws.sent.at(-1)).toEqual({ type: "amend", order_id: 17, price: 104, qty: 5 });
+    ws.push(report("amended", { side: "sell", price: 104, leaves_qty: 5 }));
+    expect(s.openOrders()[0]).toMatchObject({ price: 104, leaves: 5, qty: 5 });
+    s.cancel(17);
+    expect(ws.sent.at(-1)).toEqual({ type: "cancel", order_id: 17 });
+    ws.push(report("cancelled", { side: "sell", price: 104, leaves_qty: 0, reason: "user_requested" }));
+    expect(s.openOrders()).toEqual([]);
+    expect(s.executions[0]).toMatchObject({ kind: "cancelled", qty: 5 });
+    expect(s.executions[0].rttMs).not.toBeNull();
+  });
+
+  it("records rejects with their reason", () => {
+    const { s, ws } = setup();
+    s.place({ side: "buy", type: "limit", price: 100, qty: 10 });
+    ws.push(report("rejected", { order_id: null, price: null, leaves_qty: 0, reason: "too_many_orders", engine_seq: 0 }));
+    expect(s.executions[0]).toMatchObject({ kind: "rejected", reason: "too_many_orders" });
+    expect(s.openOrders()).toEqual([]);
+  });
+
+  it("gives up on a socket that never opens and retries", () => {
+    FakeSocket.all = [];
+    const s = new OrderSession({ url: "ws://gw/ws", socketFactory: FakeSocket.factory });
+    s.start();
+    vi.advanceTimersByTime(5_000);
+    expect(s.state).toBe("offline");
+    vi.advanceTimersByTime(300);
+    expect(FakeSocket.all).toHaveLength(2);
+    s.stop();
+  });
+
+  it("resolves the oldest waiting request on an error reply", () => {
+    const { s, ws } = setup();
+    s.place({ side: "buy", type: "limit", price: 100, qty: 10 });
+    s.place({ side: "buy", type: "limit", price: 99, qty: 10 });
+    expect(s.pendingCount()).toBe(2);
+    ws.push({ type: "error", code: "rate_limited", message: "slow down" });
+    expect(s.pendingCount()).toBe(1);
+    expect(s.executions[0]).toMatchObject({ kind: "rejected", reason: "rate_limited" });
+  });
+
+  it("gives up on requests that never get a report", () => {
+    FakeSocket.all = [];
+    let t = 0;
+    const s = new OrderSession({ url: "ws://gw/ws", socketFactory: FakeSocket.factory, now: () => 0, clock: () => t });
+    s.start();
+    FakeSocket.last().open();
+    s.place({ side: "buy", type: "limit", price: 100, qty: 10 });
+    s.cancel(5);
+    t = 5_000;
+    vi.advanceTimersByTime(2_000);
+    expect(s.pendingCount()).toBe(2);
+    t = 11_000;
+    vi.advanceTimersByTime(2_000);
+    expect(s.pendingCount()).toBe(0);
+    expect(s.executions[0].kind).toBe("note");
+    s.stop();
+  });
+
+  it("drops open orders when the socket closes (the gateway cancels them) and reconnects", () => {
+    const { s, ws } = setup();
+    s.place({ side: "buy", type: "limit", price: 100, qty: 10 });
+    ws.push(report("ack", {}));
+    ws.drop();
+    expect(s.openOrders()).toEqual([]);
+    expect(s.state).toBe("offline");
+    expect(s.executions[0].kind).toBe("note");
+    expect(s.place({ side: "buy", type: "limit", price: 100, qty: 1 })).toBeNull();
+    vi.advanceTimersByTime(300);
+    FakeSocket.last().open();
+    expect(s.state).toBe("live");
+  });
+});

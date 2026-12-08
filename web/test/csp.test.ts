@@ -1,0 +1,24 @@
+// @vitest-environment node
+import { describe, expect, it } from "vitest";
+import { browserHost, gatewayWsSources } from "@/proxy";
+
+const req = (host?: string) => ({ headers: new Headers(host === undefined ? {} : { host }) });
+
+describe("page CSP connect-src", () => {
+  it("allows the gateway on port 8080 of the host the browser used, not the bind address", () => {
+    expect(gatewayWsSources(req("localhost:3000"), "")).toBe("ws://localhost:8080 wss://localhost:8080");
+    expect(gatewayWsSources(req("10.0.0.5:3000"), undefined)).toBe("ws://10.0.0.5:8080 wss://10.0.0.5:8080");
+    expect(gatewayWsSources(req("[::1]:3000"), "")).toBe("ws://[::1]:8080 wss://[::1]:8080");
+  });
+
+  it("uses a configured absolute URL as is, and a path against the page host", () => {
+    expect(gatewayWsSources(req("localhost:3000"), "wss://gw.example:9443/ws")).toBe("wss://gw.example:9443");
+    expect(gatewayWsSources(req("terminal.example"), "/ws")).toBe("ws://terminal.example wss://terminal.example");
+  });
+
+  it("gives no WebSocket source for a missing or malformed Host", () => {
+    expect(gatewayWsSources(req(), "")).toBe("");
+    expect(gatewayWsSources(req("evil.example:80 *"), "")).toBe("");
+    expect(browserHost(req("a.b;c"))).toBeNull();
+  });
+});

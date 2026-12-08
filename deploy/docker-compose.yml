@@ -26,7 +26,11 @@ services:
       dockerfile: deploy/web.Dockerfile
     image: tickforge/web:dev
     environment:
-      TICKFORGE_GATEWAY_URL: http://gateway:8080
+      # Server side: REST proxy (/api/gateway/*) reaches the gateway by service name.
+      GATEWAY_HTTP: http://gateway:8080
+      # Browser side: the market-data and order WebSockets. Empty means port 8080 on
+      # the host that served the page, which is where this file publishes the gateway.
+      GATEWAY_WS_URL: ${TICKFORGE_PUBLIC_WS:-}
     ports:
       - "3000:3000"
     depends_on:
@@ -52,7 +56,14 @@ services:
     image: tickforge/bots:dev
     environment:
       TICKFORGE_GATEWAY_URL: http://gateway:8080
+      TICKFORGE_BOTS_MAKERS: "4"
+      TICKFORGE_BOTS_TAKERS: "4"
+      TICKFORGE_BOTS_WHALE: "1"
+      TICKFORGE_BOTS_TARGET_OPS: "500"
+      TICKFORGE_BOTS_SEED: "42"
       RUST_LOG: info
     depends_on:
       gateway:
         condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 10s
