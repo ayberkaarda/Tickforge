@@ -20,6 +20,12 @@ tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 core_affinity = "0.8"
+hdrhistogram = { version = "7.5", default-features = false }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+tokio-util = "0.7"
+getrandom = "0.3"
+tokio-tungstenite = "0.28"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
