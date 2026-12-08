@@ -1,0 +1,57 @@
+name: tickforge
+
+services:
+  gateway:
+    build:
+      context: ..
+      dockerfile: deploy/rust.Dockerfile
+      target: gateway
+    image: tickforge/gateway:dev
+    environment:
+      TICKFORGE_PORT: "8080"
+      RUST_LOG: info
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      start_period: 5s
+      retries: 10
+
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/web.Dockerfile
+    image: tickforge/web:dev
+    environment:
+      TICKFORGE_GATEWAY_URL: http://gateway:8080
+    ports:
+      - "3000:3000"
+    depends_on:
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 5s
+      timeout: 3s
+      start_period: 10s
+      retries: 10
+
+  bots:
+    profiles: ["demo"]
+    build:
+      context: ..
+      dockerfile: deploy/rust.Dockerfile
+      target: bots
+    image: tickforge/bots:dev
+    environment:
+      TICKFORGE_GATEWAY_URL: http://gateway:8080
+      RUST_LOG: info
+    depends_on:
+      gateway:
+        condition: service_healthy
