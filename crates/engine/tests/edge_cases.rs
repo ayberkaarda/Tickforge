@@ -1,8 +1,12 @@
 //! Edge-case tests and a differential check against a
 //! deliberately naive reference model of price-time priority matching.
 //!
+//! The reference model is `reference/mod.rs`, shared with the property tests.
+//!
 //! The suite runs once per book implementation: the body lives in
 //! `suites/edge_cases.rs` and sees the book under test as `OrderBook`.
+
+mod reference;
 
 mod baseline {
     use engine::BaselineBook as OrderBook;

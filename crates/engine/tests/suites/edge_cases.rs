@@ -345,194 +345,9 @@ fn amend_up_overflowing_level_total_is_handled() {
 
 // ------------------------------------------------------------------ differential
 
-/// Naive reference book: a flat list of orders with arrival sequence numbers.
-#[derive(Clone, Copy)]
-struct RefOrder {
-    id: u64,
-    side: Side,
-    price: i64,
-    qty: i64,
-    seq: u64,
-}
-
-#[derive(Default)]
-struct RefBook {
-    orders: Vec<RefOrder>,
-    seq: u64,
-}
-
-impl RefBook {
-    fn level_total(&self, side: Side, price: i64) -> i64 {
-        self.orders
-            .iter()
-            .filter(|o| o.side == side && o.price == price)
-            .map(|o| o.qty)
-            .sum()
-    }
-
-    fn find(&self, id: u64) -> Option<usize> {
-        self.orders.iter().position(|o| o.id == id)
-    }
-
-    fn rest(&mut self, id: u64, side: Side, price: i64, qty: i64, out: &mut Vec<Event>) {
-        self.seq += 1;
-        self.orders.push(RefOrder {
-            id,
-            side,
-            price,
-            qty,
-            seq: self.seq,
-        });
-        out.push(delta(side, price, self.level_total(side, price)));
-    }
-
-    fn remove(&mut self, idx: usize, out: &mut Vec<Event>) -> RefOrder {
-        let o = self.orders.remove(idx);
-        out.push(delta(o.side, o.price, self.level_total(o.side, o.price)));
-        o
-    }
-
-    fn do_match(
-        &mut self,
-        taker: u64,
-        side: Side,
-        limit: Option<i64>,
-        mut qty: i64,
-        out: &mut Vec<Event>,
-    ) -> i64 {
-        let maker_side = side.opposite();
-        while qty > 0 {
-            let prices = self
-                .orders
-                .iter()
-                .filter(|o| o.side == maker_side)
-                .map(|o| o.price);
-            let best = match maker_side {
-                Side::Sell => prices.min(),
-                Side::Buy => prices.max(),
-            };
-            let Some(px) = best else { break };
-            let ok = match (limit, side) {
-                (None, _) => true,
-                (Some(l), Side::Buy) => px <= l,
-                (Some(l), Side::Sell) => px >= l,
-            };
-            if !ok {
-                break;
-            }
-            while qty > 0 {
-                let Some(idx) = self
-                    .orders
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, o)| o.side == maker_side && o.price == px)
-                    .min_by_key(|(_, o)| o.seq)
-                    .map(|(i, _)| i)
-                else {
-                    break;
-                };
-                let fill = qty.min(self.orders[idx].qty);
-                self.orders[idx].qty -= fill;
-                qty -= fill;
-                out.push(trade(self.orders[idx].id, taker, px, fill, side));
-                if self.orders[idx].qty == 0 {
-                    self.orders.remove(idx);
-                }
-            }
-            out.push(delta(maker_side, px, self.level_total(maker_side, px)));
-        }
-        qty
-    }
-
-    fn process(&mut self, cmd: Command, out: &mut Vec<Event>) {
-        match cmd {
-            Command::NewOrder {
-                id,
-                side,
-                kind,
-                qty,
-            } => {
-                if self.find(id.0).is_some() {
-                    return out.push(rejected(id.0, RejectReason::DuplicateId));
-                }
-                if qty.0 <= 0 {
-                    return out.push(rejected(id.0, RejectReason::NonPositiveQty));
-                }
-                let limit = match kind {
-                    OrderKind::Limit { price } if price.0 <= 0 => {
-                        return out.push(rejected(id.0, RejectReason::NonPositivePrice));
-                    }
-                    OrderKind::Limit { price } => Some(price.0),
-                    OrderKind::Market => None,
-                };
-                out.push(Event::Accepted {
-                    id,
-                    side,
-                    kind,
-                    qty,
-                });
-                let rem = self.do_match(id.0, side, limit, qty.0, out);
-                if rem > 0 {
-                    match limit {
-                        Some(p) => self.rest(id.0, side, p, rem, out),
-                        None => out.push(Event::Cancelled {
-                            id,
-                            remaining: Qty(rem),
-                            reason: CancelReason::NoLiquidity,
-                        }),
-                    }
-                }
-            }
-            Command::Cancel { id } => match self.find(id.0) {
-                Some(idx) => {
-                    let o = self.remove(idx, out);
-                    out.push(Event::Cancelled {
-                        id,
-                        remaining: Qty(o.qty),
-                        reason: CancelReason::UserRequested,
-                    });
-                }
-                None => out.push(rejected(id.0, RejectReason::UnknownId)),
-            },
-            Command::Amend {
-                id,
-                new_price,
-                new_qty,
-            } => {
-                let Some(idx) = self.find(id.0) else {
-                    return out.push(rejected(id.0, RejectReason::UnknownId));
-                };
-                if new_qty.0 <= 0 {
-                    return out.push(rejected(id.0, RejectReason::NonPositiveQty));
-                }
-                if new_price.is_some_and(|p| p.0 <= 0) {
-                    return out.push(rejected(id.0, RejectReason::NonPositivePrice));
-                }
-                let o = self.orders[idx];
-                let px = new_price.map_or(o.price, |p| p.0);
-                if px == o.price {
-                    let kept = new_qty.0 <= o.qty;
-                    self.orders[idx].qty = new_qty.0;
-                    if !kept {
-                        self.seq += 1;
-                        self.orders[idx].seq = self.seq;
-                    }
-                    out.push(amended(id.0, o.side, px, new_qty.0, kept));
-                    if new_qty.0 != o.qty {
-                        out.push(delta(o.side, px, self.level_total(o.side, px)));
-                    }
-                } else {
-                    out.push(amended(id.0, o.side, px, new_qty.0, false));
-                    self.remove(idx, out);
-                    let rem = self.do_match(id.0, o.side, Some(px), new_qty.0, out);
-                    if rem > 0 {
-                        self.rest(id.0, o.side, px, rem, out);
-                    }
-                }
-            }
-        }
-    }
-}
+// The reference model lives in `tests/reference/mod.rs` and is shared with the
+// property tests.
+use crate::reference::ReferenceBook;
 
 struct Lcg(u64);
 
@@ -575,7 +390,7 @@ fn differential_against_reference_model() {
     for seed in 0..300u64 {
         let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut book = OrderBook::new();
-        let mut reference = RefBook::default();
+        let mut reference = ReferenceBook::new();
         for step in 0..400 {
             let cmd = random_command(&mut rng);
             let mut got = Vec::new();
@@ -584,18 +399,16 @@ fn differential_against_reference_model() {
             reference.process(cmd, &mut want);
             assert_eq!(got, want, "seed {seed} step {step} cmd {cmd:?}");
             book.check_invariants().expect("invariants hold");
-            assert_eq!(book.order_count(), reference.orders.len());
+            assert_eq!(book.order_count(), reference.order_count());
         }
         // Final queue order per level matches time priority in the model.
         for side in [BUY, SELL] {
             for px in 95..=105 {
-                let mut want: Vec<_> = reference
-                    .orders
+                let want: Vec<u64> = reference
+                    .queue(side, Price(px))
                     .iter()
-                    .filter(|o| o.side == side && o.price == px)
+                    .map(|o| o.id.0)
                     .collect();
-                want.sort_by_key(|o| o.seq);
-                let want: Vec<u64> = want.iter().map(|o| o.id).collect();
                 assert_eq!(queue_ids(&book, side, px), want, "seed {seed}");
             }
         }
