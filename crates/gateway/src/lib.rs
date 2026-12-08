@@ -17,6 +17,7 @@ pub mod md;
 pub mod protocol;
 pub mod sessions;
 pub mod stats;
+pub mod telemetry;
 pub mod ws;
 
 use std::future::Future;
@@ -51,8 +52,9 @@ use crate::protocol::{
     ReportKind, SessionResponse, StatsResponse,
 };
 use crate::sessions::{CreateError, RestSessions};
-use crate::stats::Stats;
+use crate::stats::{CommandKind, Stats};
 use crate::ws::{ConnSlot, Encoding};
+use tracing::Instrument;
 
 /// State shared by every request handler.
 #[derive(Debug, Clone)]
@@ -112,6 +114,7 @@ impl AppState {
 #[derive(Debug)]
 pub struct Gateway {
     state: AppState,
+    _metrics: telemetry::Metrics,
 }
 
 impl Gateway {
@@ -147,7 +150,17 @@ impl Gateway {
         let stop = state.stopping.clone();
         tokio::spawn(async move { sampler.sample_rate(Duration::from_secs(1), stop).await });
         tokio::spawn(reap(state.clone()));
-        Ok(Self { state })
+        let period = state.config.latency_log_period;
+        if !period.is_zero() {
+            let stats = state.stats.clone();
+            let stop = state.stopping.clone();
+            tokio::spawn(telemetry::latency_log(stats, period, stop));
+        }
+        let metrics = telemetry::register_metrics(&state);
+        Ok(Self {
+            state,
+            _metrics: metrics,
+        })
     }
 
     /// The HTTP/WebSocket routes. Serve them with
@@ -236,12 +249,32 @@ pub fn router(state: AppState) -> Router {
         .route("/stats", get(get_stats))
         .route("/ws", get(ws_json))
         .route("/ws/bin", get(ws_binary))
-        .route_layer(middleware::from_fn_with_state(state.clone(), ip_rate_limit));
+        .route_layer(middleware::from_fn_with_state(state.clone(), ip_rate_limit))
+        .route_layer(middleware::from_fn(http_span));
     Router::new()
         .route("/health", get(health))
         .merge(limited)
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
+}
+
+/// A trace span per HTTP request (route template, not the raw path).
+async fn http_span(req: HttpRequest, next: Next) -> Response {
+    let route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or_else(|| req.uri().path().to_owned(), |p| p.as_str().to_owned());
+    let span = tracing::info_span!(
+        parent: None,
+        "http_request",
+        http.request.method = %req.method(),
+        http.route = %route,
+        http.response.status_code = tracing::field::Empty,
+    );
+    telemetry::stamp(&span);
+    let response = next.run(req).instrument(span.clone()).await;
+    span.record("http.response.status_code", response.status().as_u16());
+    response
 }
 
 /// Per-IP token bucket shared with WebSocket messages.
@@ -254,6 +287,7 @@ async fn ip_rate_limit(
     if state.ip_limits.allow(ip) {
         next.run(req).await
     } else {
+        state.stats.reject(Reason::RateLimited);
         error_response(
             StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::RateLimited,
@@ -363,20 +397,23 @@ async fn rest_round_trip(
     let request = match checked {
         Ok(r) => r,
         Err(reason) => {
+            state.stats.reject(reason);
             return reports_response(vec![ExecReport {
                 reason: Some(reason),
                 ..reject
-            }])
+            }]);
         }
     };
     let (tx, rx) = oneshot::channel();
     let submission = Submission {
         request,
         owner,
+        span: telemetry::order_span(CommandKind::of(&request), true),
         t0: Instant::now(),
         reply: Some(tx),
     };
     if let Err(reason) = ws::submit(&state.bridge, submission) {
+        state.stats.reject(reason);
         return reports_response(vec![ExecReport {
             reason: Some(reason),
             ..reject
@@ -473,6 +510,8 @@ async fn get_stats(State(state): State<AppState>) -> Json<StatsResponse> {
         commands_total: state.stats.commands_total(),
         orders_per_sec: state.stats.orders_per_sec(),
         latency: state.stats.latency(),
+        latency_window: state.stats.latency_window(),
+        latency_window_s: stats::ROLLING_WINDOW.as_secs(),
         feed_seq,
         engine_seq,
         connections: state.stats.connections.load(Ordering::Relaxed),
