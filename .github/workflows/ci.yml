@@ -27,6 +27,25 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      - name: Determinism (1M commands, release)
+        run: cargo test -p engine --release --locked determinism
+
+  miri:
+    name: miri
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install nightly with miri
+        run: rustup toolchain install nightly --profile minimal --component miri
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: miri
+      - name: Miri setup
+        run: cargo +nightly miri setup
+      - name: Miri (ring)
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: cargo +nightly miri test -p tickforge-ring --locked -- --skip two_thread_stress
 
   web:
     name: web
