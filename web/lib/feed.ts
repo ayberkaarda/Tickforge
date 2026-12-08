@@ -69,6 +69,12 @@ export interface FeedOptions {
   now?: () => number;
   /** Backoff bounds for reconnects (ms). */
   backoffMinMs?: number;
+  /**
+   * Give up on a socket that has not opened by then. A connection the browser blocks
+   * (e.g. by CSP) or a black-holed network never fires close, so without this the feed
+   * would sit in "connecting" forever.
+   */
+  connectTimeoutMs?: number;
   backoffMaxMs?: number;
 }
 
@@ -101,6 +107,7 @@ export class MarketFeed {
   private stopped = true;
   private attempt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private openTimer: ReturnType<typeof setTimeout> | null = null;
   private sweepSeq = 0;
   private recentTradeTimes: number[] = [];
   /** Sizes of recent taker orders (one per engine command), for the sweep size gate. */
@@ -117,6 +124,7 @@ export class MarketFeed {
       now: () => Date.now(),
       backoffMinMs: 250,
       backoffMaxMs: 5000,
+      connectTimeoutMs: 5000,
       socketFactory: (url) => new WebSocket(url) as unknown as WebSocketLike,
       ...opts,
     };
@@ -130,6 +138,7 @@ export class MarketFeed {
 
   stop(): void {
     this.stopped = true;
+    this.clearOpenTimer();
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     const ws = this.ws;
@@ -218,7 +227,21 @@ export class MarketFeed {
       return;
     }
     this.ws = ws;
+    this.clearOpenTimer();
+    this.openTimer = setTimeout(() => {
+      this.openTimer = null;
+      if (this.ws !== ws || ws.readyState === OPEN) return;
+      ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
+      try {
+        ws.close();
+      } catch {
+        /* never opened */
+      }
+      this.ws = null;
+      this.scheduleReconnect();
+    }, this.opts.connectTimeoutMs);
     ws.onopen = () => {
+      this.clearOpenTimer();
       this.awaitingSnapshot = true;
       ws.send(JSON.stringify({ type: "subscribe", conflate_ms: this.opts.conflateMs }));
     };
@@ -237,9 +260,15 @@ export class MarketFeed {
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
+      this.clearOpenTimer();
       this.ws = null;
       this.scheduleReconnect();
     };
+  }
+
+  private clearOpenTimer(): void {
+    if (this.openTimer) clearTimeout(this.openTimer);
+    this.openTimer = null;
   }
 
   private scheduleReconnect(): void {

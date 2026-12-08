@@ -214,6 +214,23 @@ describe("MarketFeed", () => {
     expect(feed.reconnects).toBe(1);
   });
 
+  it("gives up on a socket that never opens and retries", () => {
+    FakeSocket.all = [];
+    const feed = new MarketFeed({ url: "ws://gw/ws", socketFactory: FakeSocket.factory, connectTimeoutMs: 5_000 });
+    feed.start();
+    expect(feed.state).toBe("connecting");
+    vi.advanceTimersByTime(4_999);
+    expect(feed.state).toBe("connecting");
+    vi.advanceTimersByTime(1);
+    expect(feed.state).toBe("offline");
+    vi.advanceTimersByTime(300);
+    expect(FakeSocket.all).toHaveLength(2);
+    FakeSocket.last().open();
+    vi.advanceTimersByTime(10_000);
+    expect(FakeSocket.all).toHaveLength(2);
+    feed.stop();
+  });
+
   it("backs off longer after repeated failures, capped", () => {
     const { feed, ws } = setup();
     ws.drop();

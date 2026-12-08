@@ -4,16 +4,24 @@
 
 import { NextResponse, type NextRequest } from "next/server";
 
+/**
+ * The host the browser used, from the Host header. `req.nextUrl` is not it: behind the
+ * standalone server it carries the bind address (0.0.0.0), not what the browser typed.
+ */
+export function browserHost(req: Pick<NextRequest, "headers">): { host: string; hostname: string } | null {
+  const host = (req.headers.get("host") ?? "").trim();
+  const m = /^(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::(\d{1,5}))?$/.exec(host);
+  return m ? { host, hostname: m[1] } : null;
+}
+
 /** Origins the browser may open WebSockets to, mirroring the client's URL resolution. */
-export function gatewayWsSources(req: NextRequest): string {
-  const configured = process.env.GATEWAY_WS_URL;
+export function gatewayWsSources(req: Pick<NextRequest, "headers">, configured = process.env.GATEWAY_WS_URL): string {
   if (configured && /^wss?:\/\//.test(configured)) return new URL(configured).origin;
-  if (configured && configured.startsWith("/")) {
-    const host = req.headers.get("host") ?? req.nextUrl.host;
-    return `ws://${host} wss://${host}`;
-  }
-  const hostname = req.nextUrl.hostname;
-  return `ws://${hostname}:8080 wss://${hostname}:8080`;
+  const h = browserHost(req);
+  // A malformed Host gets no WebSocket source rather than a wildcard.
+  if (!h) return "";
+  if (configured && configured.startsWith("/")) return `ws://${h.host} wss://${h.host}`;
+  return `ws://${h.hostname}:8080 wss://${h.hostname}:8080`;
 }
 
 export function proxy(req: NextRequest) {
@@ -26,7 +34,7 @@ export function proxy(req: NextRequest) {
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data:",
     "font-src 'self'",
-    `connect-src 'self' ${gatewayWsSources(req)}`,
+    `connect-src 'self' ${gatewayWsSources(req)}`.trim(),
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",

@@ -93,6 +93,17 @@ describe("OrderSession", () => {
     expect(s.openOrders()).toEqual([]);
   });
 
+  it("gives up on a socket that never opens and retries", () => {
+    FakeSocket.all = [];
+    const s = new OrderSession({ url: "ws://gw/ws", socketFactory: FakeSocket.factory });
+    s.start();
+    vi.advanceTimersByTime(5_000);
+    expect(s.state).toBe("offline");
+    vi.advanceTimersByTime(300);
+    expect(FakeSocket.all).toHaveLength(2);
+    s.stop();
+  });
+
   it("resolves the oldest waiting request on an error reply", () => {
     const { s, ws } = setup();
     s.place({ side: "buy", type: "limit", price: 100, qty: 10 });

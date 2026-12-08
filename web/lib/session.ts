@@ -65,6 +65,8 @@ export interface SessionOptions {
 const OPEN = 1;
 /** A request with no report after this long is given up on (its entry is dropped). */
 export const PENDING_TIMEOUT_MS = 10_000;
+/** Give up on a socket that has not opened by then and retry. */
+export const CONNECT_TIMEOUT_MS = 5_000;
 
 export class OrderSession {
   state: SessionState = "idle";
@@ -78,6 +80,7 @@ export class OrderSession {
   private attempt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private expiryTimer: ReturnType<typeof setInterval> | null = null;
+  private openTimer: ReturnType<typeof setTimeout> | null = null;
   private nextClientId = 1;
   private nextExecId = 1;
   private readonly pendingNew = new Map<number, Pending>();
@@ -104,6 +107,7 @@ export class OrderSession {
   stop(): void {
     this.stopped = true;
     this.stopExpiry();
+    this.clearOpenTimer();
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     const ws = this.ws;
@@ -213,6 +217,11 @@ export class OrderSession {
     else if (kind === "op") this.pendingOrderOps.delete(key);
   }
 
+  private clearOpenTimer(): void {
+    if (this.openTimer) clearTimeout(this.openTimer);
+    this.openTimer = null;
+  }
+
   private stopExpiry(): void {
     if (this.expiryTimer) clearInterval(this.expiryTimer);
     this.expiryTimer = null;
@@ -233,7 +242,22 @@ export class OrderSession {
       return;
     }
     this.ws = ws;
+    // A socket that never opens (blocked by the browser, black-holed) never closes either.
+    this.clearOpenTimer();
+    this.openTimer = setTimeout(() => {
+      this.openTimer = null;
+      if (this.ws !== ws || ws.readyState === OPEN) return;
+      ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
+      try {
+        ws.close();
+      } catch {
+        /* never opened */
+      }
+      this.ws = null;
+      this.scheduleReconnect();
+    }, CONNECT_TIMEOUT_MS);
     ws.onopen = () => {
+      this.clearOpenTimer();
       this.attempt = 0;
       this.stopExpiry();
       this.expiryTimer = setInterval(() => this.expirePending(), 2000);
@@ -254,6 +278,7 @@ export class OrderSession {
       if (this.ws !== ws) return;
       this.ws = null;
       this.stopExpiry();
+      this.clearOpenTimer();
       if (this.orders.size) {
         this.orders.clear();
         this.note("note", "session dropped, open orders cancelled");
