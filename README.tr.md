@@ -136,7 +136,12 @@ Güncel durum [docs/STATUS.md](docs/STATUS.md) dosyasında izlenir.
 
 ### Tasarım kararları
 
-Belirlenecek. Mimari karar kayıtları [docs/adr/](docs/adr/) altında tutulacak; şablon [docs/adr/0000-template.md](docs/adr/0000-template.md) dosyasıdır. Planlanan konular: veri yapıları, halka tamponu seçimi ve birleştirme.
+Mimari karar kayıtları [docs/adr/](docs/adr/) altında tutulur; şablon [docs/adr/0000-template.md](docs/adr/0000-template.md) dosyasıdır.
+
+- [ADR 0001: Emir defteri veri yapıları](docs/adr/0001-order-book-data-structures.md)
+- [ADR 0002: Geçit ile motor arasındaki SPSC halka tamponu](docs/adr/0002-spsc-ring-buffer.md)
+
+Planlanan konu: birleştirme.
 
 ## Proje yapısı
 
