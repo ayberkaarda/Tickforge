@@ -1,0 +1,8 @@
+﻿.*
+**/target
+**/node_modules
+web/.next
+web/out
+web/*.tsbuildinfo
+docs
+*.md
