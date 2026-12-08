@@ -96,6 +96,19 @@ dependencies = [
 [[package]]
 name = "bots"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "engine",
+ "futures-util",
+ "gateway",
+ "postcard",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "byteorder"
