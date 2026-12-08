@@ -1,6 +1,7 @@
 # Status
 
-- Current phase: P1 order book and matching (BTreeMap baseline), implementation done, pending review and PR
+- Current phase: P2 engine thread and ring buffers, implemented and reviewed, PR open
 - Open PR: none
-- Last CI: none for P1 yet (local fmt, clippy `-D warnings`, `cargo test -p engine` debug and release green)
-- Next step: P2, engine thread, sequencer, inbound/outbound ring buffers, deterministic replay test
+- Last CI: none for P2 yet (local fmt, clippy `-D warnings`, `cargo test --workspace`, `cargo test -p engine --release determinism` green)
+- Done in P2: `tickforge-ring` SPSC ring (power-of-two, cache-padded counters, batch pop); `engine::runtime` (sequencer, engine thread, clean shutdown, optional core pinning via the `affinity` feature); `engine::replay` seeded command generator; `engine::codec` stable binary log format and FNV-1a output hash; `replay` example
+- Next step: P3, gateway order entry, exec reports, snapshot + delta market data with gap recovery

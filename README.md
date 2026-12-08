@@ -136,7 +136,12 @@ The current state is tracked in [docs/STATUS.md](docs/STATUS.md).
 
 ### Design decisions
 
-TBD. Architecture decision records will live in [docs/adr/](docs/adr/); the template is [docs/adr/0000-template.md](docs/adr/0000-template.md). Planned topics: data structures, ring buffer choice and conflation.
+Architecture decision records live in [docs/adr/](docs/adr/); the template is [docs/adr/0000-template.md](docs/adr/0000-template.md).
+
+- [ADR 0001: Order book data structures](docs/adr/0001-order-book-data-structures.md)
+- [ADR 0002: SPSC ring buffer between gateway and engine](docs/adr/0002-spsc-ring-buffer.md)
+
+Planned topic: conflation.
 
 ## Project structure
 
