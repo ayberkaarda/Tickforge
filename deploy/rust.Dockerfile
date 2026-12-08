@@ -4,9 +4,16 @@
 FROM rust:1.99.1-bookworm AS builder
 WORKDIR /src
 COPY . .
+# The target directory is a cache shared by every build. Cargo decides whether
+# a workspace crate is fresh by file mtime, and COPY keeps the context's mtimes,
+# so sources older than the cached build (an older checkout, an archive) would
+# be skipped and a stale crate linked in. Touching the workspace sources makes
+# cargo rebuild them; dependencies stay cached. This step only runs when the
+# copied context changed.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p gateway -p bots \
+    find crates -type f -exec touch {} + \
+    && cargo build --release --locked -p gateway -p bots \
     && mkdir -p /out \
     && cp target/release/gateway target/release/bots /out/
 
