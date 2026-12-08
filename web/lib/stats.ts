@@ -1,6 +1,6 @@
 // Polls the gateway's /stats (through the web server's proxy) once a second.
 
-import type { StatsResponse } from "./protocol";
+import type { LatencyStats, StatsResponse } from "./protocol";
 
 export class StatsPoller {
   latest: StatsResponse | null = null;
@@ -46,6 +46,27 @@ export class StatsPoller {
     this.version++;
     if (!this.stopped) this.timer = setTimeout(() => void this.tick(), this.intervalMs);
   }
+}
+
+export interface LiveLatency {
+  l: LatencyStats;
+  /** True when the figures cover only the gateway's last rolling window. */
+  windowed: boolean;
+  /** "last 10 s" or "since start". */
+  span: string;
+}
+
+/**
+ * The latency the terminal shows live: the last completed rolling window, so the figures
+ * follow the current load, falling back to the all-time histogram when that window was
+ * idle or the gateway does not report one. Null before any command completed.
+ */
+export function liveLatency(s: StatsResponse | null | undefined): LiveLatency | null {
+  if (!s) return null;
+  const w = s.latency_window;
+  if (w && w.count > 0) return { l: w, windowed: true, span: `last ${s.latency_window_s ?? 10} s` };
+  if (s.latency && s.latency.count > 0) return { l: s.latency, windowed: false, span: "since start" };
+  return null;
 }
 
 /** Gauge scale: the smallest 1, 2.5 or 5 x 10^k that holds the peak with headroom. */

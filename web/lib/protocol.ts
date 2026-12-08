@@ -92,7 +92,12 @@ export interface LatencyStats {
 export interface StatsResponse {
   commands_total: number;
   orders_per_sec: number;
+  /** Every command since the gateway started. */
   latency: LatencyStats;
+  /** The last completed rolling window only (count 0 when it was idle); absent on older gateways. */
+  latency_window?: LatencyStats;
+  /** Length of that window in seconds. */
+  latency_window_s?: number;
   feed_seq: number;
   engine_seq: number;
   connections: number;

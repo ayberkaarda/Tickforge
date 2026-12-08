@@ -19,15 +19,24 @@ test("terminal loads live and an order goes in, is amended and cancelled", async
   await expect.poll(async () => Number(await root.getAttribute("data-levels"))).toBeGreaterThan(4);
   await expect(page.getByRole("heading", { level: 1 })).not.toHaveText(/Waiting/);
   await expect(page.getByTestId("tape").locator(".tf-trade").first()).toBeVisible();
+  // Live latency comes from the gateway's rolling window once it has one completed.
+  await expect(page.getByTestId("latency-span")).toHaveText(/^µs, (last \d+ s|since start)$/);
 
-  // A bid well behind the touch, so it rests.
+  // A bid far behind the touch, so it rests even if a sweep moves the market meanwhile.
   const book = (await (await request.get(`${GATEWAY_URL}/book?depth=1`)).json()) as { bids: Array<{ price: number }> };
-  const price = ((book.bids[0].price - 12) / 100).toFixed(2);
+  const price = ((book.bids[0].price - 60) / 100).toFixed(2);
   await page.getByRole("button", { name: "Buy", exact: true }).click();
   await page.getByRole("button", { name: "Limit", exact: true }).click();
-  await page.getByLabel("Price").fill(price);
+  // The untouched price follows the market; clear it first so the typed price always lands
+  // as a change, then check the slip holds it before sending.
+  const priceBox = page.getByLabel("Price");
+  await priceBox.fill("");
+  await priceBox.fill(price);
+  await expect(priceBox).toHaveValue(price);
   await page.getByLabel("Quantity").fill("7");
-  await page.getByRole("button", { name: `Buy 7 limit ${price}` }).click();
+  const place = page.getByRole("button", { name: `Buy 7 limit ${price}` });
+  await expect(place).toBeEnabled();
+  await place.click();
 
   const own = page.getByTestId("own-orders");
   const row = own.locator(".tf-own-row").filter({ hasText: price });

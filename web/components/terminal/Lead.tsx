@@ -1,6 +1,7 @@
 import { clockFull, midPx, px } from "@/lib/format";
 import { Glyph } from "@/components/Glyph";
 import { story } from "@/lib/story";
+import { liveLatency } from "@/lib/stats";
 import type { Runtime } from "./runtime";
 
 /** Kicker, live headline and deck beside the giant last price. */
@@ -11,7 +12,7 @@ export function Lead({ rt, now }: { rt: Runtime; now: number }) {
   const asks = book.levels("sell");
   const mid = feed.mid();
   const center = feed.center();
-  const lat = stats.latest?.latency;
+  const lat = liveLatency(stats.latest);
   const s = story({
     state: feed.state,
     ready: book.ready,
@@ -22,7 +23,8 @@ export function Lead({ rt, now }: { rt: Runtime; now: number }) {
     sweep: feed.sweep,
     ownSweep: feed.sweep ? session.isOwnEngineSeq(feed.sweep.engineSeq) : false,
     opsPerSec: stats.latest ? stats.latest.orders_per_sec : null,
-    p99us: lat && lat.count > 0 ? lat.p99_us : null,
+    p99us: lat ? lat.l.p99_us : null,
+    p99span: lat?.span ?? null,
     now,
   });
   const chg = feed.lastPrice !== null && feed.openPrice !== null ? feed.lastPrice - feed.openPrice : null;
