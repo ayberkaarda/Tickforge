@@ -506,11 +506,12 @@ async fn get_book(State(state): State<AppState>, Query(q): Query<BookQuery>) -> 
 
 async fn get_stats(State(state): State<AppState>) -> Json<StatsResponse> {
     let (feed_seq, engine_seq) = state.md.seqs();
+    let (latency, latency_window) = state.stats.latency_both();
     Json(StatsResponse {
         commands_total: state.stats.commands_total(),
         orders_per_sec: state.stats.orders_per_sec(),
-        latency: state.stats.latency(),
-        latency_window: state.stats.latency_window(),
+        latency,
+        latency_window,
         latency_window_s: stats::ROLLING_WINDOW.as_secs(),
         feed_seq,
         engine_seq,

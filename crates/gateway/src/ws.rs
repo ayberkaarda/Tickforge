@@ -250,7 +250,6 @@ pub(crate) async fn serve_socket(
         "ws_session",
         session = tracing::field::Empty,
         encoding = ?enc,
-        client.address = %ip,
     );
     telemetry::stamp(&span);
     serve_socket_inner(socket, state, enc, ip, slot)
@@ -288,7 +287,7 @@ async fn serve_socket_inner(
     let period = config.ping_interval.max(Duration::from_millis(10));
     let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    tracing::info!(session = conn.session.id, ?enc, %ip, "socket open");
+    tracing::debug!(session = conn.session.id, ?enc, %ip, "socket open");
 
     loop {
         let wake = tokio::select! {
@@ -398,7 +397,7 @@ async fn serve_socket_inner(
             .send(BridgeMsg::OwnerClosed(conn.session.id))
             .await;
     }
-    tracing::info!(session = conn.session.id, "socket closed");
+    tracing::debug!(session = conn.session.id, "socket closed");
 }
 
 impl Conn {

@@ -49,14 +49,32 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
-    /// Flushes and stops the exporters. Call outside the tokio runtime (the
-    /// HTTP exporter is blocking).
+    /// Longest [`Telemetry::shutdown`] waits for the final flush.
+    pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Flushes and stops the exporters, giving up after
+    /// [`Telemetry::SHUTDOWN_TIMEOUT`] (a collector that accepts but never
+    /// answers must not hold up the process past its stop grace period).
+    /// Call outside the tokio runtime (the HTTP exporter is blocking).
     pub fn shutdown(self) {
-        if let Some(t) = self.tracer {
-            let _ = t.shutdown();
+        if self.tracer.is_none() && self.meter.is_none() {
+            return;
         }
-        if let Some(m) = self.meter {
-            let _ = m.shutdown();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("otel-shutdown".into())
+            .spawn(move || {
+                if let Some(t) = self.tracer {
+                    let _ = t.shutdown_with_timeout(Self::SHUTDOWN_TIMEOUT);
+                }
+                if let Some(m) = self.meter {
+                    let _ = m.shutdown();
+                }
+                let _ = done_tx.send(());
+            });
+        if spawned.is_ok() && done_rx.recv_timeout(Self::SHUTDOWN_TIMEOUT).is_err() {
+            // The flush thread is abandoned; the process exits without it.
+            tracing::warn!("telemetry flush did not finish in time, dropping it");
         }
     }
 }
@@ -163,16 +181,18 @@ pub fn init() -> Telemetry {
 #[derive(Debug, Clone)]
 struct LogTraceId(String);
 
-/// Gives `span` its OTel trace id now and attaches it for the log formatter.
-/// No-op when trace export is off.
-pub(crate) fn stamp(span: &Span) {
+/// Starts `span`'s OTel span now (taking the sampling decision) and, when it
+/// is sampled, attaches its trace id for the log formatter, so every trace id
+/// in the logs can be found in Tempo. Returns whether it is sampled; always
+/// false when trace export is off.
+pub(crate) fn stamp(span: &Span) -> bool {
     if !OTEL_ENABLED.load(Ordering::Relaxed) || span.is_disabled() {
-        return;
+        return false;
     }
     let cx = span.context();
     let sc = cx.span().span_context().clone();
-    if !sc.is_valid() {
-        return;
+    if !sc.is_valid() || !sc.is_sampled() {
+        return false;
     }
     let trace_id = LogTraceId(sc.trace_id().to_string());
     span.with_subscriber(|(id, dispatch)| {
@@ -182,12 +202,17 @@ pub(crate) fn stamp(span: &Span) {
             }
         }
     });
+    true
 }
 
 /// A root span for one order command, closed by the bridge when the engine
 /// has answered. `rest` orders nest under their HTTP request span.
+/// [`Span::none`] unless trace export is on and the trace is sampled.
 pub(crate) fn order_span(kind: CommandKind, rest: bool) -> Span {
     use tracing::field::Empty;
+    if !OTEL_ENABLED.load(Ordering::Relaxed) {
+        return Span::none();
+    }
     let span = if rest {
         tracing::info_span!(
             "order",
@@ -210,8 +235,13 @@ pub(crate) fn order_span(kind: CommandKind, rest: bool) -> Span {
             engine_us = Empty,
         )
     };
-    stamp(&span);
-    span
+    // Unsampled order spans are dropped here, on the connection's task, so
+    // the bridge thread does no tracing work for them.
+    if stamp(&span) {
+        span
+    } else {
+        Span::none()
+    }
 }
 
 /// JSON event format that puts the enclosing trace's `trace_id` first.

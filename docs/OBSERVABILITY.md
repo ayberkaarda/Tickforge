@@ -28,9 +28,21 @@ docker compose -f deploy/docker-compose.yml --profile demo --profile observabili
 
 | Service | URL on the host | Notes |
 |---|---|---|
-| Grafana | http://localhost:3001 | Anonymous viewer; home dashboard "Tickforge gateway". Admin password `TICKFORGE_GRAFANA_ADMIN_PASSWORD` (default `admin`). |
+| Grafana | http://localhost:3001 | Read-only: anonymous Viewer, home dashboard "Tickforge gateway". Login form and basic auth are off (see below). |
 | Prometheus | http://localhost:9090 | Scrapes the collector every 5 s. |
 | OTLP/HTTP | http://localhost:4318 | For a gateway running outside Compose. |
+
+Every port is published on `127.0.0.1` only. To expose them deliberately (for
+example to another machine on a trusted network) set `TICKFORGE_PUBLISH_IP`
+(e.g. `0.0.0.0`). Prometheus runs without `--web.enable-lifecycle`, so its
+`/-/quit` and `/-/reload` endpoints are off.
+
+Grafana is a viewer, not an admin console: anonymous users get the Viewer role,
+and both the login form and basic auth are disabled, so the admin account cannot
+be used over the network whatever its password. To administer it, set
+`TICKFORGE_GRAFANA_ADMIN_PASSWORD` to a password of your own together with
+`TICKFORGE_GRAFANA_LOGIN_DISABLED=false` (and `TICKFORGE_GRAFANA_BASIC_AUTH=true`
+for the API), and keep the port on loopback.
 
 Every published port can be moved with an environment variable
 (`TICKFORGE_GRAFANA_PORT`, `TICKFORGE_PROMETHEUS_PORT`, `TICKFORGE_OTLP_PORT`,
@@ -50,7 +62,10 @@ Export is switched on by `OTEL_EXPORTER_OTLP_ENDPOINT` (Compose sets it to
 `http://otel-collector:4318`; set it empty to turn export off). Exporters run on
 their own threads with bounded queues: when the collector is missing or down,
 batches are dropped and the gateway keeps serving. Nothing on the order path
-waits for telemetry.
+waits for telemetry. On exit the final flush is given at most 2 s
+(`Telemetry::SHUTDOWN_TIMEOUT`), so a collector that accepts connections but
+never answers cannot hold the gateway past Compose's 10 s stop grace period
+(`tests/telemetry_dead_collector.rs`).
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -102,9 +117,16 @@ interpolated; `GET /stats` keeps exact HDR percentiles since start.
 `GET /stats` keeps `latency` (every command since the gateway started, exact
 HDR percentiles) and adds `latency_window` (same shape: `count`, `p50_us`,
 `p99_us`, `p999_us`, `max_us`) over the most recent completed window of
-`latency_window_s` seconds (10). Two HDR histograms are swapped at each window
-boundary; `count` is 0 when that window had no commands. Use `latency_window`
-for a live display: the cumulative figures keep a single bad minute forever.
+`latency_window_s` seconds (10); `count` is 0 when that window had no commands.
+Use `latency_window` for a live display: the cumulative figures keep a single
+bad minute forever.
+
+The bridge records into one small "delta" histogram. `/stats` (and a 1 s
+background tick, so the window keeps moving without readers) swaps it out in
+O(1) and merges it into the cumulative and rolling histograms under a separate
+lock, so a `/stats` request never makes the bridge wait for a copy or a
+percentile walk. A sample lands in the 10 s window in which it was merged, at
+most 1 s after it was recorded.
 
 ## Traces
 
@@ -117,20 +139,28 @@ Spans (all with target `gateway`; only these are exported):
   request span.
 - `http_request`: one per HTTP request except `/health`, with `http.route`,
   method and status.
-- `ws_session`: one per WebSocket connection, from upgrade to close.
+- `ws_session`: one per WebSocket connection, from upgrade to close, with the
+  session number and encoding. The client address is not exported; it appears
+  only in the local `socket open` debug log.
 
 The sampler keeps `TICKFORGE_TRACE_RATIO` of root traces (1% by default, about
-5 order traces per second under the demo load). The dashboard lists recent
+5 order traces per second under the demo load). The decision is taken when the
+gateway accepts an order: an unsampled order (and every order when export is
+off) is handed to the bridge without a span, so the bridge thread does no
+tracing work for it. `tests/telemetry_span_record_cost.rs` measures the
+difference: closing a recorded order span under the JSON log layer costs about
+3 µs on the bridge thread, the unsampled path about 2 ns. The dashboard lists recent
 `order` traces from Tempo; Grafana's Explore view searches them with TraceQL,
 e.g. `{resource.service.name="tickforge-gateway" && name="order" && span.latency_us > 1000}`.
 
 ## Logs
 
-One JSON object per line. A line written inside a traced span starts with that
-trace's id, so a log line can be looked up in Tempo:
+One JSON object per line. A line written inside a sampled trace starts with
+that trace's id, so every `trace_id` in the logs can be looked up in Tempo
+(lines in unsampled spans carry none). For example, with `RUST_LOG=debug`:
 
 ```json
-{"trace_id":"e5b23e9d3563d499ff728c79687164b9","timestamp":"2026-12-08T22:27:08.056788Z","level":"INFO","fields":{"message":"socket open","session":1,"enc":"Binary","ip":"172.27.0.4"},"target":"gateway::ws","span":{"client.address":"172.27.0.4","encoding":"Binary","session":1,"name":"ws_session"}}
+{"trace_id":"e5b23e9d3563d499ff728c79687164b9","timestamp":"2026-12-08T22:27:08.056788Z","level":"DEBUG","fields":{"message":"socket open","session":1,"enc":"Binary","ip":"172.27.0.4"},"target":"gateway::ws","span":{"encoding":"Binary","session":1,"name":"ws_session"}}
 ```
 
 Every 10 s the gateway also logs a `latency window` line (target
@@ -195,7 +225,7 @@ gateway restarted between runs, variants interleaved. Percentiles are `/stats`
   and never takes the mutex) and snapshots (they hold it only to copy at most
   1 000 levels per side); the tokio hand-off (`inbox`
   p50 2 to 30 µs); the `/stats` request (it walked the histogram while holding
-  the lock the bridge records into; it now copies the histogram out first).
+  the lock the bridge records into; see the next section).
 - **Measurement artefact:** `/stats` percentiles are cumulative since start, so
   one bad minute on the host sets p99.9 and max for the rest of the process's
   life. The windowed log line and the OTel histogram (rates over 1 minute) show
@@ -205,7 +235,9 @@ gateway restarted between runs, variants interleaved. Percentiles are `/stats`
 
 - Stage timestamps, thread scheduler counters, the bridge stall detector, the
   windowed `latency window` log and the OTel latency histograms (this document).
-- `/stats` no longer holds the histogram lock while computing percentiles.
+- `/stats` no longer copies or walks a histogram under the bridge's lock (O(1)
+  swap of a delta histogram, merged elsewhere).
+- Unsampled orders cost the bridge no tracing work (see Traces).
 - `/stats` adds `latency_window` / `latency_window_s` (last completed 10 s
   window) next to the unchanged cumulative `latency`.
 - `GatewayConfig::bridge_busy_poll` / `TICKFORGE_BRIDGE_BUSY_POLL_MS`: keep the

@@ -254,14 +254,30 @@ impl Rolling {
     }
 }
 
+fn new_histogram() -> Histogram<u64> {
+    Histogram::new_with_bounds(1, Stats::MAX_NANOS, 3).expect("valid histogram bounds")
+}
+
+/// Reader-side latency histograms (see [`Stats::refresh`]).
+#[derive(Debug)]
+struct Totals {
+    /// Swapped with the bridge's `delta`; empty between refreshes.
+    spare: Histogram<u64>,
+    cumulative: Histogram<u64>,
+    rolling: Rolling,
+}
+
 /// Shared counters; the bridge writes, `/stats`, the metric callbacks and the
 /// latency log read.
 #[derive(Debug)]
 pub struct Stats {
-    /// Since start (`/stats` `latency`).
-    cumulative: Mutex<Histogram<u64>>,
-    /// Last completed [`ROLLING_WINDOW`] (`/stats` `latency_window`).
-    rolling: Mutex<Rolling>,
+    /// Totals recorded by the bridge since the last [`Stats::refresh`]. The
+    /// only histogram the bridge locks for the `/stats` figures; readers take
+    /// it out with an O(1) swap.
+    delta: Mutex<Histogram<u64>>,
+    /// Cumulative and rolling histograms, merged from `delta` by readers
+    /// outside the bridge's lock.
+    totals: Mutex<Totals>,
     /// Since the last [`Stats::take_window`].
     window: Mutex<Histograms>,
     otel: OtelLatency,
@@ -293,10 +309,12 @@ impl Stats {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            cumulative: Mutex::new(
-                Histogram::new_with_bounds(1, Self::MAX_NANOS, 3).expect("valid histogram bounds"),
-            ),
-            rolling: Mutex::new(Rolling::new()),
+            delta: Mutex::new(new_histogram()),
+            totals: Mutex::new(Totals {
+                spare: new_histogram(),
+                cumulative: new_histogram(),
+                rolling: Rolling::new(),
+            }),
             window: Mutex::new(Histograms::new()),
             otel: OtelLatency::new(),
             commands: AtomicU64::new(0),
@@ -366,21 +384,10 @@ impl Stats {
             return;
         }
         {
-            let mut h = self
-                .cumulative
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut h = self.delta.lock().unwrap_or_else(PoisonError::into_inner);
             for s in samples {
                 let nanos = u64::try_from(s.total.as_nanos()).unwrap_or(u64::MAX);
                 h.saturating_record(nanos.clamp(1, Self::MAX_NANOS));
-            }
-        }
-        {
-            let mut r = self.rolling.lock().unwrap_or_else(PoisonError::into_inner);
-            r.rotate(Instant::now());
-            for s in samples {
-                let nanos = u64::try_from(s.total.as_nanos()).unwrap_or(u64::MAX);
-                r.current.saturating_record(nanos.clamp(1, Self::MAX_NANOS));
             }
         }
         {
@@ -405,29 +412,44 @@ impl Stats {
         self.rate_milli.load(Ordering::Relaxed) as f64 / 1000.0
     }
 
+    /// Moves what the bridge recorded since the last call into the
+    /// cumulative and rolling histograms. The bridge's lock is held only for
+    /// a swap of two histograms; merging happens under `totals`.
+    fn refresh(&self) -> std::sync::MutexGuard<'_, Totals> {
+        let mut guard = self.totals.lock().unwrap_or_else(PoisonError::into_inner);
+        let t = &mut *guard;
+        std::mem::swap(
+            &mut *self.delta.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut t.spare,
+        );
+        t.rolling.rotate(Instant::now());
+        if !t.spare.is_empty() {
+            // Same bounds on both sides, so `add` cannot fail.
+            let _ = t.cumulative.add(&t.spare);
+            let _ = t.rolling.current.add(&t.spare);
+            t.spare.reset();
+        }
+        guard
+    }
+
     /// Percentiles since start, in microseconds.
     #[must_use]
     pub fn latency(&self) -> LatencyStats {
-        // Copy out under the lock so the bridge never waits for the quantile
-        // walk.
-        let h = self
-            .cumulative
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        percentiles(&h)
+        percentiles(&self.refresh().cumulative)
     }
 
     /// Percentiles of the most recent completed [`ROLLING_WINDOW`], in
     /// microseconds.
     #[must_use]
     pub fn latency_window(&self) -> LatencyStats {
-        let h = {
-            let mut r = self.rolling.lock().unwrap_or_else(PoisonError::into_inner);
-            r.rotate(Instant::now());
-            r.last.clone()
-        };
-        percentiles(&h)
+        percentiles(&self.refresh().rolling.last)
+    }
+
+    /// Cumulative and rolling-window percentiles from one refresh.
+    #[must_use]
+    pub fn latency_both(&self) -> (LatencyStats, LatencyStats) {
+        let t = self.refresh();
+        (percentiles(&t.cumulative), percentiles(&t.rolling.last))
     }
 
     /// Percentiles of the samples recorded since the previous call (total
@@ -481,6 +503,8 @@ impl Stats {
                     .store((rate * 1000.0) as u64, Ordering::Relaxed);
             }
             last = now;
+            // Feed the rolling window even when nobody reads `/stats`.
+            drop(self.refresh());
         }
     }
 }
