@@ -1,0 +1,382 @@
+//! Wire protocol of the gateway. See `docs/PROTOCOL.md` for the full contract.
+//!
+//! Two encodings share the payload structs:
+//! - JSON (`/ws`, REST): [`ClientMsg`] in, [`ServerMsg`] out, both tagged by a
+//!   `"type"` field.
+//! - Binary (`/ws/bin`): postcard-encoded [`BinClientMsg`] in, [`BinServerMsg`]
+//!   out. Order entry and execution reports only; no market data.
+//!
+//! Payload structs never use `skip_serializing_if` or other map-only serde
+//! features, so the same struct encodes in both formats.
+
+use engine::Side;
+use serde::{Deserialize, Serialize};
+
+/// How an order is priced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderType {
+    /// Needs `price`; any unfilled remainder rests.
+    Limit,
+    /// Must not carry `price`; any unfilled remainder is cancelled.
+    Market,
+}
+
+/// Submit a new order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewOrderReq {
+    /// Chosen by the client and echoed on every report about this order.
+    pub client_order_id: u64,
+    pub side: Side,
+    pub order_type: OrderType,
+    /// Limit price in ticks; required for limit orders, forbidden for market orders.
+    pub price: Option<i64>,
+    /// Quantity in lots.
+    pub qty: i64,
+}
+
+/// Cancel a resting order owned by the sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelReq {
+    /// Gateway-assigned id from the order's `ack`.
+    pub order_id: u64,
+}
+
+/// Change the price and/or open quantity of a resting order owned by the sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmendReq {
+    pub order_id: u64,
+    /// New limit price; `None` keeps the current price.
+    pub price: Option<i64>,
+    /// New open (remaining) quantity.
+    pub qty: i64,
+}
+
+/// Body of `PATCH /orders/{id}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmendBody {
+    pub price: Option<i64>,
+    pub qty: i64,
+}
+
+/// Start (or restart) the market-data stream on this socket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscribeReq {
+    /// Conflation interval in milliseconds; `None` means raw (every delta).
+    #[serde(default)]
+    pub conflate_ms: Option<u64>,
+}
+
+/// JSON client-to-server message (`/ws`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {
+    NewOrder(NewOrderReq),
+    Cancel(CancelReq),
+    Amend(AmendReq),
+    Subscribe(SubscribeReq),
+    Unsubscribe,
+    /// Ask for a full book snapshot; on a subscribed socket the stream resumes
+    /// right after it.
+    Snapshot,
+    Ping,
+}
+
+/// Binary client-to-server message (`/ws/bin`, postcard).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinClientMsg {
+    NewOrder(NewOrderReq),
+    Cancel(CancelReq),
+    Amend(AmendReq),
+    Ping,
+}
+
+/// What an execution report says happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportKind {
+    /// The engine accepted the new order.
+    Ack,
+    /// A trade filled the order completely.
+    Fill,
+    /// A trade filled part of the order; `leaves_qty` is still open.
+    PartialFill,
+    /// The order left the book unfilled (user cancel, or a market order out of liquidity).
+    Cancelled,
+    /// The request was refused; nothing changed.
+    Rejected,
+    /// An amend was applied.
+    Amended,
+}
+
+/// Why a request was rejected or an order cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    // Cancel reasons.
+    UserRequested,
+    NoLiquidity,
+    // Gateway validation.
+    InvalidQty,
+    InvalidPrice,
+    MissingPrice,
+    UnexpectedPrice,
+    QtyTooLarge,
+    PriceOutOfRange,
+    /// No live order with this id is owned by the sender.
+    UnknownOrder,
+    RateLimited,
+    /// The gateway's command queue is full; retry later.
+    Overloaded,
+    /// The owner already has `max_open_orders` live orders.
+    TooManyOrders,
+    ShuttingDown,
+    // Engine rejects that can still happen after gateway validation.
+    DuplicateId,
+}
+
+/// Execution report sent to the owner of an order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecReport {
+    pub kind: ReportKind,
+    /// Gateway-assigned order id; `None` only for a new order rejected before
+    /// an id was assigned.
+    pub order_id: Option<u64>,
+    /// The client's id for the order (0 when unknown, e.g. cancel of an unknown order).
+    pub client_order_id: u64,
+    pub side: Option<Side>,
+    /// Limit price for ack/amended/cancelled, trade price for fills.
+    pub price: Option<i64>,
+    /// Quantity filled by this report (fills only, else 0).
+    pub last_qty: i64,
+    /// Quantity still open after this report.
+    pub leaves_qty: i64,
+    pub reason: Option<Reason>,
+    /// Engine sequence number of the command that produced it; 0 for gateway-local rejects.
+    pub engine_seq: u64,
+}
+
+impl ExecReport {
+    /// A gateway-local reject.
+    #[must_use]
+    pub const fn rejected(order_id: Option<u64>, client_order_id: u64, reason: Reason) -> Self {
+        Self {
+            kind: ReportKind::Rejected,
+            order_id,
+            client_order_id,
+            side: None,
+            price: None,
+            last_qty: 0,
+            leaves_qty: 0,
+            reason: Some(reason),
+            engine_seq: 0,
+        }
+    }
+}
+
+/// One aggregated price level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Level {
+    pub price: i64,
+    pub qty: i64,
+}
+
+/// Full (or depth-limited) L2 book as of feed sequence `seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BookSnapshot {
+    /// Last feed sequence number reflected in this book. Apply only messages
+    /// with `seq > this`.
+    pub seq: u64,
+    /// Last engine sequence number reflected in this book.
+    pub engine_seq: u64,
+    /// Best (highest) first.
+    pub bids: Vec<Level>,
+    /// Best (lowest) first.
+    pub asks: Vec<Level>,
+}
+
+/// New aggregate quantity at one level; `qty == 0` removes the level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookDelta {
+    pub seq: u64,
+    pub engine_seq: u64,
+    pub side: Side,
+    pub price: i64,
+    pub qty: i64,
+}
+
+/// A public trade print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TradeMsg {
+    pub seq: u64,
+    pub engine_seq: u64,
+    pub price: i64,
+    pub qty: i64,
+    /// Side of the incoming (taker) order.
+    pub aggressor: Side,
+}
+
+/// Latest quantity of a level changed during a conflation interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LevelUpdate {
+    pub side: Side,
+    pub price: i64,
+    pub qty: i64,
+}
+
+/// Everything that happened on the feed in `from_seq..=seq`, conflated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflatedMsg {
+    /// First feed sequence covered. A client must have applied exactly
+    /// `from_seq - 1` before applying this message.
+    pub from_seq: u64,
+    /// Last feed sequence covered.
+    pub seq: u64,
+    pub engine_seq: u64,
+    /// At most one entry per (side, price): its quantity at the end of the interval.
+    pub levels: Vec<LevelUpdate>,
+    /// Trades of the interval in order, capped; see `trades_omitted`.
+    pub trades: Vec<TradeMsg>,
+    /// Trades of the interval not listed because of the cap.
+    pub trades_omitted: u64,
+}
+
+/// Machine-readable error code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// Not valid JSON / postcard, or not a known message.
+    Malformed,
+    /// Message larger than the gateway's application limit.
+    TooLarge,
+    RateLimited,
+    /// The gateway-wide market-data subscriber cap is reached.
+    SubscriptionLimit,
+    /// The gateway-wide or per-IP WebSocket connection cap is reached.
+    ConnectionLimit,
+    /// Missing, unknown or expired REST session token.
+    Unauthorized,
+    /// The message is not available on this endpoint (e.g. text on `/ws/bin`).
+    Unsupported,
+    ShuttingDown,
+}
+
+/// An error about a client message; the connection stays open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorMsg {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+/// JSON server-to-client message (`/ws`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMsg {
+    ExecReport(ExecReport),
+    Snapshot(BookSnapshot),
+    Delta(BookDelta),
+    Trade(TradeMsg),
+    Conflated(ConflatedMsg),
+    Unsubscribed,
+    Error(ErrorMsg),
+    Pong,
+}
+
+/// Binary server-to-client message (`/ws/bin`, postcard).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinServerMsg {
+    ExecReport(ExecReport),
+    Error(ErrorMsg),
+    Pong,
+}
+
+/// Response body of the REST order endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderResponse {
+    /// Reports produced by the request, in order (e.g. `ack`, then `fill`s).
+    pub reports: Vec<ExecReport>,
+}
+
+/// Body of `POST /session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionResponse {
+    /// Send as `Authorization: Bearer <token>` on the order endpoints.
+    pub token: String,
+    /// The session expires after this many seconds without a request.
+    pub idle_timeout_s: u64,
+}
+
+/// Latency percentiles in microseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LatencyStats {
+    pub count: u64,
+    pub p50_us: f64,
+    pub p99_us: f64,
+    pub p999_us: f64,
+    pub max_us: f64,
+}
+
+/// Body of `GET /stats`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StatsResponse {
+    /// Commands sent to the engine since start.
+    pub commands_total: u64,
+    /// Commands per second over the last sampling window (1 s).
+    pub orders_per_sec: f64,
+    /// Gateway accept (t0) to the command's last engine event (t1).
+    pub latency: LatencyStats,
+    /// Last market-data feed sequence number.
+    pub feed_seq: u64,
+    /// Last engine sequence number seen on the feed side.
+    pub engine_seq: u64,
+    pub connections: usize,
+    pub md_subscribers: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_json_uses_type_tag() {
+        let msg: ClientMsg = serde_json::from_str(
+            r#"{"type":"new_order","client_order_id":7,"side":"buy","order_type":"limit","price":100,"qty":5}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            msg,
+            ClientMsg::NewOrder(NewOrderReq {
+                client_order_id: 7,
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                price: Some(100),
+                qty: 5,
+            })
+        );
+        let sub: ClientMsg = serde_json::from_str(r#"{"type":"subscribe"}"#).unwrap();
+        assert_eq!(
+            sub,
+            ClientMsg::Subscribe(SubscribeReq { conflate_ms: None })
+        );
+        let snap: ClientMsg = serde_json::from_str(r#"{"type":"snapshot"}"#).unwrap();
+        assert_eq!(snap, ClientMsg::Snapshot);
+    }
+
+    #[test]
+    fn binary_messages_round_trip_through_postcard() {
+        let msg = BinClientMsg::NewOrder(NewOrderReq {
+            client_order_id: 1,
+            side: Side::Sell,
+            order_type: OrderType::Market,
+            price: None,
+            qty: 3,
+        });
+        let bytes = postcard::to_allocvec(&msg).unwrap();
+        assert_eq!(postcard::from_bytes::<BinClientMsg>(&bytes).unwrap(), msg);
+
+        let out = BinServerMsg::ExecReport(ExecReport::rejected(Some(4), 1, Reason::Overloaded));
+        let bytes = postcard::to_allocvec(&out).unwrap();
+        assert!(bytes.len() < 32, "compact: {} bytes", bytes.len());
+        assert_eq!(postcard::from_bytes::<BinServerMsg>(&bytes).unwrap(), out);
+    }
+}

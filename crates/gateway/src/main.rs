@@ -1,31 +1,29 @@
-//! Tickforge gateway: REST and WebSocket entry point in front of the engine.
+//! Tickforge gateway binary.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use axum::{routing::get, Json, Router};
-use serde::Serialize;
+use gateway::GatewayConfig;
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_PORT: u16 = 8080;
-
-#[derive(Debug, Serialize)]
-struct Health {
-    status: &'static str,
-}
-
-async fn health() -> Json<Health> {
-    Json(Health { status: "ok" })
-}
-
-fn app() -> Router {
-    Router::new().route("/health", get(health))
-}
 
 fn port_from_env() -> u16 {
     std::env::var("TICKFORGE_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_PORT)
+}
+
+/// Address to bind; loopback unless `TICKFORGE_BIND` says otherwise (the
+/// container sets 0.0.0.0).
+fn bind_from_env() -> IpAddr {
+    match std::env::var("TICKFORGE_BIND") {
+        Ok(v) => v.parse().unwrap_or_else(|_| {
+            tracing::warn!(value = %v, "invalid TICKFORGE_BIND, using 127.0.0.1");
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        }),
+        Err(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+    }
 }
 
 fn init_tracing() {
@@ -72,33 +70,8 @@ async fn shutdown_signal() {
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     init_tracing();
-    let addr = SocketAddr::from(([0, 0, 0, 0], port_from_env()));
+    let addr = SocketAddr::new(bind_from_env(), port_from_env());
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "gateway listening");
-    axum::serve(listener, app())
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::{
-        body::Body,
-        http::{Request, StatusCode},
-    };
-    use http_body_util::BodyExt;
-    use tower::ServiceExt;
-
-    #[tokio::test]
-    async fn health_returns_ok_json() {
-        let response = app()
-            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body, serde_json::json!({ "status": "ok" }));
-    }
+    gateway::serve(listener, GatewayConfig::default(), shutdown_signal()).await
 }

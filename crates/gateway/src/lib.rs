@@ -1,0 +1,524 @@
+//! Tickforge gateway: REST and WebSocket front end of the matching engine.
+//!
+//! ```text
+//! WS/REST tasks --(bounded mpsc)--> bridge thread --[SPSC ring]--> engine thread
+//!      ^                               |  ^                              |
+//!      | exec reports (per session)    |  +---------[SPSC ring]----------+
+//!      +-------------------------------+
+//!      ^ market data (broadcast, feed seq) <- L2 mirror (bridge-owned writer)
+//! ```
+//!
+//! See `docs/PROTOCOL.md` for the wire protocol.
+
+pub mod bridge;
+pub mod config;
+pub mod limits;
+pub mod md;
+pub mod protocol;
+pub mod sessions;
+pub mod stats;
+pub mod ws;
+
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::{
+    DefaultBodyLimit, Path, Query, Request as HttpRequest, State, WebSocketUpgrade,
+};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio_util::sync::CancellationToken;
+
+use crate::bridge::{BridgeMsg, Owner, Submission};
+pub use crate::config::GatewayConfig;
+use crate::config::Request;
+pub use crate::limits::ClientIp;
+use crate::limits::IpLimits;
+use crate::md::MarketData;
+use crate::protocol::{
+    AmendBody, AmendReq, ErrorCode, ErrorMsg, ExecReport, NewOrderReq, OrderResponse, Reason,
+    ReportKind, SessionResponse, StatsResponse,
+};
+use crate::sessions::{CreateError, RestSessions};
+use crate::stats::Stats;
+use crate::ws::{ConnSlot, Encoding};
+
+/// State shared by every request handler.
+#[derive(Debug, Clone)]
+pub struct AppState {
+    config: Arc<GatewayConfig>,
+    bridge: mpsc::Sender<BridgeMsg>,
+    md: Arc<MarketData>,
+    stats: Arc<Stats>,
+    ip_limits: Arc<IpLimits>,
+    rest_sessions: Arc<RestSessions>,
+    /// Set when shutdown starts: no new sockets.
+    stopping: CancellationToken,
+    /// Set once the bridge has drained: sockets flush their reports and close.
+    sockets_closing: CancellationToken,
+    bridge_thread: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
+    owners: Arc<AtomicU64>,
+}
+
+impl AppState {
+    /// A fresh owner id (WebSocket session or REST session).
+    fn next_session_id(&self) -> u64 {
+        self.owners.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The market-data mirror.
+    #[must_use]
+    pub fn market_data(&self) -> &MarketData {
+        &self.md
+    }
+
+    /// Counters and the latency histogram.
+    #[must_use]
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    /// Graceful shutdown, idempotent: refuse new sockets, let the bridge finish
+    /// every command already sent to the engine (delivering their reports) and
+    /// reject queued ones, join it, then close the sockets with 1001.
+    pub async fn drain(&self) {
+        self.stopping.cancel();
+        let mut thread = self.bridge_thread.lock().await;
+        if let Some(handle) = thread.take() {
+            let _ = self.bridge.send(BridgeMsg::Shutdown).await;
+            let joined = tokio::task::spawn_blocking(move || handle.join()).await;
+            if !matches!(joined, Ok(Ok(()))) {
+                tracing::error!("bridge thread did not stop cleanly");
+            }
+            tracing::info!("bridge stopped");
+        }
+        drop(thread);
+        self.sockets_closing.cancel();
+    }
+}
+
+/// A running engine + bridge with its router.
+#[derive(Debug)]
+pub struct Gateway {
+    state: AppState,
+}
+
+impl Gateway {
+    /// Starts the engine thread, the bridge thread, the stats sampler and the
+    /// session reaper. Must be called inside a tokio runtime.
+    ///
+    /// # Errors
+    /// If a thread cannot be created.
+    pub fn start(config: GatewayConfig) -> io::Result<Self> {
+        let md = Arc::new(MarketData::new(config.md_buffer));
+        let stats = Arc::new(Stats::new());
+        let (bridge_tx, bridge) = bridge::start(&config, md.clone(), stats.clone())?;
+        let state = AppState {
+            ip_limits: Arc::new(IpLimits::new(
+                config.ip_rate_per_sec,
+                config.ip_rate_burst,
+                config.max_connections_per_ip,
+            )),
+            rest_sessions: Arc::new(RestSessions::new(
+                config.rest_session_idle,
+                config.max_rest_sessions,
+            )),
+            config: Arc::new(config),
+            bridge: bridge_tx,
+            md,
+            stats,
+            stopping: CancellationToken::new(),
+            sockets_closing: CancellationToken::new(),
+            bridge_thread: Arc::new(AsyncMutex::new(Some(bridge))),
+            owners: Arc::new(AtomicU64::new(0)),
+        };
+        let sampler = state.stats.clone();
+        let stop = state.stopping.clone();
+        tokio::spawn(async move { sampler.sample_rate(Duration::from_secs(1), stop).await });
+        tokio::spawn(reap(state.clone()));
+        Ok(Self { state })
+    }
+
+    /// The HTTP/WebSocket routes. Serve them with
+    /// `into_make_service_with_connect_info::<SocketAddr>()` so per-IP limits
+    /// see the peer address.
+    pub fn router(&self) -> Router {
+        router(self.state.clone())
+    }
+
+    /// Shared state (for tests and embedding).
+    #[must_use]
+    pub fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    /// See [`AppState::drain`].
+    pub async fn shutdown(self) {
+        self.state.drain().await;
+        tracing::info!("gateway stopped");
+    }
+}
+
+/// Expires idle REST sessions (cancelling their orders) and forgets idle IPs.
+async fn reap(state: AppState) {
+    let period =
+        (state.rest_sessions.idle() / 4).clamp(Duration::from_millis(50), Duration::from_secs(5));
+    let mut ticker = tokio::time::interval(period);
+    loop {
+        tokio::select! {
+            () = state.stopping.cancelled() => return,
+            _ = ticker.tick() => {}
+        }
+        for owner in state.rest_sessions.expire() {
+            let _ = state.bridge.send(BridgeMsg::OwnerClosed(owner)).await;
+        }
+        state.ip_limits.prune();
+    }
+}
+
+/// Serves `listener` until `signal` resolves, then shuts down gracefully.
+///
+/// # Errors
+/// If the gateway cannot start or the server fails.
+pub async fn serve<F>(
+    listener: tokio::net::TcpListener,
+    config: GatewayConfig,
+    signal: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let gateway = Gateway::start(config)?;
+    let state = gateway.state().clone();
+    let result = axum::serve(
+        listener,
+        gateway
+            .router()
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        signal.await;
+        state.drain().await;
+    })
+    .await;
+    gateway.shutdown().await;
+    result
+}
+
+#[derive(Debug, Serialize)]
+struct Health {
+    status: &'static str,
+}
+
+async fn health() -> Json<Health> {
+    Json(Health { status: "ok" })
+}
+
+/// Builds the router over existing state.
+pub fn router(state: AppState) -> Router {
+    let body_limit = state.config.max_message_bytes;
+    let limited = Router::new()
+        .route("/session", post(create_session).delete(end_session))
+        .route("/orders", post(post_order))
+        .route("/orders/{id}", delete(delete_order).patch(patch_order))
+        .route("/book", get(get_book))
+        .route("/stats", get(get_stats))
+        .route("/ws", get(ws_json))
+        .route("/ws/bin", get(ws_binary))
+        .route_layer(middleware::from_fn_with_state(state.clone(), ip_rate_limit));
+    Router::new()
+        .route("/health", get(health))
+        .merge(limited)
+        .layer(DefaultBodyLimit::max(body_limit))
+        .with_state(state)
+}
+
+/// Per-IP token bucket shared with WebSocket messages.
+async fn ip_rate_limit(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    req: HttpRequest,
+    next: Next,
+) -> Response {
+    if state.ip_limits.allow(ip) {
+        next.run(req).await
+    } else {
+        error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "request rate limit exceeded for this address",
+        )
+    }
+}
+
+fn error_response(status: StatusCode, code: ErrorCode, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(ErrorMsg {
+            code,
+            message: message.into(),
+        }),
+    )
+        .into_response()
+}
+
+/// The REST owner named by `Authorization: Bearer <token>`.
+fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Owner, Response> {
+    let owner = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|token| state.rest_sessions.touch(token.trim()));
+    owner.map(|id| Owner { id, session: None }).ok_or_else(|| {
+        error_response(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Unauthorized,
+            "missing, unknown or expired session token; POST /session first",
+        )
+    })
+}
+
+async fn create_session(State(state): State<AppState>) -> Response {
+    if state.stopping.is_cancelled() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::ShuttingDown,
+            "server is shutting down",
+        );
+    }
+    match state.rest_sessions.create(state.next_session_id()) {
+        Ok(token) => (
+            StatusCode::CREATED,
+            Json(SessionResponse {
+                token,
+                idle_timeout_s: state.rest_sessions.idle().as_secs(),
+            }),
+        )
+            .into_response(),
+        Err(CreateError::Full) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::ConnectionLimit,
+            "REST session limit reached",
+        ),
+        Err(CreateError::NoRandomness) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::ShuttingDown,
+            "no secure randomness available",
+        ),
+    }
+}
+
+async fn end_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let owner = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|token| state.rest_sessions.remove(token.trim()));
+    match owner {
+        Some(owner) => {
+            let _ = state.bridge.send(BridgeMsg::OwnerClosed(owner)).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => error_response(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Unauthorized,
+            "unknown session token",
+        ),
+    }
+}
+
+fn reports_response(reports: Vec<ExecReport>) -> Response {
+    let status = match reports.first() {
+        Some(r) if r.kind == ReportKind::Rejected => match r.reason {
+            Some(Reason::UnknownOrder) => StatusCode::NOT_FOUND,
+            Some(Reason::Overloaded) | Some(Reason::ShuttingDown) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            Some(Reason::RateLimited) => StatusCode::TOO_MANY_REQUESTS,
+            _ => StatusCode::UNPROCESSABLE_ENTITY,
+        },
+        _ => StatusCode::OK,
+    };
+    (status, Json(OrderResponse { reports })).into_response()
+}
+
+/// Sends a REST request through the bridge and waits for its reports.
+async fn rest_round_trip(
+    state: &AppState,
+    owner: Owner,
+    checked: Result<Request, Reason>,
+    reject: ExecReport,
+) -> Response {
+    let request = match checked {
+        Ok(r) => r,
+        Err(reason) => {
+            return reports_response(vec![ExecReport {
+                reason: Some(reason),
+                ..reject
+            }])
+        }
+    };
+    let (tx, rx) = oneshot::channel();
+    let submission = Submission {
+        request,
+        owner,
+        t0: Instant::now(),
+        reply: Some(tx),
+    };
+    if let Err(reason) = ws::submit(&state.bridge, submission) {
+        return reports_response(vec![ExecReport {
+            reason: Some(reason),
+            ..reject
+        }]);
+    }
+    match tokio::time::timeout(state.config.rest_timeout, rx).await {
+        Ok(Ok(reports)) => reports_response(reports),
+        Ok(Err(_)) => reports_response(vec![ExecReport {
+            reason: Some(Reason::ShuttingDown),
+            ..reject
+        }]),
+        Err(_) => error_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            ErrorCode::ShuttingDown,
+            "engine did not answer in time",
+        ),
+    }
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
+    serde_json::from_slice(body)
+        .map_err(|e| error_response(StatusCode::BAD_REQUEST, ErrorCode::Malformed, e.to_string()))
+}
+
+async fn post_order(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let owner = match authenticate(&state, &headers) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let req: NewOrderReq = match parse_json(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let reject = ExecReport::rejected(None, req.client_order_id, Reason::InvalidQty);
+    rest_round_trip(&state, owner, state.config.validate_new(&req), reject).await
+}
+
+async fn delete_order(
+    State(state): State<AppState>,
+    Path(order_id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    let owner = match authenticate(&state, &headers) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let reject = ExecReport::rejected(Some(order_id), 0, Reason::UnknownOrder);
+    rest_round_trip(&state, owner, Ok(Request::Cancel { order_id }), reject).await
+}
+
+async fn patch_order(
+    State(state): State<AppState>,
+    Path(order_id): Path<u64>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let owner = match authenticate(&state, &headers) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let body: AmendBody = match parse_json(&body) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req = AmendReq {
+        order_id,
+        price: body.price,
+        qty: body.qty,
+    };
+    let reject = ExecReport::rejected(Some(order_id), 0, Reason::InvalidQty);
+    rest_round_trip(&state, owner, state.config.validate_amend(&req), reject).await
+}
+
+/// Query of `GET /book`.
+#[derive(Debug, Deserialize)]
+struct BookQuery {
+    depth: Option<usize>,
+}
+
+/// Default `depth` of `GET /book`; the maximum is `snapshot_max_depth`.
+const BOOK_DEFAULT_DEPTH: usize = 20;
+
+async fn get_book(State(state): State<AppState>, Query(q): Query<BookQuery>) -> Response {
+    let depth = q
+        .depth
+        .unwrap_or(BOOK_DEFAULT_DEPTH)
+        .min(state.config.snapshot_max_depth);
+    Json(state.md.snapshot(depth)).into_response()
+}
+
+async fn get_stats(State(state): State<AppState>) -> Json<StatsResponse> {
+    let (feed_seq, engine_seq) = state.md.seqs();
+    Json(StatsResponse {
+        commands_total: state.stats.commands_total(),
+        orders_per_sec: state.stats.orders_per_sec(),
+        latency: state.stats.latency(),
+        feed_seq,
+        engine_seq,
+        connections: state.stats.connections.load(Ordering::Relaxed),
+        md_subscribers: state.stats.md_subscribers.load(Ordering::Relaxed),
+    })
+}
+
+async fn ws_json(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    upgrade_socket(state, ip, upgrade, Encoding::Json)
+}
+
+async fn ws_binary(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    upgrade_socket(state, ip, upgrade, Encoding::Binary)
+}
+
+fn upgrade_socket(
+    state: AppState,
+    ip: std::net::IpAddr,
+    upgrade: WebSocketUpgrade,
+    enc: Encoding,
+) -> Response {
+    if state.stopping.is_cancelled() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::ShuttingDown,
+            "server is shutting down",
+        );
+    }
+    let Some(slot) = ConnSlot::acquire(&state, ip) else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::ConnectionLimit,
+            "connection limit reached",
+        );
+    };
+    let hard = state.config.ws_hard_limit_bytes;
+    upgrade
+        .max_message_size(hard)
+        .max_frame_size(hard)
+        .on_upgrade(move |socket| ws::serve_socket(socket, state, enc, ip, slot))
+}

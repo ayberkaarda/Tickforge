@@ -9,6 +9,7 @@ services:
     image: tickforge/gateway:dev
     environment:
       TICKFORGE_PORT: "8080"
+      TICKFORGE_BIND: "0.0.0.0"
       RUST_LOG: info
     ports:
       - "8080:8080"
