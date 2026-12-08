@@ -15,8 +15,9 @@ export default defineConfig({
     baseURL: process.env.WEB_URL ?? "http://localhost:3000",
     headless: true,
     viewport: { width: 1440, height: 920 },
-    // Tracing costs main-thread time and would distort the frame-timing check.
-    trace: "off",
+    // Kept for failed tests (uploaded by CI). The frame-timing test turns it off: tracing
+    // costs main-thread time and would distort what it measures.
+    trace: "retain-on-failure",
   },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 920 } } }],
 });
