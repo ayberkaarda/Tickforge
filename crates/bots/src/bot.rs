@@ -41,10 +41,17 @@ pub fn book_report(account: &Account, report: &ExecReport) {
 
 /// Runs `strategy` until `shutdown`. Closing the socket on shutdown lets the
 /// gateway cancel the bot's resting orders.
+///
+/// Once `quiet` fires the bot stops trading but keeps reading: timers no
+/// longer run and only cancels are sent, so no new trade can start, while the
+/// reports of trades already in flight still arrive and are booked. Without
+/// this phase a bot that closes early has its resting orders filled by the
+/// others before the gateway cancels them, and those fill reports are lost.
 pub async fn drive<S: Strategy>(
     mut strategy: S,
     base_url: String,
     account: Arc<Account>,
+    quiet: CancellationToken,
     shutdown: CancellationToken,
     mut rng: Rng,
 ) {
@@ -64,22 +71,36 @@ pub async fn drive<S: Strategy>(
         let end: Result<(), ConnError> = async {
             loop {
                 let wake = strategy.next_wake();
+                let timer = async {
+                    if quiet.is_cancelled() {
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::time::sleep_until(wake).await;
+                };
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => return Ok(()),
-                    msg = conn.recv_bin() => match msg? {
-                        BinServerMsg::ExecReport(r) => {
-                            book_report(&account, &r);
-                            strategy.on_report(&r, Instant::now(), &mut out);
+                    msg = conn.recv_bin() => {
+                        let msg = msg?;
+                        account.lock().received += 1;
+                        match msg {
+                            BinServerMsg::ExecReport(r) => {
+                                book_report(&account, &r);
+                                strategy.on_report(&r, Instant::now(), &mut out);
+                            }
+                            BinServerMsg::Error(e) => {
+                                account.lock().rejects += 1;
+                                tracing::debug!(bot = %account.name, code = ?e.code, message = %e.message, "gateway error");
+                                strategy.on_error(&e, Instant::now());
+                            }
+                            BinServerMsg::Pong => {}
                         }
-                        BinServerMsg::Error(e) => {
-                            account.lock().rejects += 1;
-                            tracing::debug!(bot = %account.name, code = ?e.code, message = %e.message, "gateway error");
-                            strategy.on_error(&e, Instant::now());
-                        }
-                        BinServerMsg::Pong => {}
                     },
-                    () = tokio::time::sleep_until(wake) => strategy.on_timer(Instant::now(), &mut out),
+                    () = quiet.cancelled(), if !quiet.is_cancelled() => {}
+                    () = timer => strategy.on_timer(Instant::now(), &mut out),
+                }
+                if quiet.is_cancelled() {
+                    out.retain(|m| matches!(m, BinClientMsg::Cancel(_)));
                 }
                 if !out.is_empty() {
                     conn.send_bin(&out).await?;

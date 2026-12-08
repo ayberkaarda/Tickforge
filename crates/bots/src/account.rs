@@ -17,6 +17,8 @@ pub struct AccountState {
     pub volume: u64,
     /// Messages sent to the gateway (new, cancel, amend).
     pub sent: u64,
+    /// Messages received from the gateway (reports and errors).
+    pub received: u64,
     /// Rejected requests and error replies.
     pub rejects: u64,
     /// Connections lost while the bot wanted to stay connected.

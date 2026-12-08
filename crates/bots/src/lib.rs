@@ -22,6 +22,7 @@ pub mod taker;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -46,6 +47,13 @@ const STREAM_WHALE: u64 = 2;
 const STREAM_MAKER: u64 = 1_000;
 const STREAM_TAKER: u64 = 2_000;
 
+/// After trading stops, [`Swarm::stop`] keeps reading until no bot has
+/// received anything for this long, so every report of a trade already in
+/// flight is booked before the sockets close...
+pub const DRAIN_IDLE: Duration = Duration::from_millis(300);
+/// ...but never longer than this.
+pub const DRAIN_MAX: Duration = Duration::from_secs(5);
+
 /// A running set of bots.
 #[derive(Debug)]
 pub struct Swarm {
@@ -54,12 +62,15 @@ pub struct Swarm {
     top: watch::Receiver<Top>,
     trades: Arc<AtomicU64>,
     tasks: JoinSet<()>,
+    /// Stops trading (see [`bot::drive`]); fired by [`Swarm::stop`].
+    quiet: CancellationToken,
     shutdown: CancellationToken,
 }
 
 impl Swarm {
     /// Starts the fair-value walk, the market-data feed and every bot. Must be
-    /// called inside a tokio runtime. The bots stop when `shutdown` fires.
+    /// called inside a tokio runtime. The bots stop when `shutdown` fires;
+    /// prefer [`Swarm::stop`], which drains in-flight reports first.
     #[must_use]
     pub fn start(config: &Config, shutdown: CancellationToken) -> Self {
         let config = config.clone().clamped();
@@ -74,6 +85,7 @@ impl Swarm {
             "starting bots"
         );
         let mut tasks = JoinSet::new();
+        let quiet = CancellationToken::new();
         let start = config.start_price as f64;
         let (fair_tx, fair) = watch::channel(start);
         let (top_tx, top) = watch::channel(Top::default());
@@ -119,6 +131,7 @@ impl Swarm {
                 maker,
                 config.gateway_url.clone(),
                 account,
+                quiet.clone(),
                 shutdown.clone(),
                 conn_rng,
             ));
@@ -133,6 +146,7 @@ impl Swarm {
                 taker,
                 config.gateway_url.clone(),
                 account,
+                quiet.clone(),
                 shutdown.clone(),
                 conn_rng,
             ));
@@ -147,6 +161,7 @@ impl Swarm {
                 whale,
                 config.gateway_url.clone(),
                 account,
+                quiet.clone(),
                 shutdown.clone(),
                 conn_rng,
             ));
@@ -176,6 +191,7 @@ impl Swarm {
             top,
             trades,
             tasks,
+            quiet,
             shutdown,
         }
     }
@@ -204,9 +220,39 @@ impl Swarm {
         self.trades.load(Ordering::Relaxed)
     }
 
-    /// Stops every bot (closing its socket, which cancels its orders) and
-    /// returns the final accounts.
+    /// Waits until no bot has received a message for [`DRAIN_IDLE`].
+    async fn drain(&self) {
+        let received = || -> u64 { self.accounts.iter().map(|a| a.snapshot().received).sum() };
+        let deadline = tokio::time::Instant::now() + DRAIN_MAX;
+        let mut last = received();
+        let mut idle_since = tokio::time::Instant::now();
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = received();
+            if now != last {
+                last = now;
+                idle_since = tokio::time::Instant::now();
+            } else if idle_since.elapsed() >= DRAIN_IDLE {
+                return;
+            }
+        }
+        tracing::warn!("reports still arriving after the drain limit; closing anyway");
+    }
+
+    /// Stops every bot and returns the final accounts.
+    ///
+    /// Trading stops first (no new orders or amends from any bot) and the
+    /// bots keep reading until the gateway has gone quiet ([`DRAIN_IDLE`],
+    /// at most [`DRAIN_MAX`]). Only then do the sockets close, which cancels
+    /// the remaining orders. Closing at once would let one bot's resting
+    /// orders trade with another's in-flight orders after its socket is gone,
+    /// and the gateway discards the reports of those fills.
     pub async fn stop(mut self) -> Vec<(String, AccountState)> {
+        self.quiet.cancel();
+        tokio::select! {
+            () = self.shutdown.cancelled() => {}
+            () = self.drain() => {}
+        }
         self.shutdown.cancel();
         while let Some(res) = self.tasks.join_next().await {
             if let Err(e) = res {
