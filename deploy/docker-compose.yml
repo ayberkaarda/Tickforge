@@ -52,7 +52,14 @@ services:
     image: tickforge/bots:dev
     environment:
       TICKFORGE_GATEWAY_URL: http://gateway:8080
+      TICKFORGE_BOTS_MAKERS: "4"
+      TICKFORGE_BOTS_TAKERS: "4"
+      TICKFORGE_BOTS_WHALE: "1"
+      TICKFORGE_BOTS_TARGET_OPS: "500"
+      TICKFORGE_BOTS_SEED: "42"
       RUST_LOG: info
     depends_on:
       gateway:
         condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 10s
