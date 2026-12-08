@@ -6,13 +6,20 @@ services:
       context: ..
       dockerfile: deploy/rust.Dockerfile
       target: gateway
-    image: tickforge/gateway:dev
+    image: tickforge/gateway:${TICKFORGE_TAG:-dev}
     environment:
       TICKFORGE_PORT: "8080"
       TICKFORGE_BIND: "0.0.0.0"
       RUST_LOG: info
+      # OTLP/HTTP export of traces and metrics. The collector only runs with
+      # the `observability` profile; without it, export fails quietly and
+      # the gateway is unaffected.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${TICKFORGE_OTLP_ENDPOINT:-http://otel-collector:4318}
+      TICKFORGE_TRACE_RATIO: ${TICKFORGE_TRACE_RATIO:-0.01}
+      TICKFORGE_BRIDGE_BUSY_POLL_MS: ${TICKFORGE_BRIDGE_BUSY_POLL_MS:-0}
+      TICKFORGE_ENGINE_IDLE: ${TICKFORGE_ENGINE_IDLE:-park}
     ports:
-      - "8080:8080"
+      - "${TICKFORGE_GATEWAY_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
       interval: 5s
@@ -24,7 +31,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/web.Dockerfile
-    image: tickforge/web:dev
+    image: tickforge/web:${TICKFORGE_TAG:-dev}
     environment:
       # Server side: REST proxy (/api/gateway/*) reaches the gateway by service name.
       GATEWAY_HTTP: http://gateway:8080
@@ -32,7 +39,7 @@ services:
       # the host that served the page, which is where this file publishes the gateway.
       GATEWAY_WS_URL: ${TICKFORGE_PUBLIC_WS:-}
     ports:
-      - "3000:3000"
+      - "${TICKFORGE_WEB_PORT:-3000}:3000"
     depends_on:
       gateway:
         condition: service_healthy
@@ -53,7 +60,7 @@ services:
       context: ..
       dockerfile: deploy/rust.Dockerfile
       target: bots
-    image: tickforge/bots:dev
+    image: tickforge/bots:${TICKFORGE_TAG:-dev}
     environment:
       TICKFORGE_GATEWAY_URL: http://gateway:8080
       TICKFORGE_BOTS_MAKERS: "4"
@@ -67,3 +74,112 @@ services:
         condition: service_healthy
     restart: unless-stopped
     stop_grace_period: 10s
+
+  # --- Observability (profile `observability`) -------------------------------
+  # gateway --OTLP/HTTP--> otel-collector --> Prometheus (metrics, scraped)
+  #                                        `-> Tempo (traces)
+  # Grafana reads both, with datasources and the dashboard provisioned from
+  # deploy/observability/grafana. Start with:
+  #   docker compose -f deploy/docker-compose.yml --profile demo --profile observability up -d --wait
+
+  # Copies a static busybox into a shared volume so the distroless collector
+  # and Tempo images can run an HTTP healthcheck.
+  healthtools:
+    profiles: ["observability"]
+    image: busybox:1.37.0-musl
+    command: ["cp", "/bin/busybox", "/tools/busybox"]
+    volumes:
+      - healthtools:/tools
+
+  tempo:
+    profiles: ["observability"]
+    image: grafana/tempo:2.10.10
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - ./observability/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo-data:/var/tempo
+      - healthtools:/tools:ro
+    depends_on:
+      healthtools:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/tools/busybox", "wget", "-qO", "/dev/null", "http://127.0.0.1:3200/ready"]
+      interval: 5s
+      timeout: 3s
+      start_period: 20s
+      retries: 20
+
+  otel-collector:
+    profiles: ["observability"]
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+      - healthtools:/tools:ro
+    ports:
+      # For a gateway running outside compose.
+      - "${TICKFORGE_OTLP_PORT:-4318}:4318"
+    depends_on:
+      healthtools:
+        condition: service_completed_successfully
+      tempo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/tools/busybox", "wget", "-qO", "/dev/null", "http://127.0.0.1:13133/"]
+      interval: 5s
+      timeout: 3s
+      start_period: 5s
+      retries: 10
+
+  prometheus:
+    profiles: ["observability"]
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+      - --web.enable-lifecycle
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "${TICKFORGE_PROMETHEUS_PORT:-9090}:9090"
+    depends_on:
+      otel-collector:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      start_period: 5s
+      retries: 10
+
+  grafana:
+    profiles: ["observability"]
+    image: grafana/grafana:13.3.3
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${TICKFORGE_GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/tickforge.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "${TICKFORGE_GRAFANA_PORT:-3001}:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      tempo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      start_period: 15s
+      retries: 20
+
+volumes:
+  healthtools:
+  tempo-data:
