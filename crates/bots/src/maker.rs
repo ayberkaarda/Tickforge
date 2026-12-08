@@ -421,11 +421,11 @@ impl Strategy for Maker {
         }
     }
 
-    fn on_report(&mut self, r: &ExecReport, now: Instant, _out: &mut Vec<BinClientMsg>) {
+    fn on_report(&mut self, r: &ExecReport, now: Instant, out: &mut Vec<BinClientMsg>) {
         let refill = now + self.refill_delay;
         match r.kind {
-            ReportKind::Ack => {
-                if let Some(slot) = self.slot_by_client(r.client_order_id) {
+            ReportKind::Ack => match self.slot_by_client(r.client_order_id) {
+                Some(slot) => {
                     if let (Some(order_id), Some(price)) = (r.order_id, r.price) {
                         slot.state = SlotState::Live {
                             order_id,
@@ -434,7 +434,16 @@ impl Strategy for Maker {
                         };
                     }
                 }
-            }
+                // A late ack for a request already given up on: no slot tracks
+                // this order, so take it off the book at once (outside the
+                // budget: it frees a slot of the per-owner order cap).
+                None => {
+                    if let Some(order_id) = r.order_id {
+                        tracing::debug!(bot = %self.account.name, order_id, "cancelling late-acked order");
+                        out.push(BinClientMsg::Cancel(CancelReq { order_id }));
+                    }
+                }
+            },
             ReportKind::PartialFill | ReportKind::Fill => {
                 if let Some(slot) = self.slot_by_order(r.order_id) {
                     slot.cooldown_until = Some(refill);

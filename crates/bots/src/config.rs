@@ -8,6 +8,17 @@ pub const MAX_SOCKETS: usize = 60;
 /// Messages per second the swarm may send in total: below the gateway's
 /// per-IP bucket (20,000/s) with room for the web terminal.
 pub const MAX_TARGET_OPS: f64 = 15_000.0;
+/// Messages per second one bot may send: the gateway's per-connection bucket
+/// (`rate_per_sec`, 5,000/s) with headroom.
+pub const MAX_PER_CONNECTION_OPS: f64 = 4_000.0;
+/// Bounds of the whale's mean sweep interval.
+pub const WHALE_INTERVAL_RANGE: (Duration, Duration) =
+    (Duration::from_secs(1), Duration::from_secs(24 * 3600));
+/// Bounds of the summary log interval.
+pub const LOG_INTERVAL_RANGE: (Duration, Duration) =
+    (Duration::from_secs(1), Duration::from_secs(24 * 3600));
+/// Shortest fair-value step.
+pub const MIN_FAIR_STEP: Duration = Duration::from_millis(10);
 
 /// Swarm settings.
 #[derive(Debug, Clone, PartialEq)]
@@ -100,11 +111,11 @@ impl Config {
         let k = "TICKFORGE_BOTS_WHALE_INTERVAL_S";
         let mut secs = c.whale_interval.as_secs_f64();
         parse(k, get(k), &mut secs);
-        c.whale_interval = secs_or(secs, c.whale_interval);
+        c.whale_interval = secs_or(secs, c.whale_interval, WHALE_INTERVAL_RANGE);
         let k = "TICKFORGE_BOTS_LOG_INTERVAL_S";
         let mut secs = c.log_interval.as_secs_f64();
         parse(k, get(k), &mut secs);
-        c.log_interval = secs_or(secs, c.log_interval);
+        c.log_interval = secs_or(secs, c.log_interval, LOG_INTERVAL_RANGE);
         c.clamped()
     }
 
@@ -114,14 +125,15 @@ impl Config {
         let whale = usize::from(self.whale);
         // One socket per bot plus the market-data feed.
         let budget = MAX_SOCKETS - 1 - whale;
-        if self.makers + self.takers > budget {
+        let wanted = self.makers.saturating_add(self.takers);
+        if wanted > budget {
             tracing::warn!(
                 makers = self.makers,
                 takers = self.takers,
                 max = budget,
                 "too many bots for the per-IP connection limit, scaling down"
             );
-            let total = (self.makers + self.takers) as f64;
+            let total = wanted as f64;
             self.makers = ((self.makers as f64 / total) * budget as f64).floor() as usize;
             self.takers = budget - self.makers;
         }
@@ -137,11 +149,24 @@ impl Config {
             self.target_ops = MAX_TARGET_OPS;
         }
         self.levels = self.levels.clamp(1, 50);
+        self.whale_interval = self
+            .whale_interval
+            .clamp(WHALE_INTERVAL_RANGE.0, WHALE_INTERVAL_RANGE.1);
+        self.log_interval = self
+            .log_interval
+            .clamp(LOG_INTERVAL_RANGE.0, LOG_INTERVAL_RANGE.1);
+        self.fair_step = self.fair_step.max(MIN_FAIR_STEP);
+        if !(self.fair_sigma.is_finite() && self.fair_sigma >= 0.0) {
+            self.fair_sigma = Self::default().fair_sigma;
+        }
+        self.md_conflate_ms = self.md_conflate_ms.clamp(10, 10_000);
         self.start_price = self.start_price.clamp(100, 1_000_000_000);
         self
     }
 
-    /// Messages per second for each maker and each taker.
+    /// Messages per second for each maker and each taker (arrival rate; a
+    /// taker may also cancel each arrival, so it gets half the per-connection
+    /// budget). Both stay under the gateway's per-connection limit.
     #[must_use]
     pub fn rates(&self) -> (f64, f64) {
         let (maker_share, taker_share) = match (self.makers, self.takers) {
@@ -151,16 +176,21 @@ impl Config {
         };
         let per_maker = self.target_ops * maker_share / self.makers.max(1) as f64;
         let per_taker = self.target_ops * taker_share / self.takers.max(1) as f64;
-        (per_maker, per_taker)
+        (
+            per_maker.min(MAX_PER_CONNECTION_OPS),
+            per_taker.min(MAX_PER_CONNECTION_OPS / 2.0),
+        )
     }
 }
 
-fn secs_or(secs: f64, fallback: Duration) -> Duration {
-    if secs.is_finite() && secs > 0.0 {
-        Duration::from_secs_f64(secs)
-    } else {
-        fallback
+/// Seconds to a duration inside `range`; non-finite or non-positive values
+/// keep `fallback`. Never panics.
+fn secs_or(secs: f64, fallback: Duration, range: (Duration, Duration)) -> Duration {
+    if !(secs.is_finite() && secs > 0.0) {
+        return fallback;
     }
+    let secs = secs.clamp(range.0.as_secs_f64(), range.1.as_secs_f64());
+    Duration::try_from_secs_f64(secs).unwrap_or(fallback)
 }
 
 /// Normalises a gateway URL to `ws://host[:port]` without a trailing slash.

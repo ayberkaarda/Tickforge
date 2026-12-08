@@ -7,10 +7,11 @@ use std::sync::Arc;
 use gateway::md::L2Book;
 use gateway::protocol::{ClientMsg, Level, ServerMsg, SubscribeReq};
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::account::Account;
-use crate::conn::{connect_with_backoff, ConnError};
+use crate::conn::{Backoff, ConnError, Reconnect};
 use crate::rng::Rng;
 
 /// Levels per side kept in [`Top`].
@@ -143,8 +144,11 @@ pub async fn run(
     mut rng: Rng,
 ) {
     let url = format!("{base_url}/ws");
+    let mut reconnect = Reconnect::default();
     loop {
-        let Some(mut conn) = connect_with_backoff(&url, &account.name, &shutdown, &mut rng).await
+        let Some(mut conn) = reconnect
+            .connect(&url, &account.name, &shutdown, &mut rng)
+            .await
         else {
             break;
         };
@@ -152,17 +156,39 @@ pub async fn run(
             conflate_ms: Some(conflate_ms),
         });
         let mut sync = BookSync::default();
+        // A refused subscribe or snapshot (`rate_limited`, `subscription_limit`)
+        // leaves the book dark; it is sent again after a backoff.
+        let mut refused = Backoff::default();
+        let mut retry_at: Option<Instant> = None;
         let end: Result<(), ConnError> = async {
             conn.send_json(&subscribe).await?;
             account.set_connected(true);
             loop {
+                let retry = async {
+                    match retry_at {
+                        Some(t) => tokio::time::sleep_until(t).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 let msg = tokio::select! {
                     () = shutdown.cancelled() => return Ok(()),
+                    () = retry => {
+                        retry_at = None;
+                        if !sync.top().live {
+                            tracing::info!("retrying market-data subscribe");
+                            conn.send_json(&subscribe).await?;
+                        }
+                        continue;
+                    }
                     msg = conn.recv_json() => msg?,
                 };
                 let mut n = 0;
                 match sync.apply(&msg, &mut n) {
                     SyncOutcome::Updated => {
+                        if matches!(msg, ServerMsg::Snapshot(_)) {
+                            refused.reset();
+                            retry_at = None;
+                        }
                         trades.fetch_add(n, Ordering::Relaxed);
                         tx.send_replace(sync.top());
                     }
@@ -173,8 +199,14 @@ pub async fn run(
                     }
                     SyncOutcome::Ignored => {
                         if let ServerMsg::Error(e) = &msg {
-                            tracing::warn!(code = ?e.code, message = %e.message, "market-data error");
                             account.lock().rejects += 1;
+                            if !sync.top().live && retry_at.is_none() {
+                                let delay = refused.next_delay(&mut rng);
+                                tracing::warn!(code = ?e.code, message = %e.message, ?delay, "market-data request refused, retrying");
+                                retry_at = Some(Instant::now() + delay);
+                            } else {
+                                tracing::warn!(code = ?e.code, message = %e.message, "market-data error");
+                            }
                         }
                     }
                 }

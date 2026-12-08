@@ -3,14 +3,13 @@
 //! with backoff when the gateway goes away.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gateway::protocol::{BinClientMsg, BinServerMsg, ErrorMsg, ExecReport, ReportKind};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::account::Account;
-use crate::conn::{connect_with_backoff, ConnError};
+use crate::conn::{ConnError, Reconnect};
 use crate::rng::Rng;
 
 /// A trading strategy driven by [`drive`]. All methods are synchronous; the
@@ -51,8 +50,11 @@ pub async fn drive<S: Strategy>(
 ) {
     let url = format!("{base_url}/ws/bin");
     let mut out = Vec::with_capacity(64);
+    let mut reconnect = Reconnect::default();
     loop {
-        let Some(mut conn) = connect_with_backoff(&url, &account.name, &shutdown, &mut rng).await
+        let Some(mut conn) = reconnect
+            .connect(&url, &account.name, &shutdown, &mut rng)
+            .await
         else {
             break;
         };
@@ -96,11 +98,6 @@ pub async fn drive<S: Strategy>(
             Err(e) => {
                 account.record_disconnect();
                 tracing::warn!(bot = %account.name, error = %e, "connection lost, reconnecting");
-                // Do not hammer a gateway that accepts and drops at once.
-                tokio::select! {
-                    () = shutdown.cancelled() => break,
-                    () = tokio::time::sleep(Duration::from_millis(rng.range(100, 300) as u64)) => {}
-                }
             }
         }
     }
@@ -152,6 +149,7 @@ impl Bucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn bucket_limits_burst_and_refills_at_rate() {

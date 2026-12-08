@@ -85,16 +85,20 @@ impl Conn {
             .map_err(|e| ConnError::Io(e.to_string()))
     }
 
-    /// Next binary server message. Cancel-safe.
+    /// Next binary server message. Cancel-safe. An undecodable frame is
+    /// logged and skipped: reconnecting would cancel every resting order.
     ///
     /// # Errors
-    /// On close, socket error or an undecodable frame.
+    /// On close or socket error.
     pub async fn recv_bin(&mut self) -> Result<BinServerMsg, ConnError> {
         loop {
             match self.next_data().await? {
-                Message::Binary(b) => {
-                    return postcard::from_bytes(&b).map_err(|e| ConnError::Decode(e.to_string()))
-                }
+                Message::Binary(b) => match postcard::from_bytes(&b) {
+                    Ok(msg) => return Ok(msg),
+                    Err(e) => {
+                        tracing::warn!(error = %e, len = b.len(), "skipping undecodable binary message")
+                    }
+                },
                 Message::Text(t) => {
                     tracing::debug!(text = %t.as_str(), "text frame on binary socket")
                 }
@@ -103,15 +107,18 @@ impl Conn {
         }
     }
 
-    /// Next JSON server message. Cancel-safe.
+    /// Next JSON server message. Cancel-safe. An undecodable message is
+    /// logged and skipped.
     ///
     /// # Errors
-    /// On close, socket error or an undecodable frame.
+    /// On close or socket error.
     pub async fn recv_json(&mut self) -> Result<ServerMsg, ConnError> {
         loop {
             if let Message::Text(t) = self.next_data().await? {
-                return serde_json::from_str(t.as_str())
-                    .map_err(|e| ConnError::Decode(e.to_string()));
+                match serde_json::from_str(t.as_str()) {
+                    Ok(msg) => return Ok(msg),
+                    Err(e) => tracing::warn!(error = %e, "skipping undecodable JSON message"),
+                }
             }
         }
     }
@@ -165,35 +172,62 @@ impl Backoff {
     }
 }
 
-/// Connects to `url`, retrying with backoff. `None` if `shutdown` fires first.
-pub async fn connect_with_backoff(
-    url: &str,
-    name: &str,
-    shutdown: &CancellationToken,
-    rng: &mut Rng,
-) -> Option<Conn> {
-    let mut backoff = Backoff::default();
-    let mut attempts = 0u32;
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => return None,
-            res = Conn::connect(url) => match res {
-                Ok(conn) => {
-                    if attempts > 0 {
-                        tracing::info!(bot = name, attempts, "reconnected");
+/// A connection that stayed up this long counts as healthy: the next
+/// reconnect starts again from [`BACKOFF_START`].
+pub const HEALTHY_AFTER: Duration = Duration::from_secs(5);
+
+/// Connects and reconnects one bot. The backoff carries over between
+/// connections, so a gateway that accepts and drops at once is not hammered.
+#[derive(Debug, Default)]
+pub struct Reconnect {
+    backoff: Backoff,
+    connected_at: Option<tokio::time::Instant>,
+}
+
+impl Reconnect {
+    /// Connects to `url`, retrying with backoff. After a previous connection
+    /// it first waits one backoff step (reset if that connection was healthy).
+    /// `None` if `shutdown` fires first.
+    pub async fn connect(
+        &mut self,
+        url: &str,
+        name: &str,
+        shutdown: &CancellationToken,
+        rng: &mut Rng,
+    ) -> Option<Conn> {
+        if let Some(at) = self.connected_at.take() {
+            if at.elapsed() >= HEALTHY_AFTER {
+                self.backoff.reset();
+            }
+            let delay = self.backoff.next_delay(rng);
+            tokio::select! {
+                () = shutdown.cancelled() => return None,
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+        let mut attempts = 0u32;
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return None,
+                res = Conn::connect(url) => match res {
+                    Ok(conn) => {
+                        if attempts > 0 {
+                            tracing::info!(bot = name, attempts, "reconnected");
+                        }
+                        self.connected_at = Some(tokio::time::Instant::now());
+                        return Some(conn);
                     }
-                    return Some(conn);
-                }
-                Err(e) => {
-                    attempts += 1;
-                    let delay = backoff.next_delay(rng);
-                    // Quiet while the gateway is still starting; loud once it persists.
-                    if attempts % 10 == 1 {
-                        tracing::warn!(bot = name, attempts, error = %e, ?delay, "connect failed, retrying");
-                    }
-                    tokio::select! {
-                        () = shutdown.cancelled() => return None,
-                        () = tokio::time::sleep(delay) => {}
+                    Err(e) => {
+                        attempts += 1;
+                        let delay = self.backoff.next_delay(rng);
+                        // Quiet while the gateway is still starting; loud once it persists.
+                        if attempts % 10 == 1 {
+                            tracing::warn!(bot = name, attempts, error = %e, ?delay, "connect failed, retrying");
+                        }
+                        tokio::select! {
+                            () = shutdown.cancelled() => return None,
+                            () = tokio::time::sleep(delay) => {}
+                        }
                     }
                 }
             }

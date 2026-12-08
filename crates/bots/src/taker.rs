@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::account::Account;
-use crate::bot::Strategy;
+use crate::bot::{Bucket, Strategy};
 use crate::md::Top;
 use crate::rng::{Poisson, Rng};
 
@@ -41,6 +41,8 @@ pub struct Taker {
     next_arrival: Instant,
     next_sweep: Instant,
     paused_until: Option<Instant>,
+    /// Budget for new orders and cancels together: twice the arrival rate.
+    bucket: Bucket,
     next_client_id: u64,
     /// Limit orders that may rest: (order id, acked at).
     open: Vec<(u64, Instant)>,
@@ -65,6 +67,7 @@ impl Taker {
         tracing::info!(bot = %account.name, rate, mean_qty, market_share, "taker configured");
         Self {
             arrivals: Poisson::new(rate.max(0.01)),
+            bucket: Bucket::new(2.0 * rate.max(0.01) + 1.0, (rate * 0.5).max(10.0), now),
             mean_qty,
             market_share,
             next_arrival: now,
@@ -137,8 +140,11 @@ impl Strategy for Taker {
     fn on_timer(&mut self, now: Instant, out: &mut Vec<BinClientMsg>) {
         if now >= self.next_sweep {
             self.next_sweep = now + SWEEP_INTERVAL;
+            let bucket = &mut self.bucket;
+            // Cancels share the message budget; one without a token waits
+            // for the next sweep.
             self.open.retain(|&(order_id, at)| {
-                if now - at >= LEFTOVER_TTL {
+                if now - at >= LEFTOVER_TTL && bucket.try_take(now) {
                     out.push(BinClientMsg::Cancel(CancelReq { order_id }));
                     false
                 } else {
@@ -153,6 +159,9 @@ impl Strategy for Taker {
             let floor = now.checked_sub(SWEEP_INTERVAL).unwrap_or(now);
             self.next_arrival = (self.next_arrival + gap).max(floor);
             if self.paused_until.is_some_and(|t| now < t) {
+                return;
+            }
+            if !self.bucket.try_take(now) {
                 return;
             }
             if let Some(order) = self.order() {
@@ -196,6 +205,9 @@ pub struct Whale {
     rng: Rng,
 }
 
+/// Shortest pause between two whale sweeps, whatever the configured interval.
+pub const MIN_WHALE_GAP: Duration = Duration::from_secs(1);
+
 /// Levels the whale always leaves standing on the side it hits.
 pub const WHALE_SPARE_LEVELS: usize = 2;
 
@@ -231,8 +243,8 @@ impl Whale {
     fn schedule(&mut self, now: Instant) {
         // At least a third of the mean so sweeps never bunch up.
         let mean = self.mean_interval.as_secs_f64();
-        let gap = mean / 3.0 + self.rng.exp(1.5 / mean);
-        self.next_sweep = now + Duration::from_secs_f64(gap);
+        let gap = (mean / 3.0 + self.rng.exp(1.5 / mean)).max(MIN_WHALE_GAP.as_secs_f64());
+        self.next_sweep = now + Duration::try_from_secs_f64(gap).unwrap_or(MIN_WHALE_GAP);
     }
 }
 
