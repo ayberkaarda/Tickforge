@@ -5,8 +5,15 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Pin the engine thread to a core when `EngineConfig::pin_core` is set.
+# Without this feature the setting is accepted and ignored.
+affinity = ["dep:core_affinity"]
+
 [dependencies]
 serde = { workspace = true }
+tickforge-ring = { workspace = true }
+core_affinity = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

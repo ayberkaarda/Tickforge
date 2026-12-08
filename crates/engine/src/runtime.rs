@@ -1,0 +1,612 @@
+//! Engine runtime: sequencer plus the matching loop on its own thread.
+//!
+//! ```text
+//! CommandSender --[inbound SPSC ring]--> engine thread --[outbound SPSC ring]--> EventReceiver
+//!                                         Sequencer -> OrderBook::process
+//! ```
+//!
+//! The engine thread is the single writer of the book. Every command it takes
+//! off the inbound ring gets the next engine sequence number (1, 2, 3, ...), and
+//! every event that command produces is published tagged with that number, so a
+//! downstream reader can detect gaps. Each command produces at least one event,
+//! so the outbound stream carries every sequence number.
+
+use std::any::Any;
+use std::hint;
+use std::io;
+use std::thread::{self, JoinHandle};
+
+use serde::{Deserialize, Serialize};
+use tickforge_ring::{channel, Consumer, Producer};
+
+use crate::book::{Limits, OrderBook};
+use crate::messages::{Command, Event};
+
+/// An outbound event tagged with the sequence number of the command that caused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SeqEvent {
+    pub seq: u64,
+    pub event: Event,
+}
+
+/// Assigns strictly increasing engine sequence numbers, starting at 1.
+#[derive(Debug, Clone, Default)]
+pub struct Sequencer {
+    last: u64,
+}
+
+impl Sequencer {
+    /// A sequencer whose first number will be 1.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { last: 0 }
+    }
+
+    /// A sequencer that continues after `last` (e.g. after a restart).
+    #[must_use]
+    pub const fn resume_after(last: u64) -> Self {
+        Self { last }
+    }
+
+    /// Takes the next sequence number.
+    ///
+    /// # Panics
+    /// After `u64::MAX` numbers, which is unreachable in practice.
+    pub fn next_seq(&mut self) -> u64 {
+        self.last = self.last.checked_add(1).expect("sequence number overflow");
+        self.last
+    }
+
+    /// The most recently assigned number, 0 if none yet.
+    #[must_use]
+    pub const fn last(&self) -> u64 {
+        self.last
+    }
+}
+
+/// Sequencer + book + a reusable event buffer: everything the engine thread owns.
+///
+/// Usable synchronously too, which is how the runtime is tested without threads.
+#[derive(Debug)]
+pub struct Engine {
+    book: OrderBook,
+    sequencer: Sequencer,
+    scratch: Vec<Event>,
+}
+
+impl Engine {
+    /// Initial capacity of the reusable event buffer. A command that sweeps more
+    /// levels than this grows it once; after that the hot path does not allocate
+    /// for events.
+    const SCRATCH_CAPACITY: usize = 256;
+
+    /// An engine over an existing book, numbering from 1.
+    #[must_use]
+    pub fn new(book: OrderBook) -> Self {
+        Self {
+            book,
+            sequencer: Sequencer::new(),
+            scratch: Vec::with_capacity(Self::SCRATCH_CAPACITY),
+        }
+    }
+
+    /// Sequences `cmd`, applies it to the book and passes every resulting event,
+    /// tagged with the new sequence number, to `emit`. Returns that number.
+    pub fn handle<F: FnMut(SeqEvent)>(&mut self, cmd: Command, mut emit: F) -> u64 {
+        let seq = self.sequencer.next_seq();
+        self.scratch.clear();
+        self.book.process(cmd, &mut self.scratch);
+        for &event in &self.scratch {
+            emit(SeqEvent { seq, event });
+        }
+        seq
+    }
+
+    /// The book as of the last handled command.
+    #[must_use]
+    pub fn book(&self) -> &OrderBook {
+        &self.book
+    }
+
+    /// Sequence number of the last handled command, 0 if none.
+    #[must_use]
+    pub fn last_seq(&self) -> u64 {
+        self.sequencer.last()
+    }
+
+    /// Consumes the engine, returning its book.
+    #[must_use]
+    pub fn into_book(self) -> OrderBook {
+        self.book
+    }
+}
+
+/// Spin-then-yield backoff for the busy loops on both ends of the rings.
+///
+/// Never sleeps: an engine thread trades a core for latency.
+#[derive(Debug, Default)]
+pub struct Backoff {
+    step: u32,
+}
+
+impl Backoff {
+    const SPIN_LIMIT: u32 = 6;
+    const YIELD_LIMIT: u32 = 10;
+
+    /// A fresh backoff, starting with the shortest spin.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { step: 0 }
+    }
+
+    /// Back to the shortest spin; call after useful work.
+    pub fn reset(&mut self) {
+        self.step = 0;
+    }
+
+    /// Waits a little: exponentially growing CPU spin hints, then `yield_now`.
+    pub fn snooze(&mut self) {
+        if self.step <= Self::SPIN_LIMIT {
+            for _ in 0..(1u32 << self.step) {
+                hint::spin_loop();
+            }
+        } else {
+            thread::yield_now();
+        }
+        if self.step <= Self::YIELD_LIMIT {
+            self.step += 1;
+        }
+    }
+}
+
+/// Settings for [`spawn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// Inbound ring slots (rounded up to a power of two).
+    pub inbound_capacity: usize,
+    /// Outbound ring slots (rounded up to a power of two).
+    pub outbound_capacity: usize,
+    /// Most commands taken off the inbound ring per batch.
+    pub batch: usize,
+    /// Core to pin the engine thread to. Only honoured with the `affinity`
+    /// feature; otherwise, or if pinning fails, the thread runs unpinned.
+    pub pin_core: Option<usize>,
+    /// Input limits of the book.
+    pub limits: Limits,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            inbound_capacity: 1 << 16,
+            outbound_capacity: 1 << 18,
+            batch: 256,
+            pin_core: None,
+            limits: Limits::default(),
+        }
+    }
+}
+
+/// What travels on the inbound ring.
+#[derive(Debug, Clone, Copy)]
+enum Inbound {
+    Command(Command),
+    Shutdown,
+}
+
+/// Starts the engine on a dedicated thread named `tickforge-engine`.
+///
+/// # Errors
+/// If the OS refuses to create the thread.
+pub fn spawn(config: EngineConfig) -> io::Result<(CommandSender, EventReceiver, EngineThread)> {
+    let (cmd_tx, cmd_rx) = channel::<Inbound>(config.inbound_capacity);
+    let (evt_tx, evt_rx) = channel::<SeqEvent>(config.outbound_capacity);
+    let engine = Engine::new(OrderBook::with_limits(config.limits));
+    let batch = config.batch.max(1);
+    let pin_core = config.pin_core;
+
+    let handle = thread::Builder::new()
+        .name("tickforge-engine".into())
+        .spawn(move || {
+            let pinned = pin_current_thread(pin_core);
+            let engine = run_loop(engine, cmd_rx, evt_tx, batch);
+            EngineExit { engine, pinned }
+        })?;
+
+    Ok((
+        CommandSender { tx: cmd_tx },
+        EventReceiver { rx: evt_rx },
+        EngineThread { handle },
+    ))
+}
+
+#[cfg(feature = "affinity")]
+fn pin_current_thread(core: Option<usize>) -> bool {
+    core.is_some_and(|id| core_affinity::set_for_current(core_affinity::CoreId { id }))
+}
+
+#[cfg(not(feature = "affinity"))]
+fn pin_current_thread(_core: Option<usize>) -> bool {
+    false
+}
+
+/// The engine thread body. Exits on [`Inbound::Shutdown`] or when the sender is
+/// dropped and the inbound ring has been drained.
+fn run_loop(
+    mut engine: Engine,
+    mut inbound: Consumer<Inbound>,
+    mut outbound: Producer<SeqEvent>,
+    batch: usize,
+) -> Engine {
+    let mut idle = Backoff::new();
+    let mut running = true;
+    while running {
+        let popped = inbound.pop_batch(batch, |msg| match msg {
+            Inbound::Command(cmd) => {
+                engine.handle(cmd, |event| publish(&mut outbound, event));
+            }
+            Inbound::Shutdown => running = false,
+        });
+        if popped > 0 {
+            idle.reset();
+        } else if inbound.is_abandoned() {
+            // The abandoned flag is read with Acquire after the sender's last
+            // push, so an empty ring here really is the end of the input.
+            if inbound.is_empty() {
+                break;
+            }
+        } else {
+            idle.snooze();
+        }
+    }
+    engine
+}
+
+/// Pushes one event, waiting while the outbound ring is full. Events are
+/// discarded once the receiver is gone, so a dropped reader cannot wedge the
+/// engine.
+fn publish(out: &mut Producer<SeqEvent>, mut event: SeqEvent) {
+    let mut backoff = Backoff::new();
+    loop {
+        match out.try_push(event) {
+            Ok(()) => return,
+            Err(back) => {
+                if out.is_abandoned() {
+                    return;
+                }
+                event = back;
+                backoff.snooze();
+            }
+        }
+    }
+}
+
+/// Why [`CommandSender::try_send`] or [`CommandSender::send`] refused a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendError {
+    /// The inbound ring is full; retry after the engine catches up.
+    Full(Command),
+    /// The engine thread has exited (shut down or panicked); it will never run.
+    Stopped(Command),
+}
+
+impl SendError {
+    /// The refused command.
+    #[must_use]
+    pub const fn into_inner(self) -> Command {
+        match self {
+            SendError::Full(cmd) | SendError::Stopped(cmd) => cmd,
+        }
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SendError::Full(_) => "engine inbound ring is full",
+            SendError::Stopped(_) => "engine thread has stopped",
+        })
+    }
+}
+
+impl std::error::Error for SendError {}
+
+/// Writing end of the engine's inbound ring.
+///
+/// Dropping it also stops the engine, once the commands already queued are processed.
+#[derive(Debug)]
+pub struct CommandSender {
+    tx: Producer<Inbound>,
+}
+
+impl CommandSender {
+    /// Queues a command if there is room.
+    ///
+    /// # Errors
+    /// [`SendError::Stopped`] once the engine thread has exited (including by
+    /// panic), [`SendError::Full`] when the inbound ring has no free slot. Both
+    /// hand the command back.
+    pub fn try_send(&mut self, cmd: Command) -> Result<(), SendError> {
+        // Checked first so nothing is queued into a ring nobody will read.
+        if self.tx.is_abandoned() {
+            return Err(SendError::Stopped(cmd));
+        }
+        self.tx
+            .try_push(Inbound::Command(cmd))
+            .map_err(|back| match back {
+                Inbound::Command(cmd) => SendError::Full(cmd),
+                Inbound::Shutdown => unreachable!("only commands are pushed here"),
+            })
+    }
+
+    /// Queues a command, busy-waiting while the ring is full.
+    ///
+    /// Do not call this from the thread that drains the [`EventReceiver`]: with
+    /// both rings full it would wait forever. Use [`CommandSender::try_send`]
+    /// there and drain events in between.
+    ///
+    /// # Errors
+    /// [`SendError::Stopped`] with the command if the engine thread has exited.
+    pub fn send(&mut self, mut cmd: Command) -> Result<(), SendError> {
+        let mut backoff = Backoff::new();
+        loop {
+            match self.try_send(cmd) {
+                Ok(()) => return Ok(()),
+                Err(SendError::Full(back)) => {
+                    cmd = back;
+                    backoff.snooze();
+                }
+                Err(stopped @ SendError::Stopped(_)) => return Err(stopped),
+            }
+        }
+    }
+
+    /// Commands queued but not yet taken by the engine (a snapshot).
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        self.tx.len()
+    }
+
+    /// Asks the engine to stop after the commands already queued. Waits for a
+    /// free slot, so the same caveat as [`CommandSender::send`] applies.
+    pub fn shutdown(mut self) {
+        let mut backoff = Backoff::new();
+        while self.tx.try_push(Inbound::Shutdown).is_err() {
+            if self.tx.is_abandoned() {
+                return;
+            }
+            backoff.snooze();
+        }
+    }
+}
+
+/// Reading end of the engine's outbound ring.
+#[derive(Debug)]
+pub struct EventReceiver {
+    rx: Consumer<SeqEvent>,
+}
+
+impl EventReceiver {
+    /// The oldest unread event, if any.
+    pub fn try_recv(&mut self) -> Option<SeqEvent> {
+        self.rx.try_pop()
+    }
+
+    /// Passes up to `max` events to `f` in order; returns how many.
+    pub fn recv_batch<F: FnMut(SeqEvent)>(&mut self, max: usize, f: F) -> usize {
+        self.rx.pop_batch(max, f)
+    }
+
+    /// True once the engine thread has stopped publishing. Events published
+    /// before that may still be unread.
+    #[must_use]
+    pub fn engine_stopped(&self) -> bool {
+        self.rx.is_abandoned()
+    }
+
+    /// Reads every remaining event until the engine has stopped and the ring is
+    /// empty. Call after [`CommandSender::shutdown`] or dropping the sender.
+    pub fn drain_until_stopped<F: FnMut(SeqEvent)>(&mut self, mut f: F) {
+        let mut backoff = Backoff::new();
+        loop {
+            if self.rx.pop_batch(usize::MAX, &mut f) > 0 {
+                backoff.reset();
+            } else if self.rx.is_abandoned() {
+                if self.rx.is_empty() {
+                    return;
+                }
+            } else {
+                backoff.snooze();
+            }
+        }
+    }
+}
+
+/// What the engine thread returns when it stops.
+#[derive(Debug)]
+pub struct EngineExit {
+    /// The engine with its final book and last sequence number.
+    pub engine: Engine,
+    /// Whether the thread was pinned to the requested core.
+    pub pinned: bool,
+}
+
+/// Join handle of the engine thread.
+#[derive(Debug)]
+pub struct EngineThread {
+    handle: JoinHandle<EngineExit>,
+}
+
+impl EngineThread {
+    /// True once the thread has exited.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
+    /// Waits for the thread to exit.
+    ///
+    /// Keep draining the [`EventReceiver`] (or drop it) first, or the engine may
+    /// be waiting on a full outbound ring.
+    ///
+    /// # Errors
+    /// The panic payload if the engine thread panicked.
+    pub fn join(self) -> Result<EngineExit, Box<dyn Any + Send + 'static>> {
+        self.handle.join()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{OrderId, OrderKind, Price, Qty, Side};
+
+    fn limit(id: u64, side: Side, price: i64, qty: i64) -> Command {
+        Command::NewOrder {
+            id: OrderId(id),
+            side,
+            kind: OrderKind::Limit {
+                price: Price(price),
+            },
+            qty: Qty(qty),
+        }
+    }
+
+    #[test]
+    fn sequencer_starts_at_one_and_increments() {
+        let mut s = Sequencer::new();
+        assert_eq!(s.last(), 0);
+        assert_eq!(s.next_seq(), 1);
+        assert_eq!(s.next_seq(), 2);
+        assert_eq!(Sequencer::resume_after(41).next_seq(), 42);
+    }
+
+    #[test]
+    fn engine_tags_every_event_with_its_command_seq() {
+        let mut engine = Engine::new(OrderBook::new());
+        let mut out = Vec::new();
+        engine.handle(limit(1, Side::Sell, 100, 5), |e| out.push(e));
+        engine.handle(limit(2, Side::Buy, 100, 3), |e| out.push(e));
+        engine.handle(Command::Cancel { id: OrderId(9) }, |e| out.push(e));
+        assert_eq!(engine.last_seq(), 3);
+        let seqs: Vec<u64> = out.iter().map(|e| e.seq).collect();
+        assert!(seqs.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(seqs.first(), Some(&1));
+        assert_eq!(seqs.last(), Some(&3));
+        assert!(out
+            .iter()
+            .any(|e| e.seq == 2 && matches!(e.event, Event::Trade { qty: Qty(3), .. })));
+    }
+
+    #[test]
+    fn threaded_engine_processes_and_shuts_down_cleanly() {
+        let config = EngineConfig {
+            inbound_capacity: 8,
+            outbound_capacity: 8,
+            ..EngineConfig::default()
+        };
+        let (mut tx, mut rx, thread) = spawn(config).unwrap();
+        let mut events = Vec::new();
+        let mut cmds = (0..200u64).map(|i| {
+            let side = if i % 2 == 0 { Side::Buy } else { Side::Sell };
+            limit(i + 1, side, 100, 1)
+        });
+        let mut pending = cmds.next();
+        while let Some(cmd) = pending {
+            match tx.try_send(cmd) {
+                Ok(()) => pending = cmds.next(),
+                Err(_) => {
+                    rx.recv_batch(64, |e| events.push(e));
+                }
+            }
+        }
+        tx.shutdown();
+        rx.drain_until_stopped(|e| events.push(e));
+        let exit = thread.join().unwrap();
+        assert!(!exit.pinned);
+        assert_eq!(exit.engine.last_seq(), 200);
+        assert!(exit.engine.book().is_empty());
+        assert_eq!(events.last().map(|e| e.seq), Some(200));
+        let trades = events
+            .iter()
+            .filter(|e| matches!(e.event, Event::Trade { .. }))
+            .count();
+        assert_eq!(trades, 100);
+    }
+
+    #[test]
+    fn dropping_the_sender_stops_the_engine_after_queued_work() {
+        let (mut tx, mut rx, thread) = spawn(EngineConfig::default()).unwrap();
+        tx.send(limit(1, Side::Buy, 10, 1)).unwrap();
+        tx.send(limit(2, Side::Buy, 11, 1)).unwrap();
+        drop(tx);
+        let mut n = 0;
+        rx.drain_until_stopped(|_| n += 1);
+        let exit = thread.join().unwrap();
+        assert_eq!(exit.engine.last_seq(), 2);
+        assert_eq!(exit.engine.book().order_count(), 2);
+        assert!(n >= 2);
+    }
+
+    #[test]
+    fn dropping_the_receiver_does_not_wedge_the_engine() {
+        let config = EngineConfig {
+            outbound_capacity: 2,
+            ..EngineConfig::default()
+        };
+        let (mut tx, rx, thread) = spawn(config).unwrap();
+        drop(rx);
+        for i in 0..100 {
+            tx.send(limit(i + 1, Side::Sell, 50 + i as i64, 1)).unwrap();
+        }
+        tx.shutdown();
+        let exit = thread.join().unwrap();
+        assert_eq!(exit.engine.last_seq(), 100);
+    }
+
+    #[cfg(feature = "affinity")]
+    #[test]
+    fn pinning_is_reported_when_the_feature_is_on() {
+        let config = EngineConfig {
+            pin_core: Some(0),
+            ..EngineConfig::default()
+        };
+        let (tx, _rx, thread) = spawn(config).unwrap();
+        tx.shutdown();
+        assert!(thread.join().unwrap().pinned);
+    }
+
+    #[test]
+    fn sending_after_the_engine_stopped_is_an_error() {
+        // The engine thread drops its inbound end when it exits, normally or by
+        // unwinding from a panic; simulate exactly that.
+        let (tx, rx) = channel::<Inbound>(8);
+        drop(rx);
+        let mut sender = CommandSender { tx };
+        let cmd = limit(1, Side::Buy, 10, 1);
+        assert_eq!(sender.try_send(cmd), Err(SendError::Stopped(cmd)));
+        assert_eq!(sender.send(cmd), Err(SendError::Stopped(cmd)));
+        assert_eq!(sender.queued(), 0);
+    }
+
+    #[test]
+    fn full_ring_is_reported_as_full() {
+        let (tx, _rx) = channel::<Inbound>(1);
+        let mut sender = CommandSender { tx };
+        let cmd = limit(1, Side::Buy, 10, 1);
+        sender.try_send(cmd).unwrap();
+        assert_eq!(sender.try_send(cmd), Err(SendError::Full(cmd)));
+        assert_eq!(SendError::Full(cmd).into_inner(), cmd);
+    }
+
+    #[test]
+    fn backoff_saturates() {
+        let mut b = Backoff::new();
+        for _ in 0..20 {
+            b.snooze();
+        }
+        assert_eq!(b.step, Backoff::YIELD_LIMIT + 1);
+        b.reset();
+        assert_eq!(b.step, 0);
+    }
+}
