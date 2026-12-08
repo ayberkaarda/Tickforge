@@ -10,7 +10,8 @@
 //! Options: `--book dense|baseline`, `--mode closed|open`, `--commands N`
 //! (default 1,000,000), `--warmup N` (default 100,000), `--rate N` (open loop,
 //! commands per second, default 1,000,000), `--window N` (closed loop, most
-//! commands in flight, default 1,024), `--seed S`, `--runs N` (repeat the
+//! commands in flight, default 1,024), `--idle spin|park` (engine idle
+//! strategy: busy-spin, or the runtime default spin-then-park), `--seed S`, `--runs N` (repeat the
 //! measurement on a fresh engine and report the median run: by orders/s in
 //! closed loop, by p99 in open loop; default 1), `--markdown` (print one table
 //! row instead of a report).
@@ -43,6 +44,7 @@ use std::time::{Duration, Instant};
 use engine::replay::CommandGen;
 use engine::{
     spawn_with, BaselineBook, Book, Command, CommandSender, DenseBook, EngineConfig, EventReceiver,
+    IdleStrategy,
 };
 use hdrhistogram::Histogram;
 
@@ -63,6 +65,7 @@ struct Options {
     seed: u64,
     runs: usize,
     markdown: bool,
+    idle: IdleStrategy,
 }
 
 impl Default for Options {
@@ -76,6 +79,7 @@ impl Default for Options {
             window: 1_024,
             seed: 0x7f4a_7c15_7469_636b,
             runs: 1,
+            idle: IdleStrategy::default(),
             markdown: false,
         }
     }
@@ -109,6 +113,13 @@ fn parse() -> Result<Options, String> {
             "--rate" => o.rate = num(&value)?.max(1),
             "--window" => o.window = num(&value)?.max(1),
             "--seed" => o.seed = num(&value)?,
+            "--idle" => {
+                o.idle = match value.as_str() {
+                    "spin" => IdleStrategy::BusySpin,
+                    "park" => IdleStrategy::default(),
+                    other => return Err(format!("unknown idle strategy {other}")),
+                }
+            }
             "--runs" => o.runs = (num(&value)? as usize).max(1),
             other => return Err(format!("unknown option {other}")),
         }
@@ -142,7 +153,11 @@ fn run<B: Book + Send + 'static>(o: &Options, recentres: fn(&B) -> Option<u64>) 
     let (warmup, measured) = all.split_at(o.warmup);
     let measured = measured.to_vec();
 
-    let (mut tx, mut rx, engine) = spawn_with::<B>(EngineConfig::default()).expect("spawn engine");
+    let (mut tx, mut rx, engine) = spawn_with::<B>(EngineConfig {
+        idle: o.idle,
+        ..EngineConfig::default()
+    })
+    .expect("spawn engine");
     warm_up(&mut tx, &mut rx, warmup);
 
     let n = measured.len();
@@ -245,13 +260,17 @@ fn main() -> ExitCode {
     let report = &reports[reports.len() / 2];
     let h = &report.histogram;
     let rate = o.commands as f64 / report.elapsed.as_secs_f64();
+    let idle = match o.idle {
+        IdleStrategy::BusySpin => "busy-spin".to_string(),
+        IdleStrategy::SpinThenPark { spin_iters } => format!("spin {spin_iters} then park"),
+    };
     let mode = match o.mode {
         Mode::Closed => format!("closed (window {})", o.window),
         Mode::Open => format!("open ({:.1}M/s target)", o.rate as f64 / 1e6),
     };
     if o.markdown {
         println!(
-            "| {} | {mode} | {} | {:.2}M | {} | {} | {} | {} |",
+            "| {} | {mode} | {idle} | {} | {:.2}M | {} | {} | {} | {} |",
             o.book,
             o.commands,
             rate / 1e6,
@@ -262,7 +281,7 @@ fn main() -> ExitCode {
         );
     } else {
         println!(
-            "book {} | mode {mode} | {} commands after {} warm-up | median of {} runs | {:.3?} | {:.0} orders/s",
+            "book {} | mode {mode} | idle {idle} | {} commands after {} warm-up | median of {} runs | {:.3?} | {:.0} orders/s",
             o.book, o.commands, o.warmup, o.runs, report.elapsed, rate
         );
         println!(

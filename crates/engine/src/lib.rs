@@ -28,6 +28,6 @@ pub use book::{
 pub use messages::{CancelReason, Command, Event, RejectReason};
 pub use runtime::{
     spawn, spawn_with, CommandSender, Engine, EngineConfig, EngineExit, EngineThread,
-    EventReceiver, SendError, SeqEvent, Sequencer,
+    EventReceiver, IdleStrategy, SendError, SeqEvent, Sequencer,
 };
 pub use types::{OrderId, OrderKind, Price, Qty, Side};

@@ -14,7 +14,9 @@
 use std::any::Any;
 use std::hint;
 use std::io;
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{fence, AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle, Thread};
 
 use serde::{Deserialize, Serialize};
 use tickforge_ring::{channel, Consumer, Producer};
@@ -174,6 +176,71 @@ pub struct EngineConfig {
     pub pin_core: Option<usize>,
     /// Input limits of the book.
     pub limits: Limits,
+    /// What the engine thread does when the inbound ring is empty.
+    pub idle: IdleStrategy,
+}
+
+/// What the engine thread does while it has no commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleStrategy {
+    /// Spin with exponential backoff, then `yield_now`, forever. Lowest wake-up
+    /// latency, but burns a core, and on a shared or oversubscribed host the
+    /// thread loses its CPU to the scheduler at random, which shows up as
+    /// millisecond tails. Best for dedicated cores and throughput benchmarks.
+    BusySpin,
+    /// Spin and yield like [`IdleStrategy::BusySpin`] for `spin_iters` empty
+    /// polls, then park the thread until a sender pushes a command (or goes
+    /// away). Costs a wake-up (a few to tens of microseconds) after an idle
+    /// spell, but frees the CPU instead of fighting for it.
+    SpinThenPark {
+        /// Empty polls of the inbound ring before parking.
+        spin_iters: u32,
+    },
+}
+
+impl Default for IdleStrategy {
+    fn default() -> Self {
+        IdleStrategy::SpinThenPark { spin_iters: 1_024 }
+    }
+}
+
+/// Lets senders wake a parked engine thread without losing a wake-up.
+///
+/// Protocol (Dekker style, both sides `SeqCst`): the engine sets `sleeping`,
+/// issues a fence, and re-checks the inbound ring (and the sender-gone flag)
+/// before parking; a sender publishes its push (or its drop), issues a fence,
+/// and then reads `sleeping`. One of the two always sees the other's write, so
+/// either the engine finds the command and does not park, or the sender sees
+/// `sleeping` and unparks it. `unpark` before `park` is remembered by the
+/// thread's token, so that ordering is safe too.
+#[derive(Debug, Default)]
+struct WakeState {
+    sleeping: AtomicBool,
+    thread: OnceLock<Thread>,
+}
+
+impl WakeState {
+    /// Called by a sender after it published a push or dropped its ring end.
+    fn notify(&self) {
+        fence(Ordering::SeqCst);
+        if self.sleeping.load(Ordering::Relaxed) && self.sleeping.swap(false, Ordering::AcqRel) {
+            if let Some(thread) = self.thread.get() {
+                thread.unpark();
+            }
+        }
+    }
+}
+
+/// The sender's handle on [`WakeState`]. Declared after the ring producer in
+/// [`CommandSender`], so on drop the producer-gone flag is published first and
+/// this then wakes the engine to see it.
+#[derive(Debug, Default)]
+struct Waker(Arc<WakeState>);
+
+impl Drop for Waker {
+    fn drop(&mut self) {
+        self.0.notify();
+    }
 }
 
 impl Default for EngineConfig {
@@ -184,6 +251,7 @@ impl Default for EngineConfig {
             batch: 256,
             pin_core: None,
             limits: Limits::default(),
+            idle: IdleStrategy::default(),
         }
     }
 }
@@ -219,17 +287,39 @@ pub fn spawn_with<B: Book + Send + 'static>(
     let engine = Engine::new(B::with_limits(config.limits));
     let batch = config.batch.max(1);
     let pin_core = config.pin_core;
+    let idle = config.idle;
+    let wake = Arc::new(WakeState::default());
+    let engine_wake = Arc::clone(&wake);
 
     let handle = thread::Builder::new()
         .name("tickforge-engine".into())
         .spawn(move || {
             let pinned = pin_current_thread(pin_core);
-            let engine = run_loop(engine, cmd_rx, evt_tx, batch);
-            EngineExit { engine, pinned }
+            engine_wake
+                .thread
+                .set(thread::current())
+                .expect("engine thread registers once");
+            let mut parks = 0;
+            let engine = run_loop(
+                engine,
+                cmd_rx,
+                evt_tx,
+                LoopSettings { batch, idle },
+                &engine_wake,
+                &mut parks,
+            );
+            EngineExit {
+                engine,
+                pinned,
+                parks,
+            }
         })?;
 
     Ok((
-        CommandSender { tx: cmd_tx },
+        CommandSender {
+            tx: cmd_tx,
+            waker: Waker(wake),
+        },
         EventReceiver { rx: evt_rx },
         EngineThread { handle },
     ))
@@ -245,15 +335,28 @@ fn pin_current_thread(_core: Option<usize>) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LoopSettings {
+    batch: usize,
+    idle: IdleStrategy,
+}
+
 /// The engine thread body. Exits on [`Inbound::Shutdown`] or when the sender is
 /// dropped and the inbound ring has been drained.
 fn run_loop<B: Book>(
     mut engine: Engine<B>,
     mut inbound: Consumer<Inbound>,
     mut outbound: Producer<SeqEvent>,
-    batch: usize,
+    settings: LoopSettings,
+    wake: &WakeState,
+    parks: &mut u64,
 ) -> Engine<B> {
+    let LoopSettings {
+        batch,
+        idle: strategy,
+    } = settings;
     let mut idle = Backoff::new();
+    let mut empty_polls = 0u32;
     let mut running = true;
     while running {
         let popped = inbound.pop_batch(batch, |msg| match msg {
@@ -264,6 +367,7 @@ fn run_loop<B: Book>(
         });
         if popped > 0 {
             idle.reset();
+            empty_polls = 0;
         } else if inbound.is_abandoned() {
             // The abandoned flag is read with Acquire after the sender's last
             // push, so an empty ring here really is the end of the input.
@@ -271,10 +375,33 @@ fn run_loop<B: Book>(
                 break;
             }
         } else {
-            idle.snooze();
+            match strategy {
+                IdleStrategy::SpinThenPark { spin_iters } if empty_polls >= spin_iters => {
+                    park_until_work(&inbound, wake);
+                    *parks += 1;
+                    idle.reset();
+                    empty_polls = 0;
+                }
+                _ => {
+                    idle.snooze();
+                    empty_polls = empty_polls.saturating_add(1);
+                }
+            }
         }
     }
     engine
+}
+
+/// Parks the engine thread unless a command or the sender's departure is
+/// already visible after announcing the sleep (see [`WakeState`]).
+fn park_until_work(inbound: &Consumer<Inbound>, wake: &WakeState) {
+    wake.sleeping.store(true, Ordering::SeqCst);
+    fence(Ordering::SeqCst);
+    // Spurious wake-ups are harmless: the caller just polls again.
+    if inbound.is_empty() && !inbound.is_abandoned() {
+        thread::park();
+    }
+    wake.sleeping.store(false, Ordering::Relaxed);
 }
 
 /// Pushes one event, waiting while the outbound ring is full. Events are
@@ -331,7 +458,10 @@ impl std::error::Error for SendError {}
 /// Dropping it also stops the engine, once the commands already queued are processed.
 #[derive(Debug)]
 pub struct CommandSender {
+    // Field order matters: `tx` must drop (publishing "producer gone") before
+    // `waker` wakes a parked engine to notice it.
     tx: Producer<Inbound>,
+    waker: Waker,
 }
 
 impl CommandSender {
@@ -351,7 +481,9 @@ impl CommandSender {
             .map_err(|back| match back {
                 Inbound::Command(cmd) => SendError::Full(cmd),
                 Inbound::Shutdown => unreachable!("only commands are pushed here"),
-            })
+            })?;
+        self.waker.0.notify();
+        Ok(())
     }
 
     /// Queues a command, busy-waiting while the ring is full.
@@ -392,6 +524,7 @@ impl CommandSender {
             }
             backoff.snooze();
         }
+        self.waker.0.notify();
     }
 }
 
@@ -402,6 +535,12 @@ pub struct EventReceiver {
 }
 
 impl EventReceiver {
+    /// Events published but not yet read (a snapshot of outbound occupancy).
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        self.rx.len()
+    }
+
     /// The oldest unread event, if any.
     pub fn try_recv(&mut self) -> Option<SeqEvent> {
         self.rx.try_pop()
@@ -444,6 +583,9 @@ pub struct EngineExit<B = OrderBook> {
     pub engine: Engine<B>,
     /// Whether the thread was pinned to the requested core.
     pub pinned: bool,
+    /// How many times the thread parked while idle
+    /// ([`IdleStrategy::SpinThenPark`]).
+    pub parks: u64,
 }
 
 /// Join handle of the engine thread.
@@ -603,7 +745,10 @@ mod tests {
         // unwinding from a panic; simulate exactly that.
         let (tx, rx) = channel::<Inbound>(8);
         drop(rx);
-        let mut sender = CommandSender { tx };
+        let mut sender = CommandSender {
+            tx,
+            waker: Waker::default(),
+        };
         let cmd = limit(1, Side::Buy, 10, 1);
         assert_eq!(sender.try_send(cmd), Err(SendError::Stopped(cmd)));
         assert_eq!(sender.send(cmd), Err(SendError::Stopped(cmd)));
@@ -613,7 +758,10 @@ mod tests {
     #[test]
     fn full_ring_is_reported_as_full() {
         let (tx, _rx) = channel::<Inbound>(1);
-        let mut sender = CommandSender { tx };
+        let mut sender = CommandSender {
+            tx,
+            waker: Waker::default(),
+        };
         let cmd = limit(1, Side::Buy, 10, 1);
         sender.try_send(cmd).unwrap();
         assert_eq!(sender.try_send(cmd), Err(SendError::Full(cmd)));

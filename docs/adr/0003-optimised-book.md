@@ -59,14 +59,16 @@ Criterion, `cargo bench -p engine` (median throughput, commands per second). Mic
 
 Load harness through the threaded runtime, `scripts/loadtest.sh` (full table and machine spec in `docs/benchmarks/results.md`):
 
-| Book | Mode | Commands | Orders/s | p50 (us) | p99 (us) | p99.9 (us) | Max (us) |
-|---|---|---|---|---|---|---|---|
-| baseline | closed (window 1024) | 1000000 | 10.01M | 85.06 | 382.46 | 899.58 | 914.94 |
-| dense | closed (window 1024) | 1000000 | 15.54M | 59.01 | 166.01 | 386.56 | 392.45 |
-| baseline | open (1.0M/s target) | 1000000 | 1.00M | 0.90 | 179.07 | 303.87 | 567.81 |
-| dense | open (1.0M/s target) | 1000000 | 1.00M | 0.90 | 150.27 | 285.44 | 560.13 |
+| Book | Mode | Idle | Commands | Orders/s | p50 (us) | p99 (us) | p99.9 (us) | Max (us) |
+|---|---|---|---|---|---|---|---|---|
+| baseline | closed (window 1024) | busy-spin | 1000000 | 14.62M | 68.22 | 107.33 | 147.20 | 166.01 |
+| dense | closed (window 1024) | busy-spin | 1000000 | 19.51M | 0.60 | 57.92 | 552.96 | 710.65 |
+| baseline | open (1.0M/s target) | spin 1024 then park | 1000000 | 1.00M | 0.70 | 687.62 | 3276.80 | 4194.30 |
+| dense | open (1.0M/s target) | spin 1024 then park | 1000000 | 1.00M | 0.60 | 813.05 | 2996.22 | 3960.83 |
+| baseline | open (1.0M/s target) | busy-spin | 1000000 | 1.00M | 0.90 | 1262.59 | 2904.06 | 3627.01 |
+| dense | open (1.0M/s target) | busy-spin | 1000000 | 1.00M | 0.60 | 910.85 | 3186.69 | 3923.97 |
 
-Through the runtime the rings and the reader thread take a share of each command, so the end-to-end gain at saturation (about 1.55x) is smaller than the book-only replay gain. At a 1M/s offered load both books sit far below saturation; the open-loop p50 is the same and the tails are dominated by OS scheduling on an unpinned, busy desktop rather than by the book. Match gains least because both books spend most of that path emitting events; the dense book wins mainly on level lookup, cancel and amend, and the absence of allocation.
+Through the runtime the rings and the reader thread take a share of each command, so the end-to-end gain at saturation (1.3x to 1.55x across runs) is smaller than the book-only replay gain. The closed-loop rows busy-spin; the open-loop rows run the runtime default idle strategy (spin, then park; ADR 0002) and busy-spin. At a 1M/s offered load both books sit far below saturation; the open-loop p50 is the same and the tails are dominated by OS scheduling on an unpinned, busy desktop rather than by the book. Match gains least because both books spend most of that path emitting events; the dense book wins mainly on level lookup, cancel and amend, and the absence of allocation.
 
 ## Consequences
 

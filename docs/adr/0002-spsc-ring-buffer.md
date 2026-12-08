@@ -17,7 +17,7 @@ Implement our own bounded SPSC ring in `crates/ring`, with no dependencies.
 - Each side caches the other side's index and reloads it only when the ring looks full (producer) or empty (consumer). In steady state this avoids touching the contended line on most operations.
 - `pop_batch(max, f)` drains up to `max` items and publishes the new head once per batch, with a drop guard so a panic in the callback does not lose or double-drop items. The engine loop pops up to 256 commands per batch.
 - Dropping a handle sets a `producer_gone` or `consumer_gone` flag (`Release`), so the other side can stop cleanly. Unread items are dropped with the shared state.
-- Idle policy: the engine thread spins with exponential backoff (up to 64 spins), then calls `yield_now`, and never sleeps. This keeps wake-up latency minimal at the price of burning a core while idle, which is deliberate. An idle-park option can be added later if the gateway needs it.
+- Idle policy: configurable with `EngineConfig::idle`. `IdleStrategy::BusySpin` spins with exponential backoff (up to 64 spins), then calls `yield_now`, and never sleeps: minimal wake-up latency, one core burnt. `IdleStrategy::SpinThenPark { spin_iters }` (the default, 1024 empty polls) does the same, then parks the thread; senders wake it (see the idle strategy note below).
 - There are four `unsafe` blocks, each with a `SAFETY` comment, and the ring is covered by unit tests and a stress test (20M items in release, order and sum checked).
 
 ## Consequences
@@ -32,3 +32,11 @@ Implement our own bounded SPSC ring in `crates/ring`, with no dependencies.
 - `rtrb`: equivalent in design and a sound pick if we did not want to own the queue. We chose our own implementation because the ring is a core part of the project, it keeps the dependency count at zero, and we needed only a small API including batch pop and abandonment flags.
 - `crossbeam` channel: general-purpose MPMC, so it pays for features we do not need (multiple producers, blocking, select) with more overhead and less predictable latency on the hot path.
 - `std::sync::mpsc`: same objection, plus it allocates and is not designed for this latency target.
+
+## Note: idle strategy (P5)
+
+Measured through the gateway on a shared host, the never-sleeping engine thread was the source of the latency tail: when the scheduler takes its CPU away, every queued command waits for the time slice (p99.9 of 4 to 19 ms). Parking after a short spin lets the OS schedule the thread like any other and removes most of that tail, at the price of a wake-up after idle spells.
+
+The wake-up must never be lost. The engine sets a `sleeping` flag, issues a `SeqCst` fence and re-checks the inbound ring and the sender-gone flag before it parks; a sender pushes (or drops its ring end), issues a `SeqCst` fence and then reads `sleeping`, unparking the engine if it is set. With both fences, at least one side sees the other's write, so either the engine finds the work or the sender wakes it; an unpark that arrives before the park is kept by the thread's park token. The `CommandSender` drops its ring producer before its waker, so dropping the sender also wakes a parked engine. The ring itself is unchanged. `tests/runtime_idle.rs` stresses the handshake (50k ping-pong round trips with the engine parking between them, plus wake-on-shutdown and wake-on-drop) with a deadline that only a lost wake-up can trip.
+
+Busy-spin stays available for dedicated cores and is what the closed-loop throughput benchmark uses; `EventReceiver::queued` and `CommandSender::queued` expose outbound and inbound ring occupancy for metrics.

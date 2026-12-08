@@ -62,11 +62,15 @@ os_name() {
 }
 
 rows() {
-  local book mode
-  for mode in closed open; do
+  local book idle
+  # Closed loop measures maximum throughput: engine thread busy-spins.
+  for book in baseline dense; do
+    "$BIN" --book "$book" --mode closed --idle spin --commands "$COMMANDS" --warmup "$WARMUP" --window "$WINDOW" --runs "$RUNS" --markdown
+  done
+  # Open loop at a fixed rate: the runtime default (spin, then park) and busy-spin.
+  for idle in park spin; do
     for book in baseline dense; do
-      "$BIN" --book "$book" --mode "$mode" --commands "$COMMANDS" --warmup "$WARMUP" \
-        --rate "$RATE" --window "$WINDOW" --runs "$RUNS" --markdown
+      "$BIN" --book "$book" --mode open --idle "$idle" --commands "$COMMANDS" --warmup "$WARMUP" --rate "$RATE" --runs "$RUNS" --markdown
     done
   done
 }
@@ -96,9 +100,13 @@ histogram. Each row is the median of ${RUNS} runs.
   coordinated omission (stalls hide the commands that would have been sent).
 - **open**: commands follow a fixed ${RATE}/s schedule and latency is measured
   from the *intended* send time, so queueing behind any stall is counted.
+- **Idle**: what the engine thread does with an empty inbound ring. Closed-loop
+  rows busy-spin (never sleeps). Open-loop rows run both the runtime default
+  (spin and yield for 1024 empty polls, then park until a sender wakes it) and
+  busy-spin.
 
-| Book | Mode | Commands | Orders/s | p50 (us) | p99 (us) | p99.9 (us) | Max (us) |
-|---|---|---|---|---|---|---|---|
+| Book | Mode | Idle | Commands | Orders/s | p50 (us) | p99 (us) | p99.9 (us) | Max (us) |
+|---|---|---|---|---|---|---|---|---|
 $(rows)
 EOF
 }
