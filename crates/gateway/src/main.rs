@@ -2,8 +2,10 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use std::time::Duration;
+
+use engine::IdleStrategy;
 use gateway::GatewayConfig;
-use tracing_subscriber::EnvFilter;
 
 const DEFAULT_PORT: u16 = 8080;
 
@@ -26,12 +28,28 @@ fn bind_from_env() -> IpAddr {
     }
 }
 
-fn init_tracing() {
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with_current_span(true)
-        .init();
+/// Production config with environment overrides.
+fn config_from_env() -> GatewayConfig {
+    let mut config = GatewayConfig::default();
+    if let Some(ms) = std::env::var("TICKFORGE_BRIDGE_BUSY_POLL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        config.bridge_busy_poll = Duration::from_millis(ms);
+    }
+    // Engine idle strategy: `busy-spin`, or `park` / `park:<spin iterations>`
+    // (the default is the engine's: spin, then park).
+    if let Ok(v) = std::env::var("TICKFORGE_ENGINE_IDLE") {
+        let v = v.trim();
+        if v == "busy-spin" {
+            config.engine.idle = IdleStrategy::BusySpin;
+        } else if let Some(n) = v.strip_prefix("park:").and_then(|n| n.parse().ok()) {
+            config.engine.idle = IdleStrategy::SpinThenPark { spin_iters: n };
+        } else if !v.is_empty() && v != "park" {
+            tracing::warn!(value = %v, "unknown TICKFORGE_ENGINE_IDLE, using the default");
+        }
+    }
+    config
 }
 
 /// Resolves on Ctrl-C, or on SIGTERM where available (container stop).
@@ -67,11 +85,24 @@ async fn shutdown_signal() {
     tracing::info!("shutdown signal received, draining connections");
 }
 
-#[tokio::main]
-async fn main() -> std::io::Result<()> {
-    init_tracing();
-    let addr = SocketAddr::new(bind_from_env(), port_from_env());
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "gateway listening");
-    gateway::serve(listener, GatewayConfig::default(), shutdown_signal()).await
+fn main() -> std::io::Result<()> {
+    // Before the runtime: the OTLP HTTP client is blocking and must not be
+    // created (or dropped) inside it.
+    let telemetry = gateway::telemetry::init();
+    let result = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let addr = SocketAddr::new(bind_from_env(), port_from_env());
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let config = config_from_env();
+            tracing::info!(
+                %addr,
+                bridge_busy_poll_ms = u64::try_from(config.bridge_busy_poll.as_millis()).unwrap_or(u64::MAX),
+                "gateway listening"
+            );
+            gateway::serve(listener, config, shutdown_signal()).await
+        });
+    telemetry.shutdown();
+    result
 }

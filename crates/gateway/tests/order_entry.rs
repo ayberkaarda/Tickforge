@@ -226,5 +226,12 @@ async fn rest_order_entry_and_book_snapshot() {
     let max = stats["latency"]["max_us"].as_f64().unwrap();
     assert!(p50 > 0.0 && p50 <= max, "{stats}");
     assert!(stats["orders_per_sec"].is_number());
+    // The rolling window is reported next to the cumulative figures; the
+    // first window has not completed yet.
+    assert_eq!(stats["latency_window_s"], json!(10), "{stats}");
+    assert!(
+        stats["latency_window"]["count"].as_u64().is_some(),
+        "{stats}"
+    );
     srv.stop().await;
 }

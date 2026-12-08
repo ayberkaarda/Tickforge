@@ -1,6 +1,6 @@
 import { fmt, us } from "@/lib/format";
 import { heat, rgb } from "@/lib/heat";
-import { compact, gaugeScale, latencyAxis, latencyShape, type StatsPoller } from "@/lib/stats";
+import { compact, gaugeScale, latencyAxis, latencyShape, liveLatency, type StatsPoller } from "@/lib/stats";
 
 const GAUGE_TICKS = Array.from({ length: 11 }, (_, i) => i);
 
@@ -43,8 +43,9 @@ export function ThroughputPanel({ stats, tradesLastSecond }: { stats: StatsPolle
 
 /** Match latency percentiles from /stats and a log2 picture of them. */
 export function LatencyPanel({ stats }: { stats: StatsPoller }) {
-  const l = stats.latest?.latency;
-  const has = !!l && l.count > 0;
+  const live = liveLatency(stats.latest);
+  const l = live?.l;
+  const has = !!l;
   const { lo, hi } = has ? latencyAxis(l.p50_us, l.max_us) : { lo: 1, hi: 64 };
   const bars = has ? latencyShape(l, lo, hi, 24) : [];
   const octaves = Math.round(Math.log2(hi / lo));
@@ -71,7 +72,9 @@ export function LatencyPanel({ stats }: { stats: StatsPoller }) {
       <div>
         <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
           <h2 className="tf-h">Match latency</h2>
-          <span className="tf-ash">µs</span>
+          <span className="tf-ash" data-testid="latency-span">
+            µs{live ? `, ${live.span}` : ""}
+          </span>
         </div>
         <div className="tf-lat-figs" data-testid="latency">
           <div>

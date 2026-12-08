@@ -268,6 +268,8 @@ Cancel-on-disconnect does not run during shutdown (the engine is gone).
 ```json
 {"commands_total":1234,"orders_per_sec":812.0,
  "latency":{"count":1234,"p50_us":9.2,"p99_us":31.0,"p999_us":70.1,"max_us":220.4},
+ "latency_window":{"count":610,"p50_us":8.9,"p99_us":28.4,"p999_us":61.0,"max_us":95.2},
+ "latency_window_s":10,
  "feed_seq":4567,"engine_seq":1234,"connections":3,"md_subscribers":1}
 ```
 
@@ -277,6 +279,11 @@ Cancel-on-disconnect does not run during shutdown (the engine is gone).
   (`hdrhistogram`, 3 significant digits) and reported in microseconds as
   p50/p99/p99.9/max since start. It covers the command queue, both rings and
   matching, not the client's network path.
+- `latency_window` has the same fields as `latency` but covers only the most
+  recent completed window of `latency_window_s` seconds (10): two HDR
+  histograms are swapped at each window boundary, and `count` is 0 when that
+  window had no commands. `latency` stays cumulative since start, so one slow
+  minute keeps showing in its p99.9 and max; use `latency_window` for a live view.
 - `orders_per_sec` is commands sent to the engine per second over the last 1 s.
 - **Coordinated omission.** t0 is taken when the gateway reads the request, so
   a stall in the gateway delays the reading of later requests instead of being

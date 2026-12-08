@@ -135,6 +135,47 @@ pub enum Reason {
     DuplicateId,
 }
 
+impl Reason {
+    /// Every reason, in declaration order (`ALL[r as usize] == r`).
+    pub const ALL: [Reason; 14] = [
+        Reason::UserRequested,
+        Reason::NoLiquidity,
+        Reason::InvalidQty,
+        Reason::InvalidPrice,
+        Reason::MissingPrice,
+        Reason::UnexpectedPrice,
+        Reason::QtyTooLarge,
+        Reason::PriceOutOfRange,
+        Reason::UnknownOrder,
+        Reason::RateLimited,
+        Reason::Overloaded,
+        Reason::TooManyOrders,
+        Reason::ShuttingDown,
+        Reason::DuplicateId,
+    ];
+
+    /// The wire name (same as the JSON encoding).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Reason::UserRequested => "user_requested",
+            Reason::NoLiquidity => "no_liquidity",
+            Reason::InvalidQty => "invalid_qty",
+            Reason::InvalidPrice => "invalid_price",
+            Reason::MissingPrice => "missing_price",
+            Reason::UnexpectedPrice => "unexpected_price",
+            Reason::QtyTooLarge => "qty_too_large",
+            Reason::PriceOutOfRange => "price_out_of_range",
+            Reason::UnknownOrder => "unknown_order",
+            Reason::RateLimited => "rate_limited",
+            Reason::Overloaded => "overloaded",
+            Reason::TooManyOrders => "too_many_orders",
+            Reason::ShuttingDown => "shutting_down",
+            Reason::DuplicateId => "duplicate_id",
+        }
+    }
+}
+
 /// Execution report sent to the owner of an order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecReport {
@@ -323,8 +364,14 @@ pub struct StatsResponse {
     pub commands_total: u64,
     /// Commands per second over the last sampling window (1 s).
     pub orders_per_sec: f64,
-    /// Gateway accept (t0) to the command's last engine event (t1).
+    /// Gateway accept (t0) to the command's last engine event (t1), every
+    /// command since the gateway started.
     pub latency: LatencyStats,
+    /// The same latency over the most recent completed window of
+    /// `latency_window_s` seconds only (`count` 0 when that window was idle).
+    pub latency_window: LatencyStats,
+    /// Length of the `latency_window` window in seconds.
+    pub latency_window_s: u64,
     /// Last market-data feed sequence number.
     pub feed_seq: u64,
     /// Last engine sequence number seen on the feed side.
@@ -336,6 +383,17 @@ pub struct StatsResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reason_names_match_the_wire_and_the_index() {
+        for (i, r) in Reason::ALL.into_iter().enumerate() {
+            assert_eq!(r as usize, i);
+            assert_eq!(
+                serde_json::to_string(&r).unwrap(),
+                format!("\"{}\"", r.as_str())
+            );
+        }
+    }
 
     #[test]
     fn client_json_uses_type_tag() {

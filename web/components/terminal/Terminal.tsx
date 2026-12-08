@@ -248,7 +248,7 @@ export function Terminal({ wsUrl }: { wsUrl: string | null }) {
       </main>
 
       <div className="tf-foot">
-        Live from the gateway: book conflated every 50 ms, /stats each second; the latency shape is drawn from its percentiles. Prices in ticks of 0.01, sizes in lots.
+        Live from the gateway: book conflated every 50 ms, /stats each second; latency over the last 10 s, shaped from its percentiles. Ticks of 0.01, sizes in lots.
       </div>
     </div>
   );

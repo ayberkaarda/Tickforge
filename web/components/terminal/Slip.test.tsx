@@ -54,6 +54,24 @@ describe("Slip", () => {
     expect(os.sent).toEqual([{ type: "new_order", client_order_id: 1, side: "buy", order_type: "limit", qty: 10, price: 9_996 }]);
   });
 
+  it("stops following the market once the price field is touched", () => {
+    const { rt, md } = runtime();
+    const { rerender } = render(<Slip rt={rt} now={0} />);
+    fireEvent.focus(screen.getByLabelText("Price"));
+    md.push({ type: "snapshot", seq: 2, engine_seq: 2, bids: [{ price: 9_990, qty: 20 }], asks: [{ price: 9_995, qty: 10 }] });
+    rerender(<Slip rt={rt} now={1} />);
+    expect(screen.getByLabelText("Price")).toHaveProperty("value", "99.96");
+    expect(screen.getByRole("button", { name: /buy 10 limit 99\.96/i })).toBeTruthy();
+  });
+
+  it("follows the market while the price field is untouched", () => {
+    const { rt, md } = runtime();
+    const { rerender } = render(<Slip rt={rt} now={0} />);
+    md.push({ type: "snapshot", seq: 2, engine_seq: 2, bids: [{ price: 9_990, qty: 20 }], asks: [{ price: 9_995, qty: 10 }] });
+    rerender(<Slip rt={rt} now={1} />);
+    expect(screen.getByRole("button", { name: /buy 10 limit 99\.86/i })).toBeTruthy();
+  });
+
   it("sends a market sell with the typed quantity", () => {
     const { rt, os } = runtime();
     render(<Slip rt={rt} now={0} />);

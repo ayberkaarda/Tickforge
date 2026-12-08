@@ -30,7 +30,9 @@ use crate::protocol::{
     BinClientMsg, BinServerMsg, ClientMsg, ConflatedMsg, ErrorCode, ErrorMsg, ExecReport,
     LevelUpdate, Reason, ServerMsg, SubscribeReq, TradeMsg,
 };
-use crate::AppState;
+use crate::stats::CommandKind;
+use crate::{telemetry, AppState};
+use tracing::Instrument;
 
 /// Wire encoding of a socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,8 +236,28 @@ struct Conn {
     snapshot_due: Option<Instant>,
 }
 
-/// Serves one upgraded socket until it closes. `_slot` holds its connection slot.
+/// Serves one upgraded socket until it closes, inside a `ws_session` trace
+/// span. `slot` holds its connection slot.
 pub(crate) async fn serve_socket(
+    socket: WebSocket,
+    state: AppState,
+    enc: Encoding,
+    ip: IpAddr,
+    slot: ConnSlot,
+) {
+    let span = tracing::info_span!(
+        parent: None,
+        "ws_session",
+        session = tracing::field::Empty,
+        encoding = ?enc,
+    );
+    telemetry::stamp(&span);
+    serve_socket_inner(socket, state, enc, ip, slot)
+        .instrument(span)
+        .await;
+}
+
+async fn serve_socket_inner(
     mut socket: WebSocket,
     state: AppState,
     enc: Encoding,
@@ -248,6 +270,7 @@ pub(crate) async fn serve_socket(
         config.session_queue,
         config.report_grace,
     );
+    tracing::Span::current().record("session", session.id);
     let closing = state.sockets_closing.clone();
     let kill = session.kill.clone();
     let mut conn = Conn {
@@ -460,6 +483,7 @@ impl Conn {
             _ => return true,
         };
         if !self.limiter.allow() || !self.state.ip_limits.allow(self.ip) {
+            self.state.stats.reject(Reason::RateLimited);
             return self
                 .error(
                     socket,
@@ -584,6 +608,7 @@ impl Conn {
         let request = match checked {
             Ok(r) => r,
             Err(reason) => {
+                self.state.stats.reject(reason);
                 let report = ExecReport::rejected(order_id, client_order_id.unwrap_or(0), reason);
                 return self.send(socket, ServerMsg::ExecReport(report)).await;
             }
@@ -591,12 +616,14 @@ impl Conn {
         let submission = Submission {
             request,
             owner: self.owner(),
+            span: telemetry::order_span(CommandKind::of(&request), false),
             t0: Instant::now(),
             reply: None,
         };
         match submit(&self.state.bridge, submission) {
             Ok(()) => true,
             Err(reason) => {
+                self.state.stats.reject(reason);
                 let report = ExecReport::rejected(order_id, client_order_id.unwrap_or(0), reason);
                 self.send(socket, ServerMsg::ExecReport(report)).await
             }

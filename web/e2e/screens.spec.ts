@@ -33,3 +33,11 @@ test("calm and sweep", async ({ page }) => {
   await page.waitForTimeout(250);
   await page.screenshot({ path: path.join(OUT, "terminal-sweep.png") });
 });
+
+test("engine report", async ({ page }) => {
+  await page.goto("/engine");
+  await expect(page.getByTestId("determinism-hash")).toBeVisible();
+  // Fonts are self-hosted; wait for them so the shot shows the real faces.
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({ path: path.join(OUT, "engine.png"), fullPage: true });
+});

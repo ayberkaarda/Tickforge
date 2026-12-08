@@ -17,6 +17,8 @@ export interface StoryInput {
   ownSweep: boolean;
   opsPerSec: number | null;
   p99us: number | null;
+  /** What the p99 covers, e.g. "last 10 s". */
+  p99span?: string | null;
   now: number;
 }
 
@@ -39,6 +41,11 @@ export function restingNear(levels: readonly BookLevel[], mid: number, ticks = N
   return s;
 }
 
+function latencyLine(i: StoryInput): string {
+  if (!i.p99us) return "";
+  return i.p99span ? ` Match latency p99, ${i.p99span}, is ${us(i.p99us)} µs.` : ` Match latency p99 is ${us(i.p99us)} µs.`;
+}
+
 export function story(i: StoryInput): Story {
   const sw = i.sweep;
   const age = sw ? i.now - sw.at : Infinity;
@@ -55,7 +62,7 @@ export function story(i: StoryInput): Story {
         : refilled
           ? ` The ${book} refilled; the new quotes start cold and warm up.`
           : ` The ${book} have not refilled yet.`;
-    const lat = i.p99us ? ` Match latency p99 is ${us(i.p99us)} µs.` : "";
+    const lat = latencyLine(i);
     return {
       kicker: `Pour at ${clockFull(sw.at)}`,
       tone: "story",
@@ -81,7 +88,7 @@ export function story(i: StoryInput): Story {
 
   const bids = restingNear(i.bids, i.mid);
   const asks = restingNear(i.asks, i.mid);
-  const lat = i.p99us ? ` Match latency p99 is ${us(i.p99us)} µs.` : "";
+  const lat = latencyLine(i);
   const deck = `Bids of ${fmt(bids)} lots and offers of ${fmt(asks)} lots rest within ${NEAR} ticks.${lat}`;
   if (i.last === null) {
     return { kicker: "Market report", tone: "report", hot: false, headline: `Book opens around ${px(Math.round(i.mid))}, no trades yet`, deck };

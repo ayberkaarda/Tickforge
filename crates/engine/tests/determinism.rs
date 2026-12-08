@@ -1,10 +1,15 @@
 //! Deterministic replay: one seeded command stream, written to an input log and
 //! read back, run through the threaded engine twice and once directly through
-//! `OrderBook::process`. All three output hashes must be identical.
+//! `Book::process`. All output hashes must be identical.
+//!
+//! The same stream also drives a differential test of the two book
+//! implementations: the baseline `BTreeMap` book and the dense book (with its
+//! default window, and with a tiny window that forces the fallback map and
+//! constant re-centring) must emit exactly the same events for every command.
 //!
 //! Release builds replay 1M commands (`cargo test -p engine --release
-//! determinism`); debug builds, which check book invariants after every
-//! command, replay a shorter prefix.
+//! determinism`) and check the pinned output hash; debug builds, which check
+//! book invariants after every command, replay a shorter prefix.
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
@@ -12,7 +17,10 @@ use std::time::Instant;
 
 use engine::codec::{read_log, write_log, OutputHasher};
 use engine::replay::CommandGen;
-use engine::{spawn, Command, Depth, EngineConfig, Event, OrderBook, SeqEvent};
+use engine::{
+    spawn_with, BaselineBook, Book, Command, DenseBook, DenseConfig, Depth, EngineConfig, Event,
+    Limits, SeqEvent,
+};
 
 const SEED: u64 = 0x7f4a_7c15_7469_636b;
 const COMMANDS: usize = if cfg!(debug_assertions) {
@@ -65,7 +73,7 @@ impl Collector {
         self.hasher.push(&e);
     }
 
-    fn finish(self, book: &OrderBook) -> RunResult {
+    fn finish<B: Book>(self, book: &B) -> RunResult {
         RunResult {
             hash: self.hasher.finish(),
             events: self.hasher.events(),
@@ -77,8 +85,8 @@ impl Collector {
     }
 }
 
-fn run_threaded(commands: &[Command]) -> RunResult {
-    let (mut tx, mut rx, thread) = spawn(EngineConfig::default()).expect("spawn engine");
+fn run_threaded<B: Book + Send + 'static>(commands: &[Command]) -> RunResult {
+    let (mut tx, mut rx, thread) = spawn_with::<B>(EngineConfig::default()).expect("spawn engine");
     let mut out = Collector::new();
     let mut next = 0;
     // One client thread both feeds and drains, so it must never block on a full
@@ -96,8 +104,7 @@ fn run_threaded(commands: &[Command]) -> RunResult {
     out.finish(exit.engine.book())
 }
 
-fn run_direct(commands: &[Command]) -> RunResult {
-    let mut book = OrderBook::new();
+fn run_direct<B: Book>(mut book: B, commands: &[Command]) -> RunResult {
     let mut out = Collector::new();
     let mut events = Vec::new();
     for (i, &cmd) in commands.iter().enumerate() {
@@ -128,12 +135,13 @@ fn determinism_replay_of_input_log_gives_identical_output() {
     assert_eq!(commands, generated, "log round trip changed the stream");
 
     let t = Instant::now();
-    let first = run_threaded(&commands);
+    let first = run_threaded::<DenseBook>(&commands);
     let threaded_time = t.elapsed();
-    let second = run_threaded(&commands);
+    let second = run_threaded::<BaselineBook>(&commands);
     let t = Instant::now();
-    let direct = run_direct(&commands);
+    let direct = run_direct(DenseBook::new(), &commands);
     let direct_time = t.elapsed();
+    let baseline_direct = run_direct(BaselineBook::new(), &commands);
 
     println!(
         "determinism: {} commands ({} log bytes) -> {} events, {} trades, {} resting; \
@@ -154,9 +162,78 @@ fn determinism_replay_of_input_log_gives_identical_output() {
         "stream too quiet"
     );
     assert!(first.resting > 0);
-    assert_eq!(first, second, "two threaded runs diverged");
+    assert_eq!(first, second, "threaded dense and baseline runs diverged");
     assert_eq!(first, direct, "threaded run diverged from direct run");
+    assert_eq!(first, baseline_direct, "direct baseline run diverged");
+    if COMMANDS == 1_000_000 {
+        assert_eq!(first.hash, PINNED_OUTPUT_HASH, "got {:#018x}", first.hash);
+    }
 }
+
+/// Every command of the seeded stream yields exactly the same events from the
+/// baseline book, the dense book and a dense book with a 64-tick window.
+#[test]
+fn determinism_books_are_event_identical() {
+    let commands = CommandGen::generate(SEED, COMMANDS);
+    let mut baseline = BaselineBook::new();
+    let mut dense = DenseBook::new();
+    let mut narrow = DenseBook::with_config(
+        Limits::default(),
+        DenseConfig {
+            window_ticks: 64,
+            order_capacity: 16,
+        },
+    );
+    let mut hashes = [
+        OutputHasher::new(),
+        OutputHasher::new(),
+        OutputHasher::new(),
+    ];
+    let (mut want, mut got, mut got_narrow) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, &cmd) in commands.iter().enumerate() {
+        want.clear();
+        got.clear();
+        got_narrow.clear();
+        baseline.process(cmd, &mut want);
+        dense.process(cmd, &mut got);
+        narrow.process(cmd, &mut got_narrow);
+        assert_eq!(got, want, "dense book diverged at command {i}: {cmd:?}");
+        assert_eq!(
+            got_narrow, want,
+            "narrow dense book diverged at command {i}: {cmd:?}"
+        );
+        let seq = i as u64 + 1;
+        for (hasher, events) in hashes.iter_mut().zip([&want, &got, &got_narrow]) {
+            for &event in events {
+                hasher.push(&SeqEvent { seq, event });
+            }
+        }
+    }
+    let [baseline_hash, dense_hash, narrow_hash] = hashes.map(|h| h.finish());
+    println!(
+        "differential: {} commands; baseline {baseline_hash:#018x}, dense {dense_hash:#018x}, \
+         narrow dense {narrow_hash:#018x} ({} re-centres, {} fallback levels at the end); \
+         dense default window re-centred {} times",
+        commands.len(),
+        narrow.recentres(),
+        narrow.far_levels(),
+        dense.recentres(),
+    );
+    assert_eq!(dense_hash, baseline_hash);
+    assert_eq!(narrow_hash, baseline_hash);
+    assert_eq!(dense.depth(usize::MAX), baseline.depth(usize::MAX));
+    assert_eq!(narrow.depth(usize::MAX), baseline.depth(usize::MAX));
+    if COMMANDS == 1_000_000 {
+        assert!(
+            narrow.recentres() > 10,
+            "the narrow window should re-centre"
+        );
+        assert_eq!(baseline_hash, PINNED_OUTPUT_HASH);
+    }
+}
+
+/// Output hash of the 1M-command stream, recorded with the baseline book in P2.
+const PINNED_OUTPUT_HASH: u64 = 0x9b98_f41b_573b_c4c5;
 
 #[test]
 fn determinism_generator_stream_is_pinned() {

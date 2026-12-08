@@ -202,6 +202,9 @@ export function Slip({ rt, now }: { rt: Runtime; now: number }) {
               disabled={effType === "market"}
               aria-invalid={effType === "limit" && limit === null}
               onChange={(e) => setPriceText(e.target.value)}
+              // Touching the field pins the price shown: otherwise entering the very value it
+              // follows fires no change and the price keeps moving with the market.
+              onFocus={() => setPriceText((t) => t ?? shownPrice)}
             />
           </label>
           <label>

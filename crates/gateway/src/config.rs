@@ -76,6 +76,18 @@ pub struct GatewayConfig {
     pub conflated_trade_cap: usize,
     /// How long a REST order request waits for the engine.
     pub rest_timeout: Duration,
+    /// After the bridge thread last had work, it keeps polling (spin, then
+    /// yield) for this long instead of parking, so a command arriving within
+    /// it does not pay for a thread wake-up. Costs up to one CPU core while
+    /// traffic flows. Worth it only with a dedicated core: on a shared or
+    /// virtualised host a thread that never yields its CPU is preempted for a
+    /// whole host time slice, which made the tail worse in measurements (see
+    /// `docs/OBSERVABILITY.md`). Zero (the default) parks as soon as nothing
+    /// is outstanding.
+    pub bridge_busy_poll: Duration,
+    /// Period of the "latency window" log line (stage breakdown and thread
+    /// CPU wait); zero disables it.
+    pub latency_log_period: Duration,
 }
 
 impl Default for GatewayConfig {
@@ -110,6 +122,8 @@ impl Default for GatewayConfig {
             conflate_ms_range: (10, 10_000),
             conflated_trade_cap: 512,
             rest_timeout: Duration::from_secs(5),
+            bridge_busy_poll: Duration::ZERO,
+            latency_log_period: Duration::from_secs(10),
         }
     }
 }
