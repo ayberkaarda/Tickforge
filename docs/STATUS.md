@@ -1,4 +1,4 @@
-﻿# Status
+# Status
 
 - Current phase: P2 engine thread and ring buffers, implemented and reviewed, PR open
 - Open PR: none
