@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! CommandSender --[inbound SPSC ring]--> engine thread --[outbound SPSC ring]--> EventReceiver
-//!                                         Sequencer -> OrderBook::process
+//!                                         Sequencer -> Book::process
 //! ```
 //!
 //! The engine thread is the single writer of the book. Every command it takes
@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use serde::{Deserialize, Serialize};
 use tickforge_ring::{channel, Consumer, Producer};
 
-use crate::book::{Limits, OrderBook};
+use crate::book::{Book, Limits, OrderBook};
 use crate::messages::{Command, Event};
 
 /// An outbound event tagged with the sequence number of the command that caused it.
@@ -66,15 +66,16 @@ impl Sequencer {
 
 /// Sequencer + book + a reusable event buffer: everything the engine thread owns.
 ///
-/// Usable synchronously too, which is how the runtime is tested without threads.
+/// Generic over the [`Book`] implementation; defaults to [`OrderBook`]. Usable
+/// synchronously too, which is how the runtime is tested without threads.
 #[derive(Debug)]
-pub struct Engine {
-    book: OrderBook,
+pub struct Engine<B = OrderBook> {
+    book: B,
     sequencer: Sequencer,
     scratch: Vec<Event>,
 }
 
-impl Engine {
+impl<B: Book> Engine<B> {
     /// Initial capacity of the reusable event buffer. A command that sweeps more
     /// levels than this grows it once; after that the hot path does not allocate
     /// for events.
@@ -82,7 +83,7 @@ impl Engine {
 
     /// An engine over an existing book, numbering from 1.
     #[must_use]
-    pub fn new(book: OrderBook) -> Self {
+    pub fn new(book: B) -> Self {
         Self {
             book,
             sequencer: Sequencer::new(),
@@ -104,7 +105,7 @@ impl Engine {
 
     /// The book as of the last handled command.
     #[must_use]
-    pub fn book(&self) -> &OrderBook {
+    pub fn book(&self) -> &B {
         &self.book
     }
 
@@ -116,7 +117,7 @@ impl Engine {
 
     /// Consumes the engine, returning its book.
     #[must_use]
-    pub fn into_book(self) -> OrderBook {
+    pub fn into_book(self) -> B {
         self.book
     }
 }
@@ -194,14 +195,28 @@ enum Inbound {
     Shutdown,
 }
 
-/// Starts the engine on a dedicated thread named `tickforge-engine`.
+/// Starts the engine with the default book ([`OrderBook`]) on a dedicated
+/// thread named `tickforge-engine`.
 ///
 /// # Errors
 /// If the OS refuses to create the thread.
 pub fn spawn(config: EngineConfig) -> io::Result<(CommandSender, EventReceiver, EngineThread)> {
+    spawn_with::<OrderBook>(config)
+}
+
+/// Like [`spawn`], with an explicit book implementation, e.g.
+/// `spawn_with::<BaselineBook>(config)`.
+///
+/// # Errors
+/// If the OS refuses to create the thread.
+///
+/// [`BaselineBook`]: crate::book::BaselineBook
+pub fn spawn_with<B: Book + Send + 'static>(
+    config: EngineConfig,
+) -> io::Result<(CommandSender, EventReceiver, EngineThread<B>)> {
     let (cmd_tx, cmd_rx) = channel::<Inbound>(config.inbound_capacity);
     let (evt_tx, evt_rx) = channel::<SeqEvent>(config.outbound_capacity);
-    let engine = Engine::new(OrderBook::with_limits(config.limits));
+    let engine = Engine::new(B::with_limits(config.limits));
     let batch = config.batch.max(1);
     let pin_core = config.pin_core;
 
@@ -232,12 +247,12 @@ fn pin_current_thread(_core: Option<usize>) -> bool {
 
 /// The engine thread body. Exits on [`Inbound::Shutdown`] or when the sender is
 /// dropped and the inbound ring has been drained.
-fn run_loop(
-    mut engine: Engine,
+fn run_loop<B: Book>(
+    mut engine: Engine<B>,
     mut inbound: Consumer<Inbound>,
     mut outbound: Producer<SeqEvent>,
     batch: usize,
-) -> Engine {
+) -> Engine<B> {
     let mut idle = Backoff::new();
     let mut running = true;
     while running {
@@ -424,20 +439,20 @@ impl EventReceiver {
 
 /// What the engine thread returns when it stops.
 #[derive(Debug)]
-pub struct EngineExit {
+pub struct EngineExit<B = OrderBook> {
     /// The engine with its final book and last sequence number.
-    pub engine: Engine,
+    pub engine: Engine<B>,
     /// Whether the thread was pinned to the requested core.
     pub pinned: bool,
 }
 
 /// Join handle of the engine thread.
 #[derive(Debug)]
-pub struct EngineThread {
-    handle: JoinHandle<EngineExit>,
+pub struct EngineThread<B = OrderBook> {
+    handle: JoinHandle<EngineExit<B>>,
 }
 
-impl EngineThread {
+impl<B> EngineThread<B> {
     /// True once the thread has exited.
     #[must_use]
     pub fn is_finished(&self) -> bool {
@@ -451,7 +466,7 @@ impl EngineThread {
     ///
     /// # Errors
     /// The panic payload if the engine thread panicked.
-    pub fn join(self) -> Result<EngineExit, Box<dyn Any + Send + 'static>> {
+    pub fn join(self) -> Result<EngineExit<B>, Box<dyn Any + Send + 'static>> {
         self.handle.join()
     }
 }
@@ -519,6 +534,12 @@ mod tests {
                     rx.recv_batch(64, |e| events.push(e));
                 }
             }
+        }
+        // Drain until the last command is answered before asking for shutdown:
+        // `shutdown` waits for an inbound slot, and with both 8-slot rings full
+        // the engine would wait on this (non-draining) thread forever.
+        while events.last().map(|e| e.seq) != Some(200) {
+            rx.recv_batch(64, |e| events.push(e));
         }
         tx.shutdown();
         rx.drain_until_stopped(|e| events.push(e));
