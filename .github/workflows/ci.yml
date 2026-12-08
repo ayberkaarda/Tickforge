@@ -69,6 +69,8 @@ jobs:
         run: pnpm lint
       - name: Typecheck
         run: pnpm exec tsc --noEmit
+      - name: Unit and component tests
+        run: pnpm test
       - name: Build
         run: pnpm build
 
@@ -85,6 +87,28 @@ jobs:
         run: docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 180
       - name: Smoke test
         run: bash scripts/smoke.sh
+      - name: Start demo profile
+        run: docker compose -f deploy/docker-compose.yml --profile demo up -d --wait --wait-timeout 180
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install web dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+      - name: Install headless Chromium
+        working-directory: web
+        run: pnpm exec playwright install --with-deps --only-shell chromium
+      - name: End-to-end and frame timing (Playwright, headless)
+        working-directory: web
+        env:
+          WEB_URL: http://localhost:3000
+          GATEWAY_URL: http://localhost:8080
+        run: pnpm e2e
       - name: Logs on failure
         if: failure()
         run: docker compose -f deploy/docker-compose.yml logs --no-color
