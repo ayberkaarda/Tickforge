@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use gateway::protocol::{BinClientMsg, BinServerMsg, ErrorMsg, ExecReport, ReportKind};
+use gateway::protocol::{BinClientMsg, BinServerMsg, ErrorMsg, ExecReport, Reason, ReportKind};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -34,9 +34,33 @@ pub fn book_report(account: &Account, report: &ExecReport) {
                 account.lock().on_fill(side, price, report.last_qty);
             }
         }
-        ReportKind::Rejected => account.lock().rejects += 1,
+        ReportKind::Rejected => {
+            let mut s = account.lock();
+            s.rejects += 1;
+            if let Some(reason) = report.reason {
+                *s.rejects_by_reason.entry(reason_name(reason)).or_default() += 1;
+            }
+            drop(s);
+            tracing::debug!(bot = %account.name, reason = ?report.reason, order_id = ?report.order_id, "request rejected");
+        }
+        ReportKind::Cancelled if report.reason == Some(Reason::SelfTrade) => {
+            *account
+                .lock()
+                .rejects_by_reason
+                .entry(reason_name(Reason::SelfTrade))
+                .or_default() += 1;
+        }
         _ => {}
     }
+}
+
+/// The wire name of a reason (`price_band`, `self_trade`, ...).
+#[must_use]
+pub fn reason_name(reason: Reason) -> String {
+    serde_json::to_value(reason)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{reason:?}"))
 }
 
 /// Runs `strategy` until `shutdown`. Closing the socket on shutdown lets the
@@ -55,12 +79,21 @@ pub async fn drive<S: Strategy>(
     shutdown: CancellationToken,
     mut rng: Rng,
 ) {
-    let url = format!("{base_url}/ws/bin");
     let mut out = Vec::with_capacity(64);
     let mut reconnect = Reconnect::default();
+    // One named account per bot, re-bound on every reconnect so risk limits,
+    // position and self-trade prevention follow the bot, not the socket.
+    let mut account_key: Option<String> = None;
     loop {
         let Some(mut conn) = reconnect
-            .connect(&url, &account.name, &shutdown, &mut rng)
+            .connect_bound(
+                &base_url,
+                "/ws/bin",
+                &mut account_key,
+                &account.name,
+                &shutdown,
+                &mut rng,
+            )
             .await
         else {
             break;
@@ -171,6 +204,25 @@ impl Bucket {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn rejects_and_self_trade_cancels_are_counted_by_reason() {
+        use crate::account::BotKind;
+        let acc = Account::new("b".into(), BotKind::Maker);
+        let mut r = ExecReport::rejected(None, 1, Reason::PriceBand);
+        book_report(&acc, &r);
+        book_report(&acc, &r);
+        r.reason = Some(Reason::PositionLimit);
+        book_report(&acc, &r);
+        r.kind = ReportKind::Cancelled;
+        r.reason = Some(Reason::SelfTrade);
+        book_report(&acc, &r);
+        let s = acc.snapshot();
+        assert_eq!(s.rejects, 3);
+        assert_eq!(s.rejects_by_reason.get("price_band"), Some(&2));
+        assert_eq!(s.rejects_by_reason.get("position_limit"), Some(&1));
+        assert_eq!(s.rejects_by_reason.get("self_trade"), Some(&1));
+    }
 
     #[test]
     fn bucket_limits_burst_and_refills_at_rate() {

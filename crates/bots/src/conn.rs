@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use gateway::protocol::{BinClientMsg, BinServerMsg, ClientMsg, ServerMsg};
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +24,8 @@ pub enum ConnError {
     Closed,
     Io(String),
     Decode(String),
+    /// The gateway refused the account key (unknown or expired).
+    Unauthorized,
 }
 
 impl std::fmt::Display for ConnError {
@@ -32,6 +34,7 @@ impl std::fmt::Display for ConnError {
             Self::Closed => write!(f, "connection closed"),
             Self::Io(e) => write!(f, "socket error: {e}"),
             Self::Decode(e) => write!(f, "undecodable message: {e}"),
+            Self::Unauthorized => write!(f, "account key refused"),
         }
     }
 }
@@ -50,6 +53,9 @@ impl Conn {
     pub async fn connect(url: &str) -> Result<Self, ConnError> {
         match tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url)).await {
             Ok(Ok((ws, _))) => Ok(Self { ws }),
+            Ok(Err(tungstenite::Error::Http(resp))) if resp.status().as_u16() == 401 => {
+                Err(ConnError::Unauthorized)
+            }
             Ok(Err(e)) => Err(ConnError::Io(e.to_string())),
             Err(_) => Err(ConnError::Io("connect timed out".into())),
         }
@@ -195,6 +201,34 @@ impl Reconnect {
         shutdown: &CancellationToken,
         rng: &mut Rng,
     ) -> Option<Conn> {
+        self.connect_inner(url, "", None, name, shutdown, rng).await
+    }
+
+    /// Like [`Reconnect::connect`] for `base_url` + `path`, bound to the
+    /// account in `key`: the same key is reused across reconnects; a new
+    /// account is created when there is none yet or the gateway refused it.
+    pub async fn connect_bound(
+        &mut self,
+        base_url: &str,
+        path: &str,
+        key: &mut Option<String>,
+        name: &str,
+        shutdown: &CancellationToken,
+        rng: &mut Rng,
+    ) -> Option<Conn> {
+        self.connect_inner(base_url, path, Some(key), name, shutdown, rng)
+            .await
+    }
+
+    async fn connect_inner(
+        &mut self,
+        base_url: &str,
+        path: &str,
+        mut key: Option<&mut Option<String>>,
+        name: &str,
+        shutdown: &CancellationToken,
+        rng: &mut Rng,
+    ) -> Option<Conn> {
         if let Some(at) = self.connected_at.take() {
             if at.elapsed() >= HEALTHY_AFTER {
                 self.backoff.reset();
@@ -207,27 +241,55 @@ impl Reconnect {
         }
         let mut attempts = 0u32;
         loop {
-            tokio::select! {
-                () = shutdown.cancelled() => return None,
-                res = Conn::connect(url) => match res {
-                    Ok(conn) => {
-                        if attempts > 0 {
-                            tracing::info!(bot = name, attempts, "reconnected");
+            let attempt = async {
+                let url = match key.as_deref_mut() {
+                    None => format!("{base_url}{path}"),
+                    Some(slot) => {
+                        if slot.is_none() {
+                            let created = create_account(base_url).await?;
+                            tracing::info!(bot = name, "account created");
+                            *slot = Some(created);
                         }
-                        self.connected_at = Some(tokio::time::Instant::now());
-                        return Some(conn);
+                        let k = slot.as_deref().unwrap_or_default();
+                        format!("{base_url}{path}?account_key={k}")
                     }
-                    Err(e) => {
-                        attempts += 1;
-                        let delay = self.backoff.next_delay(rng);
-                        // Quiet while the gateway is still starting; loud once it persists.
-                        if attempts % 10 == 1 {
-                            tracing::warn!(bot = name, attempts, error = %e, ?delay, "connect failed, retrying");
+                };
+                match Conn::connect(&url).await {
+                    Err(ConnError::Unauthorized) => {
+                        if let Some(slot) = key.as_deref_mut() {
+                            tracing::info!(
+                                bot = name,
+                                "account key refused, creating a new account"
+                            );
+                            *slot = None;
                         }
-                        tokio::select! {
-                            () = shutdown.cancelled() => return None,
-                            () = tokio::time::sleep(delay) => {}
-                        }
+                        Err(ConnError::Unauthorized)
+                    }
+                    other => other,
+                }
+            };
+            let res = tokio::select! {
+                () = shutdown.cancelled() => return None,
+                res = attempt => res,
+            };
+            match res {
+                Ok(conn) => {
+                    if attempts > 0 {
+                        tracing::info!(bot = name, attempts, "reconnected");
+                    }
+                    self.connected_at = Some(tokio::time::Instant::now());
+                    return Some(conn);
+                }
+                Err(e) => {
+                    attempts += 1;
+                    let delay = self.backoff.next_delay(rng);
+                    // Quiet while the gateway is still starting; loud once it persists.
+                    if attempts % 10 == 1 {
+                        tracing::warn!(bot = name, attempts, error = %e, ?delay, "connect failed, retrying");
+                    }
+                    tokio::select! {
+                        () = shutdown.cancelled() => return None,
+                        () = tokio::time::sleep(delay) => {}
                     }
                 }
             }
@@ -235,9 +297,69 @@ impl Reconnect {
     }
 }
 
+/// `POST /accounts` on the gateway at `base_url` (`ws://host:port`); returns
+/// the new account key.
+///
+/// # Errors
+/// On a network error, a timeout or a non-201 answer (e.g. `account_limit`).
+pub async fn create_account(base_url: &str) -> Result<String, ConnError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let host = base_url
+        .strip_prefix("ws://")
+        .unwrap_or(base_url)
+        .trim_end_matches('/');
+    let exchange = async {
+        let mut stream = TcpStream::connect(host).await?;
+        let request = format!(
+            "POST /accounts HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = Vec::with_capacity(512);
+        stream.take(64 * 1024).read_to_end(&mut response).await?;
+        Ok::<_, std::io::Error>(response)
+    };
+    let response = tokio::time::timeout(CONNECT_TIMEOUT, exchange)
+        .await
+        .map_err(|_| ConnError::Io("account request timed out".into()))?
+        .map_err(|e| ConnError::Io(e.to_string()))?;
+    parse_account_response(&response)
+}
+
+/// Extracts the key from a raw `201` HTTP response with a JSON body.
+fn parse_account_response(raw: &[u8]) -> Result<String, ConnError> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| ConnError::Decode("incomplete HTTP response".into()))?;
+    let status = head.split_whitespace().nth(1).unwrap_or_default();
+    if status != "201" {
+        return Err(ConnError::Io(format!(
+            "POST /accounts answered {status}: {}",
+            body.trim()
+        )));
+    }
+    let resp: gateway::protocol::AccountResponse =
+        serde_json::from_str(body.trim()).map_err(|e| ConnError::Decode(e.to_string()))?;
+    if resp.account_key.is_empty() || !resp.account_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ConnError::Decode("account key is not hex".into()));
+    }
+    Ok(resp.account_key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_response_is_parsed_and_errors_are_reported() {
+        let ok = b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 50\r\n\r\n{\"account_key\":\"00ff\",\"idle_timeout_s\":1800}";
+        assert_eq!(parse_account_response(ok).unwrap(), "00ff");
+        let full = b"HTTP/1.1 503 Service Unavailable\r\n\r\n{\"code\":\"account_limit\",\"message\":\"x\"}";
+        assert!(matches!(parse_account_response(full), Err(ConnError::Io(m)) if m.contains("503")));
+        let bad = b"HTTP/1.1 201 Created\r\n\r\n{\"account_key\":\"../x\",\"idle_timeout_s\":1}";
+        assert!(parse_account_response(bad).is_err());
+        assert!(parse_account_response(b"HTTP/1.1 201").is_err());
+    }
 
     #[test]
     fn backoff_doubles_with_jitter_and_caps() {

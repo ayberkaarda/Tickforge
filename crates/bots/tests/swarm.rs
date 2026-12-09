@@ -98,6 +98,21 @@ async fn bots_keep_a_two_sided_market_trading() {
         .filter(|(n, s)| n.starts_with("maker") && s.fills > 0)
         .count();
     assert!(makers_traded >= 2, "makers got filled: {accounts:?}");
+    // The defaults leave the demo far inside every pre-trade risk limit (the
+    // whale's sweeps included, with the band centred on the mid).
+    for (name, s) in &accounts {
+        for reason in [
+            "max_order_size",
+            "max_notional",
+            "price_band",
+            "position_limit",
+        ] {
+            assert!(
+                !s.rejects_by_reason.contains_key(reason),
+                "{name} hit {reason}: {s:?}"
+            );
+        }
+    }
     assert!(
         after.bids.is_empty() && after.asks.is_empty(),
         "orders cancelled on disconnect: {after:?}"
