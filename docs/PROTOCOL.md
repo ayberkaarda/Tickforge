@@ -88,6 +88,11 @@ count against, the session's account.
   socket of a full per-IP socket budget (64) plus REST sessions and named
   accounts. REST sessions are capped per IP as well
   (`max_rest_sessions_per_ip`, 64; `503 connection_limit`).
+- Accounts and sessions draw their ids from one counter, and an account id
+  must fit the engine's 32-bit account id (self-trade prevention tells
+  accounts apart by it). After about four billion ids, `POST /accounts` and
+  unbound sessions get `503 account_limit` ("account ids exhausted") until
+  the gateway restarts; existing accounts keep trading.
 
 Self-service accounts cannot stop one person from opening up to the cap (and
 more from several addresses), each with its own limits: the cap bounds how far

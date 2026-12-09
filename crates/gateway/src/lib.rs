@@ -84,6 +84,13 @@ impl AppState {
         self.owners.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// A fresh id for an account. `None` once ids no longer fit the engine's
+    /// 32-bit account ids (self-trade prevention tells accounts apart by
+    /// them): no further account can be opened until the gateway restarts.
+    fn next_account_id(&self) -> Option<u64> {
+        Some(self.next_session_id()).filter(|&id| id <= u64::from(u32::MAX))
+    }
+
     /// The account a new session from `ip` trades on: the named account of
     /// `key`, or a fresh ephemeral one.
     fn session_account(
@@ -99,10 +106,10 @@ impl AppState {
                     "unknown or expired account key; POST /accounts first",
                 )
             }),
-            None => self
-                .accounts
-                .ephemeral(self.next_session_id(), ip)
-                .ok_or_else(account_limit),
+            None => {
+                let id = self.next_account_id().ok_or_else(account_ids_exhausted)?;
+                self.accounts.ephemeral(id, ip).ok_or_else(account_limit)
+            }
         }
     }
 
@@ -392,6 +399,14 @@ fn account_limit() -> Response {
     )
 }
 
+fn account_ids_exhausted() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::AccountLimit,
+        "account ids exhausted; no new account until the gateway restarts",
+    )
+}
+
 fn shutting_down() -> Response {
     error_response(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -404,7 +419,10 @@ async fn create_account(State(state): State<AppState>, ClientIp(ip): ClientIp) -
     if state.stopping.is_cancelled() {
         return shutting_down();
     }
-    match state.accounts.create(state.next_session_id(), ip) {
+    let Some(id) = state.next_account_id() else {
+        return account_ids_exhausted();
+    };
+    match state.accounts.create(id, ip) {
         Ok(account_key) => (
             StatusCode::CREATED,
             Json(AccountResponse {
@@ -763,6 +781,21 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!(resting, 0, "an order without a live owner rests");
+        gateway.shutdown().await;
+    }
+
+    /// Accounts past `u32::MAX` could not trade (engine account ids are
+    /// 32-bit): they are not created at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_account_is_created_past_the_engine_id_range() {
+        let gateway = Gateway::start(GatewayConfig::default()).unwrap();
+        let state = gateway.state().clone();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        state.owners.store(u64::from(u32::MAX), Ordering::Relaxed);
+        let named = create_account(State(state.clone()), ClientIp(ip)).await;
+        assert_eq!(named.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let session = create_session(State(state.clone()), ClientIp(ip), Bytes::new()).await;
+        assert_eq!(session.status(), StatusCode::SERVICE_UNAVAILABLE);
         gateway.shutdown().await;
     }
 }
