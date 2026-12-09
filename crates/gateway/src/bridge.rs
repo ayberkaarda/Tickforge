@@ -387,11 +387,11 @@ const fn engine_reason(reason: RejectReason) -> Reason {
 }
 
 /// The engine account of a gateway account, for self-trade prevention.
-/// Gateway ids (accounts and sessions share one counter) count up from 1; they
-/// map onto `1..=u32::MAX` and would only repeat after four billion of them.
-fn account_of(account: u64) -> AccountId {
-    let n = account.saturating_sub(1) % u64::from(u32::MAX);
-    AccountId(u32::try_from(n).unwrap_or(0) + 1)
+/// Gateway ids (accounts and sessions share one counter) count up from 1 and
+/// map onto the same engine id, so two accounts never share one. `None` past
+/// `u32::MAX` (four billion ids): such an account cannot trade until restart.
+fn account_of(account: u64) -> Option<AccountId> {
+    u32::try_from(account).ok().map(AccountId)
 }
 
 impl Bridge {
@@ -666,16 +666,20 @@ impl Bridge {
                 stp,
             } => {
                 let open = self.by_owner.get(&flight.owner.id).map_or(0, HashSet::len);
+                let account = account_of(flight.owner.account);
                 let checked = if open >= self.max_open_orders {
                     Err(Reason::TooManyOrders)
+                } else if account.is_none() {
+                    Err(Reason::ShuttingDown)
                 } else {
                     self.risk.check_new(flight.owner.account, side, kind, qty.0)
                 };
-                if let Err(reason) = checked {
+                let (Ok(()), Some(account)) = (checked, account) else {
+                    let reason = checked.err().unwrap_or(Reason::ShuttingDown);
                     let report = ExecReport::rejected(None, client_order_id, reason);
                     reply_now(&self.stats, &flight.owner, flight.reply, report);
                     return;
-                }
+                };
                 let id = self.next_order_id;
                 self.next_order_id += 1;
                 let price = match kind {
@@ -701,7 +705,7 @@ impl Bridge {
                     side,
                     kind,
                     qty,
-                    account: account_of(flight.owner.account),
+                    account,
                     stp,
                 }
             }
@@ -1015,5 +1019,16 @@ impl Bridge {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_ids_never_alias() {
+        assert_ne!(account_of(1), account_of(1 << 32));
+        assert_ne!(account_of(u64::from(u32::MAX)), account_of(u64::MAX));
     }
 }
