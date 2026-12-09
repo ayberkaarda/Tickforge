@@ -97,6 +97,12 @@ export class MarketFeed {
   gaps = 0;
   snapshots = 0;
   reconnects = 0;
+  /**
+   * The gateway's error code when it refused the last subscribe (e.g. `subscription_limit`
+   * when every market-data slot is taken), until a snapshot arrives. The feed retries with
+   * backoff meanwhile.
+   */
+  rejected: string | null = null;
   /** Increases whenever anything visible changed. */
   version = 0;
   /** Snapshots loaded so far; a new one starts a new sequence space for the tape. */
@@ -211,6 +217,9 @@ export class MarketFeed {
       case "trade":
         this.onRawTrade(msg);
         break;
+      case "error":
+        this.onError(msg.code);
+        break;
       default:
         break;
     }
@@ -285,6 +294,26 @@ export class MarketFeed {
     }, delay);
   }
 
+  /**
+   * The only request sent while connecting is the subscribe, so an error then means it was
+   * refused and no snapshot will come on this socket. Drop it and try again with backoff,
+   * rather than wait on an open socket forever.
+   */
+  private onError(code: string): void {
+    if (this.state !== "connecting" || !this.ws) return;
+    this.rejected = code;
+    const ws = this.ws;
+    this.ws = null;
+    ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
+    try {
+      ws.close(1000, "retry");
+    } catch {
+      /* already closed */
+    }
+    this.scheduleReconnect();
+    this.bump();
+  }
+
   /** Gap: ignore the feed until a fresh snapshot arrives. */
   private resync(): void {
     this.gaps++;
@@ -302,6 +331,7 @@ export class MarketFeed {
     this.awaitingSnapshot = false;
     this.snapshots++;
     this.attempt = 0;
+    this.rejected = null;
     this.setState("live");
     this.bump();
   }

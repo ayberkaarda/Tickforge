@@ -8,6 +8,8 @@ import { POUR } from "./heat";
 
 export interface StoryInput {
   state: FeedState;
+  /** Error code of a refused subscribe while the feed retries (see `MarketFeed.rejected`). */
+  rejected?: string | null;
   ready: boolean;
   bids: readonly BookLevel[];
   asks: readonly BookLevel[];
@@ -74,7 +76,14 @@ export function story(i: StoryInput): Story {
 
   // `mid` is the view centre, so a book with one side swept empty still gets a report.
   if (!i.ready || i.mid === null) {
-    const waiting = i.state === "offline" ? "Gateway unreachable; retrying" : "Waiting for the gateway feed";
+    const waiting =
+      i.state !== "offline"
+        ? "Waiting for the gateway feed"
+        : i.rejected === "subscription_limit"
+          ? "Gateway is at its market-data subscriber limit; retrying"
+          : i.rejected
+            ? `Gateway refused the feed (${i.rejected.replace(/_/g, " ")}); retrying`
+            : "Gateway unreachable; retrying";
     return {
       kicker: i.state === "offline" ? "Feed offline" : "Connecting",
       tone: "report",
