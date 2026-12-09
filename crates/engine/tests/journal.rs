@@ -833,3 +833,42 @@ fn the_reservation_covers_a_larger_ring_of_the_previous_run() {
     let lost = big.max_lost_on_crash();
     assert_eq!(floors, [0, lost, 2 * lost]);
 }
+
+#[test]
+fn retention_rechecks_the_snapshot_it_keeps_as_the_backup() {
+    let dir = temp_dir("retainrun");
+    let commands = stream(300);
+    let keep_all = JournalConfig {
+        keep_snapshots: 10,
+        ..config(&dir, 1_000_000)
+    };
+    for part in commands[..200].chunks(100) {
+        run_journaled(&keep_all, part);
+    }
+    // Snapshots 0, 100, 200. A run keeping two damages 200 while running,
+    // then writes 300 at shutdown: it must keep 100 (and what 100 needs).
+    let (recovery, tap, writer) =
+        journal::open::<DenseBook>(&config(&dir, 1_000_000), Limits::default()).expect("open");
+    flip(&snap_path(&dir, 200), 60);
+    let (mut tx, mut rx, thread) =
+        spawn_engine(EngineConfig::default(), recovery.engine, tap).expect("spawn");
+    for &cmd in &commands[200..] {
+        let mut cmd = cmd;
+        while let Err(SendError::Full(back)) = tx.try_send(cmd) {
+            cmd = back;
+            rx.recv_batch(1024, |_| {});
+        }
+    }
+    tx.shutdown();
+    rx.drain_until_stopped(|_| {});
+    thread.join().expect("engine thread");
+    writer.join().expect("journal writer");
+    flip(&snap_path(&dir, 300), 60);
+    let r = journal::recover::<DenseBook>(&dir, Limits::default())
+        .expect("recover from the older good snapshot");
+    assert_eq!((r.report.snapshot_seq, r.report.last_seq), (100, 300));
+    assert_eq!(
+        r.engine.book().resting_orders(),
+        reference_state(&commands, 300)
+    );
+}

@@ -1413,9 +1413,35 @@ impl Writer {
         Ok(())
     }
 
+    /// Snapshot `seq` is on disk with its checksum, number and limits intact.
+    fn snapshot_intact(&self, seq: u64) -> io::Result<bool> {
+        match fs::read(self.dir.join(snapshot_name(seq))) {
+            Ok(bytes) => Ok(snapshot_header(&bytes) == Some((seq, self.limits))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Deletes snapshots beyond `keep_snapshots` and segments every record of
     /// which is covered by the oldest kept snapshot.
     fn retain(&mut self) -> io::Result<()> {
+        // Every kept snapshot but the newest (just written) is about to be
+        // the backup that older files are deleted for: check it is still
+        // intact on disk, and keep an older one instead if it is not.
+        let mut i = self.snapshots.len().saturating_sub(self.keep_snapshots);
+        while i + 1 < self.snapshots.len() {
+            let seq = self.snapshots[i];
+            if self.snapshot_intact(seq)? {
+                i += 1;
+                continue;
+            }
+            match fs::remove_file(self.dir.join(snapshot_name(seq))) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            self.snapshots.remove(i);
+            i = self.snapshots.len().saturating_sub(self.keep_snapshots);
+        }
         let excess = self.snapshots.len().saturating_sub(self.keep_snapshots);
         for seq in self.snapshots.drain(..excess) {
             fs::remove_file(self.dir.join(snapshot_name(seq)))?;
