@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use std::time::Duration;
 
+use engine::journal::JournalConfig;
 use engine::IdleStrategy;
 use gateway::GatewayConfig;
 
@@ -50,7 +51,34 @@ fn config_from_env() -> GatewayConfig {
         }
     }
     config.apply_risk_env(|k| std::env::var(k).ok());
+    config.journal = journal_from_env();
     config
+}
+
+/// Journal settings: on when `TICKFORGE_JOURNAL_DIR` is set, tuned by
+/// `TICKFORGE_JOURNAL_FSYNC_MS` and `TICKFORGE_JOURNAL_SNAPSHOT_EVERY`.
+fn journal_from_env() -> Option<JournalConfig> {
+    let dir = std::env::var("TICKFORGE_JOURNAL_DIR").ok()?;
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let mut journal = JournalConfig::new(dir);
+    let num = |key: &str| -> Option<u64> {
+        let raw = std::env::var(key).ok()?;
+        let parsed = raw.trim().parse().ok();
+        if parsed.is_none() {
+            tracing::warn!(key, value = %raw, "invalid value, keeping the default");
+        }
+        parsed
+    };
+    if let Some(ms) = num("TICKFORGE_JOURNAL_FSYNC_MS") {
+        journal.fsync_interval = Duration::from_millis(ms);
+    }
+    if let Some(n) = num("TICKFORGE_JOURNAL_SNAPSHOT_EVERY").filter(|&n| n > 0) {
+        journal.snapshot_every = n;
+    }
+    Some(journal)
 }
 
 /// Resolves on Ctrl-C, or on SIGTERM where available (container stop).
@@ -102,6 +130,7 @@ fn main() -> std::io::Result<()> {
                 bridge_busy_poll_ms = u64::try_from(config.bridge_busy_poll.as_millis()).unwrap_or(u64::MAX),
                 risk = ?config.risk,
                 default_stp = ?config.default_stp,
+                journal = ?config.journal.as_ref().map(|j| j.dir.display().to_string()),
                 "gateway listening"
             );
             gateway::serve(listener, config, shutdown_signal()).await
