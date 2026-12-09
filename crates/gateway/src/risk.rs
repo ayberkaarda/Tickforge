@@ -768,6 +768,37 @@ mod tests {
     }
 
     #[test]
+    fn t7b_cancel_replace_on_a_quiet_thin_market() {
+        let mut r = Risk::new(RiskConfig {
+            reference_trade_ttl_s: 1,
+            reference_price: Some(10_000),
+            ..RiskConfig::default()
+        });
+        // One maker quote per side at the real price, far from the opening reference.
+        r.on_level(Side::Buy, 12_146, 5);
+        r.on_level(Side::Sell, 12_156, 5);
+        // The market traded there and went quiet past the TTL.
+        r.last_trade = Some((12_151, Instant::now() - Duration::from_secs(2)));
+
+        // The maker re-prices its ask by cancel + new: the book is one-sided
+        // across a command boundary.
+        r.on_level(Side::Sell, 12_156, 0);
+        r.expire_trade_anchor();
+        assert_eq!(
+            r.check_new(1, Side::Sell, (limit(12_157), StpMode::None), 5),
+            Ok(()),
+            "maker can re-ask after a cancel"
+        );
+        r.on_level(Side::Sell, 12_157, 5);
+        r.expire_trade_anchor();
+        assert_eq!(
+            r.check_new(2, Side::Buy, (limit(12_147), StpMode::None), 1),
+            Ok(()),
+            "two-sided again: honest bid at the real price"
+        );
+    }
+
+    #[test]
     fn trade_reference_expires_and_unqualified_trades_do_not_refresh_it() {
         let mut r = Risk::new(cfg());
         r.on_level(Side::Buy, 95, 1);
