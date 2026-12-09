@@ -27,7 +27,7 @@ pub use book::{
 };
 pub use messages::{CancelReason, Command, Event, RejectReason};
 pub use runtime::{
-    spawn, spawn_with, CommandSender, Engine, EngineConfig, EngineExit, EngineThread,
-    EventReceiver, IdleStrategy, SendError, SeqEvent, Sequencer,
+    spawn, spawn_engine, spawn_with, CommandSender, CommandTap, Engine, EngineConfig, EngineExit,
+    EngineThread, EventReceiver, IdleStrategy, NoTap, SendError, SeqEvent, Sequencer,
 };
 pub use types::{AccountId, OrderId, OrderKind, Price, Qty, Side, StpMode};
