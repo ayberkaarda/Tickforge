@@ -435,7 +435,7 @@ pub(crate) fn register_metrics(state: &AppState) -> Metrics {
             .with_unit("{request}")
             .with_callback(move |o| {
                 for (r, attrs) in &reasons {
-                    if !matches!(r, Reason::UserRequested | Reason::NoLiquidity) {
+                    if !r.is_cancel() {
                         o.observe(stats.rejects(*r), attrs);
                     }
                 }

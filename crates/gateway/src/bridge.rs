@@ -12,6 +12,9 @@
 //!   session expired);
 //! - turns engine events into execution reports and routes them to their owner;
 //! - applies `BookDelta`/`Trade` events to the market-data mirror and feed;
+//! - runs the pre-trade risk checks and keeps each account's exposure
+//!   ([`crate::risk`]) at the same point where commands are ordered, so a
+//!   check and the send it allows are one step;
 //! - records the round-trip latency of every command.
 //!
 //! Engine sequence numbers are predictable: the bridge is the only sender and
@@ -31,8 +34,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use engine::{
-    CancelReason, Command, CommandSender, EngineThread, Event, EventReceiver, OrderId, OrderKind,
-    RejectReason, SendError, SeqEvent, Side,
+    AccountId, CancelReason, Command, CommandSender, EngineThread, Event, EventReceiver, OrderId,
+    OrderKind, RejectReason, SendError, SeqEvent, Side,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -40,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{GatewayConfig, Request};
 use crate::md::{MarketData, MdUpdate};
 use crate::protocol::{ExecReport, Reason, ReportKind};
+use crate::risk::Risk;
 use crate::stats::{BridgeTimer, CommandKind, Sample, Stats};
 
 /// A connected WebSocket client that receives execution reports.
@@ -128,8 +132,11 @@ impl Session {
 /// Who owns an order and receives its reports.
 #[derive(Debug, Clone)]
 pub(crate) struct Owner {
-    /// Unique per WebSocket session or REST session.
+    /// Unique per WebSocket session or REST session. Orders belong to it:
+    /// only it may cancel or amend them, and cancel-on-disconnect is per owner.
     pub id: u64,
+    /// The trading account (risk limits, position, self-trade prevention).
+    pub account: u64,
     /// `None` for REST: reports outside a REST request's own response are not
     /// delivered anywhere.
     pub session: Option<Arc<Session>>,
@@ -155,6 +162,9 @@ pub(crate) enum BridgeMsg {
     Submit(Submission),
     /// The owner is gone: cancel all its live orders.
     OwnerClosed(u64),
+    /// The account ended (ephemeral account's session closed, or named
+    /// account expired): its risk state goes once its orders have left the book.
+    AccountClosed(u64),
     Shutdown,
 }
 
@@ -185,6 +195,8 @@ struct InFlight {
     client_order_id: u64,
     reply: Option<RestReply>,
     reports: Vec<ExecReport>,
+    /// An amend's risk hold, released when the command completes.
+    hold: Option<(Side, i64)>,
 }
 
 impl InFlight {
@@ -204,6 +216,7 @@ impl InFlight {
             client_order_id: 0,
             reply,
             reports: Vec::new(),
+            hold: None,
         }
     }
 }
@@ -224,6 +237,7 @@ pub(crate) fn start(
         md,
         stats,
         max_open_orders: config.max_open_orders,
+        risk: Risk::new(config.risk),
         busy_poll: config.bridge_busy_poll,
         next_order_id: 1,
         next_engine_seq: 1,
@@ -251,6 +265,7 @@ struct Bridge {
     md: Arc<MarketData>,
     stats: Arc<Stats>,
     max_open_orders: usize,
+    risk: Risk,
     /// See [`GatewayConfig::bridge_busy_poll`].
     busy_poll: Duration,
     next_order_id: u64,
@@ -312,6 +327,14 @@ const fn engine_reason(reason: RejectReason) -> Reason {
         RejectReason::QtyTooLarge => Reason::QtyTooLarge,
         RejectReason::PriceOutOfRange => Reason::PriceOutOfRange,
     }
+}
+
+/// The engine account of a gateway account, for self-trade prevention.
+/// Gateway ids (accounts and sessions share one counter) count up from 1; they
+/// map onto `1..=u32::MAX` and would only repeat after four billion of them.
+fn account_of(account: u64) -> AccountId {
+    let n = account.saturating_sub(1) % u64::from(u32::MAX);
+    AccountId(u32::try_from(n).unwrap_or(0) + 1)
 }
 
 impl Bridge {
@@ -447,11 +470,13 @@ impl Bridge {
         match msg {
             BridgeMsg::Submit(sub) => self.submit(sub),
             BridgeMsg::OwnerClosed(owner) => self.cancel_all(owner),
+            BridgeMsg::AccountClosed(account) => self.risk.close(account),
             BridgeMsg::Shutdown => {}
         }
     }
 
     fn insert_order(&mut self, id: u64, info: OrderInfo) {
+        self.risk.opened(info.owner.account, info.side, info.leaves);
         self.by_owner.entry(info.owner.id).or_default().insert(id);
         self.orders.insert(id, info);
     }
@@ -464,6 +489,8 @@ impl Bridge {
                 self.by_owner.remove(&info.owner.id);
             }
         }
+        self.risk
+            .released(info.owner.account, info.side, info.leaves);
         Some(info)
     }
 
@@ -505,10 +532,16 @@ impl Bridge {
                 side,
                 kind,
                 qty,
+                stp,
             } => {
                 let open = self.by_owner.get(&flight.owner.id).map_or(0, HashSet::len);
-                if open >= self.max_open_orders {
-                    let report = ExecReport::rejected(None, client_order_id, Reason::TooManyOrders);
+                let checked = if open >= self.max_open_orders {
+                    Err(Reason::TooManyOrders)
+                } else {
+                    self.risk.check_new(flight.owner.account, side, kind, qty.0)
+                };
+                if let Err(reason) = checked {
+                    let report = ExecReport::rejected(None, client_order_id, reason);
                     reply_now(&self.stats, &flight.owner, flight.reply, report);
                     return;
                 }
@@ -537,6 +570,8 @@ impl Bridge {
                     side,
                     kind,
                     qty,
+                    account: account_of(flight.owner.account),
+                    stp,
                 }
             }
             Request::Cancel { order_id } | Request::Amend { order_id, .. } => {
@@ -551,7 +586,32 @@ impl Bridge {
                 };
                 flight.order_id = order_id;
                 flight.client_order_id = info.client_order_id;
-                if matches!(request, Request::Amend { .. }) {
+                if let Request::Amend { price, qty, .. } = request {
+                    let side = info.side;
+                    let account = flight.owner.account;
+                    let checked = self.risk.check_amend(
+                        account,
+                        side,
+                        (info.price, info.leaves),
+                        price.map(|p| p.0),
+                        qty.0,
+                    );
+                    match checked {
+                        Err(reason) => {
+                            let report = ExecReport::rejected(
+                                Some(order_id),
+                                flight.client_order_id,
+                                reason,
+                            );
+                            reply_now(&self.stats, &flight.owner, flight.reply, report);
+                            return;
+                        }
+                        Ok(true) => {
+                            self.risk.hold(account, side, qty.0);
+                            flight.hold = Some((side, qty.0));
+                        }
+                        Ok(false) => {}
+                    }
                     flight.kind = CommandKind::Amend;
                 }
                 match request {
@@ -596,6 +656,9 @@ impl Bridge {
             }
             Err(SendError::Full(cmd)) => Some((cmd, flight)),
             Err(SendError::Stopped(_)) => {
+                if let Some((side, qty)) = flight.hold {
+                    self.risk.unhold(flight.owner.account, side, qty);
+                }
                 if flight.is_new {
                     self.remove_order(flight.order_id);
                 }
@@ -649,6 +712,9 @@ impl Bridge {
     }
 
     fn finish(&mut self, done: InFlight) {
+        if let Some((side, qty)) = done.hold {
+            self.risk.unhold(done.owner.account, side, qty);
+        }
         let t1 = done.t1.unwrap_or_else(Instant::now);
         let sample = Sample {
             total: t1.saturating_duration_since(done.t0),
@@ -736,6 +802,9 @@ impl Bridge {
                 qty,
                 aggressor,
             } => {
+                let account = |id: OrderId| self.orders.get(&id.0).map(|o| o.owner.account);
+                let same = account(maker_id).is_some_and(|m| Some(m) == account(taker_id));
+                self.risk.on_trade(price.0, same);
                 self.md_buf.push((
                     seq,
                     MdUpdate::Trade {
@@ -749,6 +818,7 @@ impl Bridge {
                         continue;
                     };
                     info.leaves -= qty.0;
+                    self.risk.filled(info.owner.account, info.side, qty.0);
                     let kind = if info.leaves > 0 {
                         ReportKind::PartialFill
                     } else {
@@ -771,6 +841,7 @@ impl Bridge {
                     report.reason = Some(match reason {
                         CancelReason::UserRequested => Reason::UserRequested,
                         CancelReason::NoLiquidity => Reason::NoLiquidity,
+                        CancelReason::SelfTrade => Reason::SelfTrade,
                     });
                     self.route(&info.owner, report);
                 }
@@ -792,6 +863,8 @@ impl Bridge {
             }
             Event::Amended { id, price, qty, .. } => {
                 if let Some(info) = self.orders.get_mut(&id.0) {
+                    self.risk
+                        .resized(info.owner.account, info.side, qty.0 - info.leaves);
                     info.price = Some(price.0);
                     info.leaves = qty.0;
                     let report = base(ReportKind::Amended, id.0, info);
@@ -799,14 +872,17 @@ impl Bridge {
                     self.route(&owner, report);
                 }
             }
-            Event::BookDelta { side, price, qty } => self.md_buf.push((
-                seq,
-                MdUpdate::Level {
-                    side,
-                    price: price.0,
-                    qty: qty.0,
-                },
-            )),
+            Event::BookDelta { side, price, qty } => {
+                self.risk.on_level(side, price.0, qty.0);
+                self.md_buf.push((
+                    seq,
+                    MdUpdate::Level {
+                        side,
+                        price: price.0,
+                        qty: qty.0,
+                    },
+                ));
+            }
         }
     }
 }

@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use engine::{EngineConfig, OrderKind, Price, Qty};
 
-use crate::protocol::{AmendReq, NewOrderReq, OrderType, Reason};
+use crate::protocol::{AmendReq, NewOrderReq, OrderType, Reason, StpMode};
+use crate::risk::RiskConfig;
 
 /// Every tunable limit of the gateway. [`Default`] is the production setting.
 #[derive(Debug, Clone, Copy)]
@@ -66,7 +67,15 @@ pub struct GatewayConfig {
     pub rest_session_idle: Duration,
     /// Most concurrent REST sessions.
     pub max_rest_sessions: usize,
-    /// Largest quantity a single order or amend may carry.
+    /// Most concurrent REST sessions created from one IP address.
+    pub max_rest_sessions_per_ip: usize,
+    /// Most accounts per creating IP address: named accounts until they
+    /// expire plus the ephemeral accounts of live unbound sessions.
+    pub max_accounts_per_ip: usize,
+    /// A named account with no bound session for this long expires.
+    pub account_idle: Duration,
+    /// Largest quantity a single order or amend may carry (protocol sanity
+    /// limit, `qty_too_large`; the risk limit is `risk.max_order_size`).
     pub max_order_qty: i64,
     /// Largest limit price accepted.
     pub max_price: i64,
@@ -88,6 +97,10 @@ pub struct GatewayConfig {
     /// Period of the "latency window" log line (stage breakdown and thread
     /// CPU wait); zero disables it.
     pub latency_log_period: Duration,
+    /// Pre-trade risk limits, per account (owner).
+    pub risk: RiskConfig,
+    /// Self-trade prevention mode of orders that do not choose one.
+    pub default_stp: StpMode,
 }
 
 impl Default for GatewayConfig {
@@ -117,6 +130,11 @@ impl Default for GatewayConfig {
             max_open_orders: 1000,
             rest_session_idle: Duration::from_secs(15 * 60),
             max_rest_sessions: 10_000,
+            max_rest_sessions_per_ip: 64,
+            // One ephemeral account per socket: room for a full per-IP
+            // socket budget (64) plus REST sessions and named accounts.
+            max_accounts_per_ip: 128,
+            account_idle: Duration::from_secs(30 * 60),
             max_order_qty: 1_000_000,
             max_price: 1_000_000_000,
             conflate_ms_range: (10, 10_000),
@@ -124,6 +142,8 @@ impl Default for GatewayConfig {
             rest_timeout: Duration::from_secs(5),
             bridge_busy_poll: Duration::ZERO,
             latency_log_period: Duration::from_secs(10),
+            risk: RiskConfig::default(),
+            default_stp: StpMode::CancelNewest,
         }
     }
 }
@@ -136,6 +156,7 @@ pub(crate) enum Request {
         side: engine::Side,
         kind: OrderKind,
         qty: Qty,
+        stp: StpMode,
     },
     Cancel {
         order_id: u64,
@@ -147,7 +168,67 @@ pub(crate) enum Request {
     },
 }
 
+/// Environment variables read by [`GatewayConfig::apply_risk_env`].
+pub const RISK_ENV: [&str; 8] = [
+    "TICKFORGE_RISK_MAX_ORDER_SIZE",
+    "TICKFORGE_RISK_MAX_NOTIONAL",
+    "TICKFORGE_RISK_PRICE_BAND_BPS",
+    "TICKFORGE_RISK_PRICE_BAND_TICKS",
+    "TICKFORGE_RISK_MAX_POSITION",
+    "TICKFORGE_STP_DEFAULT",
+    "TICKFORGE_MAX_ACCOUNTS_PER_IP",
+    "TICKFORGE_ACCOUNT_IDLE_S",
+];
+
+fn parse_stp(v: &str) -> Option<StpMode> {
+    Some(match v {
+        "none" => StpMode::None,
+        "cancel_newest" => StpMode::CancelNewest,
+        "cancel_oldest" => StpMode::CancelOldest,
+        "cancel_both" => StpMode::CancelBoth,
+        _ => return None,
+    })
+}
+
 impl GatewayConfig {
+    /// Overrides the risk limits, the default STP mode and the account
+    /// settings from `get` (the
+    /// process environment in the binary): see [`RISK_ENV`]. Numbers are
+    /// non-negative integers, `0` disables a limit; the STP mode is `none`,
+    /// `cancel_newest`, `cancel_oldest` or `cancel_both`. Invalid values keep
+    /// the current setting and are logged.
+    pub fn apply_risk_env(&mut self, get: impl Fn(&str) -> Option<String>) {
+        fn num<T: std::str::FromStr + Default + PartialOrd>(
+            key: &str,
+            get: &impl Fn(&str) -> Option<String>,
+            into: &mut T,
+        ) {
+            let Some(raw) = get(key) else { return };
+            match raw.trim().parse::<T>() {
+                Ok(v) if v >= T::default() => *into = v,
+                _ => tracing::warn!(key, value = %raw, "invalid value, keeping the default"),
+            }
+        }
+        let r = &mut self.risk;
+        num(RISK_ENV[0], &get, &mut r.max_order_size);
+        num(RISK_ENV[1], &get, &mut r.max_notional);
+        num(RISK_ENV[2], &get, &mut r.price_band_bps);
+        num(RISK_ENV[3], &get, &mut r.price_band_ticks);
+        num(RISK_ENV[4], &get, &mut r.max_position);
+        num(RISK_ENV[6], &get, &mut self.max_accounts_per_ip);
+        let mut idle = self.account_idle.as_secs();
+        num(RISK_ENV[7], &get, &mut idle);
+        self.account_idle = Duration::from_secs(idle);
+        if let Some(raw) = get(RISK_ENV[5]) {
+            match parse_stp(raw.trim()) {
+                Some(m) => self.default_stp = m,
+                None => {
+                    tracing::warn!(key = RISK_ENV[5], value = %raw, "invalid value, keeping the default")
+                }
+            }
+        }
+    }
+
     fn check_qty(&self, qty: i64) -> Result<Qty, Reason> {
         if qty <= 0 {
             Err(Reason::InvalidQty)
@@ -168,7 +249,12 @@ impl GatewayConfig {
         }
     }
 
-    pub(crate) fn validate_new(&self, req: &NewOrderReq) -> Result<Request, Reason> {
+    /// `stp: None` takes `default_stp`.
+    pub(crate) fn validate_new(
+        &self,
+        req: &NewOrderReq,
+        stp: Option<StpMode>,
+    ) -> Result<Request, Reason> {
         let qty = self.check_qty(req.qty)?;
         let kind = match (req.order_type, req.price) {
             (OrderType::Limit, Some(p)) => OrderKind::Limit {
@@ -183,6 +269,7 @@ impl GatewayConfig {
             side: req.side,
             kind,
             qty,
+            stp: stp.unwrap_or(self.default_stp),
         })
     }
 
@@ -213,9 +300,38 @@ mod tests {
     }
 
     #[test]
+    fn risk_env_overrides_and_ignores_garbage() {
+        let mut c = GatewayConfig::default();
+        let env = |k: &str| {
+            Some(
+                match k {
+                    "TICKFORGE_RISK_MAX_ORDER_SIZE" => "500",
+                    "TICKFORGE_RISK_MAX_NOTIONAL" => "-1",
+                    "TICKFORGE_RISK_PRICE_BAND_BPS" => " 0 ",
+                    "TICKFORGE_RISK_PRICE_BAND_TICKS" => "x",
+                    "TICKFORGE_RISK_MAX_POSITION" => "0",
+                    "TICKFORGE_STP_DEFAULT" => "cancel_oldest",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        };
+        c.apply_risk_env(env);
+        let d = RiskConfig::default();
+        assert_eq!(c.risk.max_order_size, 500);
+        assert_eq!(c.risk.max_notional, d.max_notional);
+        assert_eq!(c.risk.price_band_bps, 0);
+        assert_eq!(c.risk.price_band_ticks, d.price_band_ticks);
+        assert_eq!(c.risk.max_position, 0);
+        assert_eq!(c.default_stp, StpMode::CancelOldest);
+        c.apply_risk_env(|k| (k == RISK_ENV[5]).then(|| "bogus".to_owned()));
+        assert_eq!(c.default_stp, StpMode::CancelOldest);
+    }
+
+    #[test]
     fn validation_rejects_bad_orders() {
         let c = GatewayConfig::default();
-        let v = |r| c.validate_new(&r).err();
+        let v = |r| c.validate_new(&r, None).err();
         assert_eq!(
             v(new(OrderType::Limit, Some(10), 0)),
             Some(Reason::InvalidQty)
@@ -244,7 +360,15 @@ mod tests {
             v(new(OrderType::Market, Some(5), 1)),
             Some(Reason::UnexpectedPrice)
         );
-        assert!(c.validate_new(&new(OrderType::Market, None, 1)).is_ok());
+        assert!(c
+            .validate_new(&new(OrderType::Market, None, 1), None)
+            .is_ok());
+        let Ok(Request::New { stp, .. }) =
+            c.validate_new(&new(OrderType::Market, None, 1), Some(StpMode::CancelBoth))
+        else {
+            panic!("valid")
+        };
+        assert_eq!(stp, StpMode::CancelBoth);
         assert!(c
             .validate_amend(&AmendReq {
                 order_id: 1,
