@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::StatusCode;
 use common::{start, Ws};
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use gateway::protocol::{BinServerMsg, ErrorCode, Reason, ReportKind, ServerMsg};
 use gateway::GatewayConfig;
 use serde_json::json;
@@ -44,7 +44,7 @@ async fn malformed_and_oversized_messages_are_rejected_and_the_socket_survives()
     expect_error(&mut ws, ErrorCode::TooLarge).await;
     ws.send_text(format!(
         "{{\"type\":\"ping\",\"pad\":\"{}\"}}",
-        "y".repeat(64 * 1024)
+        "y".repeat(2 * limit)
     ))
     .await;
     expect_error(&mut ws, ErrorCode::TooLarge).await;
@@ -102,19 +102,16 @@ async fn malformed_and_oversized_messages_are_rejected_and_the_socket_survives()
         BinServerMsg::Pong
     );
 
-    // A frame beyond the hard protocol limit closes only that socket.
+    // A frame just above the default hard cap closes only that socket.
     let mut huge = srv.ws("/ws").await;
     let _ = huge
         .stream
-        .send(Message::Text("z".repeat(2 << 20).into()))
+        .send(Message::Text("z".repeat((16 << 10) + 1).into()))
         .await;
-    assert!(
-        !matches!(
-            huge.next_frame(common::TIMEOUT).await,
-            Some(Message::Text(_) | Message::Binary(_))
-        ),
-        "oversized frame should close the socket"
-    );
+    match tokio::time::timeout(common::TIMEOUT, huge.stream.next()).await {
+        Ok(None | Some(Err(_) | Ok(Message::Close(_)))) => {}
+        other => panic!("oversized frame should close the socket: {other:?}"),
+    }
     expect_pong(&mut ws).await;
 
     // REST: malformed and oversized bodies.
@@ -169,10 +166,100 @@ async fn sustained_ip_rate_overruns_close_the_socket() {
     for _ in 0..3 {
         assert_eq!(ws.recv().await, ServerMsg::Pong);
     }
+    expect_policy_close(&mut ws).await;
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn websocket_control_frame_floods_close_the_socket() {
+    let srv = start(GatewayConfig {
+        rate_per_sec: 4,
+        rate_burst: 2,
+        ..GatewayConfig::default()
+    })
+    .await;
+    for control in [
+        Message::Ping(Default::default()),
+        Message::Pong(Default::default()),
+    ] {
+        let mut ws = srv.ws("/ws").await;
+        for _ in 0..9 {
+            ws.stream.send(control.clone()).await.unwrap();
+        }
+        expect_error(&mut ws, ErrorCode::RateLimited).await;
+        expect_policy_close(&mut ws).await;
+    }
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn websocket_byte_flood_hits_connection_budget_before_message_budget() {
+    let srv = start(GatewayConfig {
+        ws_bytes_per_sec: 16_384,
+        ws_byte_burst: 4096,
+        ..GatewayConfig::default()
+    })
+    .await;
+    let mut ws = srv.ws("/ws").await;
+    let payload = format!("{:4096}", r#"{"type":"ping"}"#);
+    for _ in 0..8 {
+        ws.send_text(payload.clone()).await;
+    }
+    assert_eq!(ws.recv().await, ServerMsg::Pong);
+    expect_error(&mut ws, ErrorCode::RateLimited).await;
+    for _ in 0..3 {
+        assert_eq!(ws.recv().await, ServerMsg::Pong);
+    }
+    expect_policy_close(&mut ws).await;
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn websocket_byte_budget_is_shared_by_sockets_from_one_ip() {
+    let srv = start(GatewayConfig {
+        ip_ws_bytes_per_sec: 0,
+        ip_ws_byte_burst: 4096,
+        ..GatewayConfig::default()
+    })
+    .await;
+    let mut a = srv.ws("/ws").await;
+    let mut b = srv.ws("/ws/bin").await;
+    a.send_text(format!("{:4096}", r#"{"type":"ping"}"#)).await;
+    assert_eq!(a.recv().await, ServerMsg::Pong);
+    b.send_binary(postcard::to_allocvec(&gateway::protocol::BinClientMsg::Ping).unwrap())
+        .await;
+    let Some(Message::Binary(reply)) = b.next_frame(common::TIMEOUT).await else {
+        panic!("expected binary rate limit error");
+    };
+    assert!(matches!(
+        postcard::from_bytes(&reply).unwrap(),
+        BinServerMsg::Error(e) if e.code == ErrorCode::RateLimited
+    ));
+    expect_policy_close(&mut b).await;
+    srv.stop().await;
+}
+
+async fn expect_policy_close(ws: &mut Ws) {
     match ws.next_frame(common::TIMEOUT).await {
         Some(Message::Close(Some(frame))) => assert_eq!(u16::from(frame.code), 1008),
         other => panic!("expected policy close, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn default_subscription_share_requires_64_ips() {
+    let config = GatewayConfig::default();
+    let cap = config.max_md_subscribers;
+    let srv = start(config).await;
+    let mut subscriptions = Vec::new();
+    for _ in 0..cap / 64 {
+        let mut ws = srv.ws("/ws").await;
+        ws.subscribe(None).await;
+        subscriptions.push(ws);
+    }
+    let mut extra = srv.ws("/ws").await;
+    extra.send_json(json!({"type": "subscribe"})).await;
+    expect_error(&mut extra, ErrorCode::SubscriptionLimit).await;
     srv.stop().await;
 }
 

@@ -6,6 +6,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use common::{start, TIMEOUT};
 use gateway::GatewayConfig;
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error};
 use tower::ServiceExt;
 
@@ -76,6 +77,47 @@ async fn websocket_origin_allow_list_covers_both_encodings() {
 }
 
 #[tokio::test]
+async fn websocket_lan_same_host_origin_is_allowed_and_foreign_host_is_rejected() {
+    let mut config = GatewayConfig::default();
+    config.apply_origin_env(|key| match key {
+        "TICKFORGE_PUBLISH_IP" => Some("0.0.0.0".to_owned()),
+        "TICKFORGE_PUBLIC_WS" => Some(String::new()),
+        _ => None,
+    });
+    let srv = start(config).await;
+
+    for path in ["/ws", "/ws/bin"] {
+        for (origin, expected) in [
+            ("http://mybox.lan:3000", StatusCode::SWITCHING_PROTOCOLS),
+            ("http://mybox.lan.other:3000", StatusCode::FORBIDDEN),
+            ("http://mybox.lan:3000/path", StatusCode::FORBIDDEN),
+            (
+                "http://foreign.example@mybox.lan:3000",
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let mut req = format!("ws://MyBox.lan:{}{path}", srv.addr.port())
+                .into_client_request()
+                .unwrap();
+            req.headers_mut()
+                .insert(header::ORIGIN, origin.parse().unwrap());
+            let stream = TcpStream::connect(srv.addr).await.unwrap();
+            let result =
+                tokio::time::timeout(TIMEOUT, tokio_tungstenite::client_async(req, stream))
+                    .await
+                    .unwrap();
+            let status = match result {
+                Ok((_, response)) => response.status(),
+                Err(Error::Http(response)) => response.status(),
+                Err(other) => panic!("unexpected WebSocket error: {other:?}"),
+            };
+            assert_eq!(status, expected, "{path} Origin {origin}");
+        }
+    }
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn foreign_rest_origins_are_rejected_before_account_allocation() {
     let srv = start(GatewayConfig {
         max_accounts_per_ip: 2, // One slot is already held by the harness REST session.
@@ -109,6 +151,18 @@ async fn foreign_rest_origins_are_rejected_before_account_allocation() {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
     }
+    let resp = srv
+        .router
+        .clone()
+        .oneshot({
+            let mut req = request("POST", "/accounts", "http://mybox.lan:3000");
+            req.headers_mut()
+                .insert(header::HOST, "mybox.lan:8080".parse().unwrap());
+            req
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     let resp = srv
         .router
         .clone()
