@@ -87,7 +87,9 @@ count against, the session's account.
   `503 account_limit`. The default leaves room for one ephemeral account per
   socket of a full per-IP socket budget (64) plus REST sessions and named
   accounts. REST sessions are capped per IP as well
-  (`max_rest_sessions_per_ip`, 64; `503 connection_limit`).
+  (`max_rest_sessions_per_ip`, 64; `503 connection_limit`). A deleted or
+  expired session is refused at once but keeps its place under both caps
+  until the gateway has queued the cancel of its orders (normally at once).
 - Accounts and sessions draw their ids from one counter, and an account id
   must fit the engine's 32-bit account id (self-trade prevention tells
   accounts apart by it). After about four billion ids, `POST /accounts` and

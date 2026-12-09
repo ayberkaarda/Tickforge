@@ -1,11 +1,12 @@
 //! REST sessions: bearer tokens that identify the owner of REST orders.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::accounts::AccountLease;
@@ -30,9 +31,7 @@ pub(crate) struct Ended {
 }
 
 impl RestSession {
-    /// Marks the session ended, before its owner's orders are cancelled.
-    fn end(&self) -> Ended {
-        self.ended.cancel();
+    fn ended(&self) -> Ended {
         Ended {
             owner: self.owner,
             account: self.account.id,
@@ -42,9 +41,20 @@ impl RestSession {
 }
 
 /// Token -> owner, with idle expiry.
+///
+/// An ended session (deleted or expired) stays in the map, refused by
+/// [`RestSessions::touch`] and still counted against the caps, until the
+/// bridge has been told to cancel its owner's orders
+/// ([`RestSessions::next_closing`], [`RestSessions::closed`]). So close notices
+/// are never lost, and the ones not yet delivered never number more than the
+/// session cap.
 #[derive(Debug)]
 pub(crate) struct RestSessions {
     map: Mutex<HashMap<String, RestSession>>,
+    /// Tokens of ended sessions whose close is not delivered yet, in order.
+    closing: Mutex<VecDeque<String>>,
+    /// Signals a new entry in `closing`.
+    wake: Notify,
     idle: Duration,
     max: usize,
     max_per_ip: usize,
@@ -72,6 +82,8 @@ impl RestSessions {
     pub(crate) fn new(idle: Duration, max: usize, max_per_ip: usize) -> Self {
         Self {
             map: Mutex::new(HashMap::new()),
+            closing: Mutex::new(VecDeque::new()),
+            wake: Notify::new(),
             idle,
             max,
             max_per_ip,
@@ -123,29 +135,72 @@ impl RestSessions {
     pub(crate) fn touch(&self, token: &str) -> Option<(u64, u64, CancellationToken)> {
         let mut map = self.lock();
         let s = map.get_mut(token)?;
-        if s.last_used.elapsed() > self.idle {
+        if s.ended.is_cancelled() || s.last_used.elapsed() > self.idle {
             return None;
         }
         s.last_used = Instant::now();
         Some((s.owner, s.account.id, s.ended.clone()))
     }
 
-    /// Ends a session.
-    pub(crate) fn remove(&self, token: &str) -> Option<Ended> {
-        self.lock().remove(token).map(|s| s.end())
+    /// Ends a live session: refused from now on, its close queued. False
+    /// for an unknown or already ended token.
+    pub(crate) fn end(&self, token: &str) -> bool {
+        let map = self.lock();
+        let Some(s) = map.get(token).filter(|s| !s.ended.is_cancelled()) else {
+            return false;
+        };
+        s.ended.cancel();
+        drop(map);
+        self.queue_close(token.to_owned());
+        true
     }
 
-    /// Removes expired sessions.
-    pub(crate) fn expire(&self) -> Vec<Ended> {
-        let mut gone = Vec::new();
-        self.lock().retain(|_, s| {
-            let live = s.last_used.elapsed() <= self.idle;
-            if !live {
-                gone.push(s.end());
-            }
-            live
-        });
-        gone
+    /// Ends the sessions idle for too long. Returns how many.
+    pub(crate) fn expire(&self) -> usize {
+        let gone: Vec<String> = self
+            .lock()
+            .iter()
+            .filter(|(_, s)| !s.ended.is_cancelled() && s.last_used.elapsed() > self.idle)
+            .map(|(token, s)| {
+                s.ended.cancel();
+                token.clone()
+            })
+            .collect();
+        let n = gone.len();
+        for token in gone {
+            self.queue_close(token);
+        }
+        n
+    }
+
+    fn queue_close(&self, token: String) {
+        self.closing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(token);
+        self.wake.notify_one();
+    }
+
+    /// The oldest ended session whose close is not delivered yet.
+    pub(crate) fn next_closing(&self) -> Option<(String, Ended)> {
+        let token = self
+            .closing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()?;
+        let ended = self.lock().get(&token)?.ended();
+        Some((token, ended))
+    }
+
+    /// The close of an ended session was delivered: forget it.
+    pub(crate) fn closed(&self, token: &str) {
+        self.lock().remove(token);
+    }
+
+    /// Waits until a session may have ended since the last
+    /// [`Self::next_closing`] returned `None`.
+    pub(crate) async fn closing(&self) {
+        self.wake.notified().await;
     }
 }
 
@@ -181,10 +236,17 @@ mod tests {
         assert_eq!(s.touch("nope"), None);
         std::thread::sleep(Duration::from_millis(40));
         assert_eq!(s.touch(&a), None);
-        let mut gone: Vec<u64> = s.expire().iter().map(|e| e.owner).collect();
+        assert_eq!(s.expire(), 3);
+        assert!(ended.is_cancelled(), "expiry ends the session");
+        assert!(!s.end(&b), "already ended");
+        assert!(!s.has_room(ip), "ended, close not delivered yet");
+        let mut gone = Vec::new();
+        while let Some((token, ended)) = s.next_closing() {
+            gone.push(ended.owner);
+            s.closed(&token);
+        }
         gone.sort_unstable();
         assert_eq!(gone, vec![1, 2, 4]);
-        assert!(ended.is_cancelled(), "expiry ends the session");
-        assert!(s.remove(&b).is_none());
+        assert!(s.has_room(ip));
     }
 }
