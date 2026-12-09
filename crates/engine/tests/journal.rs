@@ -663,6 +663,30 @@ fn a_failed_final_snapshot_shows_in_the_status() {
     assert!(status.error().is_some());
 }
 
+/// A snapshot file with no orders, as the journal writes one.
+fn empty_snapshot(seq: u64, limits: Limits, max_order_id: u64) -> Vec<u8> {
+    let mut out = b"TFSNPv1\0".to_vec();
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&limits.max_qty.0.to_le_bytes());
+    out.extend_from_slice(&limits.max_price.0.to_le_bytes());
+    out.extend_from_slice(&max_order_id.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    let mut check = engine::codec::Fnv1a::new();
+    check.write(&out);
+    out.extend_from_slice(&check.finish().to_le_bytes());
+    out
+}
+
+fn snap_path(dir: &Path, seq: u64) -> PathBuf {
+    dir.join(format!("snap-{seq:020}.tfs"))
+}
+
+fn flip(path: &Path, at: usize) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes[at] ^= 1;
+    fs::write(path, bytes).unwrap();
+}
+
 #[test]
 fn a_corrupted_length_never_cuts_an_intact_record() {
     let dir = temp_dir("badlen");
@@ -697,4 +721,61 @@ fn a_corrupted_length_never_cuts_an_intact_record() {
             "a refused recovery repaired"
         );
     }
+}
+
+#[test]
+fn unusable_older_snapshots_do_not_block_recovery() {
+    let dir = temp_dir("oldsnap");
+    let commands = stream(200);
+    let keep_all = JournalConfig {
+        keep_snapshots: 10,
+        ..config(&dir, 1_000_000)
+    };
+    for part in commands.chunks(100) {
+        run_journaled(&keep_all, part);
+    }
+    // Snapshot 0 written under other limits, and an unreadable "snapshot"
+    // 50; neither is needed, snapshot 200 is good.
+    let other = Limits {
+        max_qty: engine::Qty(5),
+        ..Limits::default()
+    };
+    fs::write(snap_path(&dir, 0), empty_snapshot(0, other, 0)).unwrap();
+    fs::create_dir(snap_path(&dir, 50)).unwrap();
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("recover");
+    assert_eq!((r.report.snapshot_seq, r.report.last_seq), (200, 200));
+    assert_eq!(r.report.unusable_snapshots, 2);
+    assert!(snap_path(&dir, 0).exists() && snap_path(&dir, 50).exists());
+    // Retention never counts them as backups: with two kept, 100 stays.
+    run_journaled(&config(&dir, 1_000_000), &[]);
+    flip(&snap_path(&dir, 200), 60);
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("fallback");
+    assert_eq!((r.report.snapshot_seq, r.report.last_seq), (100, 200));
+}
+
+#[test]
+fn recovery_of_a_journal_it_cannot_write_changes_nothing() {
+    let dir = temp_dir("readonly");
+    run_journaled(&config(&dir, 1_000_000), &stream(500));
+    fs::remove_file(files(&dir, "snap-").last().unwrap()).unwrap();
+    let segment = files(&dir, "seg-").last().unwrap().clone();
+    let mut torn = fs::read(&segment).unwrap();
+    torn.truncate(torn.len() - 5);
+    fs::write(&segment, &torn).unwrap();
+    // A lock file the caller may not write (as in a read-only archive).
+    let lock = dir.join(journal::LOCK_FILE);
+    let mut perms = fs::metadata(&lock).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&lock, perms.clone()).unwrap();
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("read-only recovery");
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(&lock, perms).unwrap();
+    assert!(r.report.last_seq > 0 && r.report.last_seq < 500);
+    assert!(r.report.truncated_bytes > 0);
+    assert_eq!(
+        fs::read(&segment).unwrap(),
+        torn,
+        "a read-only recovery wrote"
+    );
 }

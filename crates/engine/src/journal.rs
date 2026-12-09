@@ -169,6 +169,9 @@ pub struct RecoveryReport {
     /// Damaged snapshots found (and deleted): newer ones the replay had to
     /// reach past, and older ones that could not have served as a backup.
     pub bad_snapshots: usize,
+    /// Older snapshots left alone and not counted as backups: unreadable, or
+    /// written under other [`Limits`]. Recovery did not need them.
+    pub unusable_snapshots: usize,
     /// Commands replayed after the snapshot.
     pub replayed: u64,
     /// Sequence number of the last command applied: the engine continues at
@@ -447,6 +450,23 @@ fn decode_snapshot(bytes: &[u8]) -> Option<Snapshot> {
     })
 }
 
+/// Sequence number and limits of a snapshot whose checksum holds, without
+/// decoding its orders.
+fn snapshot_header(bytes: &[u8]) -> Option<(u64, Limits)> {
+    let body_len = bytes.len().checked_sub(8)?;
+    let (body, tail) = bytes.split_at(body_len);
+    let mut check = Fnv1a::new();
+    check.write(body);
+    if check.finish().to_le_bytes() != tail {
+        return None;
+    }
+    let mut r = Reader::new(body);
+    if r.take(8)? != SNAPSHOT_MAGIC {
+        return None;
+    }
+    Some((r.u64()?, r.limits()?))
+}
+
 /// Writes a snapshot atomically: temp file, sync, rename, sync the directory.
 fn write_snapshot(
     dir: &Path,
@@ -648,6 +668,12 @@ fn read_record(r: &mut Reader<'_>) -> RecordRead {
 /// newest segment is cut off. It holds the directory's lock while it works,
 /// so it cannot run beside a journal writer.
 ///
+/// A journal it may not write (a read-only archive: the lock file cannot be
+/// created or opened for writing) is recovered without repairs: nothing on
+/// disk changes, and the torn bytes it reports are only skipped. It then
+/// takes a shared lock if the lock file exists, so it still refuses to read
+/// beside a running writer.
+///
 /// # Errors
 /// I/O errors, `ResourceBusy` if a journal writer or another recovery holds
 /// the directory, and `InvalidData` for damage that cannot be a torn final
@@ -661,27 +687,84 @@ pub fn recover<B: Book>(dir: &Path, limits: Limits) -> io::Result<Recovery<B>> {
             report: RecoveryReport::default(),
         });
     }
-    let _lock = lock_dir(dir)?;
-    recover_locked(dir, limits).map(|(recovery, _)| recovery)
+    let (_lock, repair) = match lock_dir(dir) {
+        Ok(lock) => (Some(lock), true),
+        Err(e) if read_only(&e) => (lock_shared(dir)?, false),
+        Err(e) => return Err(e),
+    };
+    recover_locked(dir, limits, repair).map(|recovered| recovered.recovery)
 }
 
-/// [`recover`] for a caller that holds the directory's lock. Also says
-/// whether the directory held any journal at all.
-fn recover_locked<B: Book>(dir: &Path, limits: Limits) -> io::Result<(Recovery<B>, bool)> {
+fn read_only(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// A shared lock on an existing lock file, opened for reading only; `None`
+/// if there is no lock file.
+fn lock_shared(dir: &Path) -> io::Result<Option<File>> {
+    let file = match File::open(dir.join(LOCK_FILE)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "journal directory {} is in use by a journal writer",
+                dir.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// What [`recover_locked`] found besides the recovery itself.
+struct Recovered<B> {
+    recovery: Recovery<B>,
+    /// The directory held any journal at all.
+    had_journal: bool,
+    /// Snapshots that can serve as backups (checksum and limits hold),
+    /// sorted; retention counts only these.
+    snapshots: Vec<u64>,
+}
+
+/// [`recover`] for a caller that holds the directory's lock. Changes nothing
+/// on disk unless `repair`.
+fn recover_locked<B: Book>(dir: &Path, limits: Limits, repair: bool) -> io::Result<Recovered<B>> {
     let mut report = RecoveryReport::default();
     let listing = list(dir)?;
     let had_journal = !listing.segments.is_empty() || !listing.snapshots.is_empty();
 
     let mut base: Option<(u64, B)> = None;
     let mut bad = Vec::new();
+    let mut usable = Vec::new();
     for &seq in listing.snapshots.iter().rev() {
-        let bytes = fs::read(dir.join(snapshot_name(seq)))?;
-        match decode_snapshot(&bytes).filter(|snap| snap.seq == seq) {
-            // Older snapshots are checked too: retention counts them as
-            // backups, so a damaged one must not stay to be counted.
-            Some(snap) if base.is_some() => {
-                check_limits(snap.limits, limits, &format!("snapshot {seq}"))?;
+        let path = dir.join(snapshot_name(seq));
+        if base.is_some() {
+            // Older snapshots are not needed, but retention counts them as
+            // backups: a damaged one is removed, one that cannot be read or
+            // was written under other limits is left alone and not counted.
+            // Only the checksum is verified, no book is built.
+            match fs::read(&path) {
+                Err(_) => report.unusable_snapshots += 1,
+                Ok(bytes) => match snapshot_header(&bytes) {
+                    Some((s, found)) if s == seq && found == limits => usable.push(seq),
+                    Some((s, _)) if s == seq => report.unusable_snapshots += 1,
+                    _ => {
+                        report.bad_snapshots += 1;
+                        bad.push(seq);
+                    }
+                },
             }
+            continue;
+        }
+        let bytes = fs::read(&path)?;
+        match decode_snapshot(&bytes).filter(|snap| snap.seq == seq) {
             Some(snap) => {
                 check_limits(snap.limits, limits, &format!("snapshot {seq}"))?;
                 let book = B::from_resting(limits, &snap.orders).map_err(|e| {
@@ -694,6 +777,7 @@ fn recover_locked<B: Book>(dir: &Path, limits: Limits) -> io::Result<(Recovery<B
                 report.snapshot_orders = snap.orders.len();
                 report.max_order_id = snap.max_order_id;
                 base = Some((seq, book));
+                usable.push(seq);
             }
             _ => {
                 report.bad_snapshots += 1;
@@ -763,9 +847,21 @@ fn recover_locked<B: Book>(dir: &Path, limits: Limits) -> io::Result<(Recovery<B
             )));
         }
     }
+    if let Some((path, good_len)) = &torn {
+        report.truncated_bytes = fs::metadata(path)?.len() - good_len;
+    }
+    report.last_seq = engine.last_seq();
+    usable.reverse();
+    let recovered = Recovered {
+        recovery: Recovery { engine, report },
+        had_journal,
+        snapshots: usable,
+    };
+    if !repair {
+        return Ok(recovered);
+    }
     if let Some((path, good_len)) = torn {
         let file = OpenOptions::new().write(true).open(&path)?;
-        report.truncated_bytes = file.metadata()?.len() - good_len;
         file.set_len(good_len)?;
         file.sync_all()?;
     } else if let Some(&newest) = listing.segments.last() {
@@ -786,8 +882,7 @@ fn recover_locked<B: Book>(dir: &Path, limits: Limits) -> io::Result<(Recovery<B
     for temp in &listing.temps {
         fs::remove_file(temp)?;
     }
-    report.last_seq = engine.last_seq();
-    Ok((Recovery { engine, report }, had_journal))
+    Ok(recovered)
 }
 
 // ---------------------------------------------------------------------------
@@ -990,7 +1085,11 @@ pub fn open<B: Book>(
 ) -> io::Result<(Recovery<B>, JournalTap, JournalWriter)> {
     fs::create_dir_all(&config.dir)?;
     let lock = lock_dir(&config.dir)?;
-    let (mut recovery, had_journal) = recover_locked::<B>(&config.dir, limits)?;
+    let Recovered {
+        mut recovery,
+        had_journal,
+        snapshots,
+    } = recover_locked::<B>(&config.dir, limits, true)?;
     if had_journal {
         let report = &mut recovery.report;
         report.max_order_id = report
@@ -1001,6 +1100,7 @@ pub fn open<B: Book>(
         config,
         limits,
         lock,
+        snapshots,
         recovery.engine.last_seq(),
         recovery.report.max_order_id,
         &recovery.engine.book().resting_orders(),
@@ -1010,11 +1110,13 @@ pub fn open<B: Book>(
 
 /// Starts a writer for a book whose state after command `last_seq` is
 /// `orders`. Writes a snapshot of that state, then opens a new segment at
-/// `last_seq + 1`. The writer keeps `lock` until it finishes.
+/// `last_seq + 1`. The writer keeps `lock` until it finishes; `snapshots` are
+/// the existing ones retention may count as backups.
 fn start(
     config: &JournalConfig,
     limits: Limits,
     lock: File,
+    snapshots: Vec<u64>,
     last_seq: u64,
     max_order_id: u64,
     orders: &[RestingOrder],
@@ -1034,7 +1136,7 @@ fn start(
         snapshot_every: config.snapshot_every.max(1),
         keep_snapshots: config.keep_snapshots.max(1),
         segments: listing.segments,
-        snapshots: listing.snapshots,
+        snapshots,
         file: None,
         buf: Vec::with_capacity(1 << 16),
         shadow,
