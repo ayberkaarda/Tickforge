@@ -879,7 +879,12 @@ mod tests {
         state.owners.store(u64::from(u32::MAX), Ordering::Relaxed);
         let named = create_account(State(state.clone()), ClientIp(ip)).await;
         assert_eq!(named.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let session = create_session(State(state.clone()), ClientIp(ip), Bytes::new()).await;
+        let session = create_session(
+            State(state.clone()),
+            ClientIp(ip),
+            RequestBody(Bytes::new()),
+        )
+        .await;
         assert_eq!(session.status(), StatusCode::SERVICE_UNAVAILABLE);
         gateway.shutdown().await;
     }
