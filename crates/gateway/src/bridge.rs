@@ -229,6 +229,10 @@ pub(crate) fn start(
     stats: Arc<Stats>,
 ) -> io::Result<(mpsc::Sender<BridgeMsg>, JoinHandle<()>)> {
     let started = start_engine(config)?;
+    let next_order_id = started
+        .max_order_id
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("order ids are exhausted"))?;
     let (sender, events, engine) = (started.sender, started.events, started.engine);
     let (tx, inbox) = mpsc::channel(config.command_queue.max(1));
     let bridge = Bridge {
@@ -241,7 +245,7 @@ pub(crate) fn start(
         max_open_orders: config.max_open_orders,
         risk: Risk::new(config.risk),
         busy_poll: config.bridge_busy_poll,
-        next_order_id: started.max_order_id + 1,
+        next_order_id,
         next_engine_seq: started.last_seq + 1,
         journal_status: started.journal.as_ref().map(JournalWriter::status),
         journal: started.journal,
@@ -315,13 +319,10 @@ fn start_engine(config: &GatewayConfig) -> io::Result<StartedEngine> {
     );
     let last_seq = engine.last_seq();
     // A crash may have lost the last few acknowledged commands (ADR 0005),
-    // so the journal's highest id may be below ids clients have seen. Skip
-    // past every id that could have been issued.
-    let max_order_id = if report.last_seq == 0 {
-        0
-    } else {
-        report.max_order_id + journal_config.max_lost_on_crash()
-    };
+    // so the journal's highest id may be below ids clients have seen. `open`
+    // has already reserved past every id the previous run could have issued,
+    // and recorded that durably, so ids continue above it.
+    let max_order_id = report.max_order_id;
     let (sender, events, engine) = engine::spawn_engine(config.engine, engine, tap)?;
     Ok(StartedEngine {
         sender,
@@ -658,6 +659,9 @@ impl Bridge {
                 let open = self.by_owner.get(&flight.owner.id).map_or(0, HashSet::len);
                 let checked = if open >= self.max_open_orders {
                     Err(Reason::TooManyOrders)
+                } else if self.next_order_id.checked_add(1).is_none() {
+                    // Never wrap around to ids already handed out.
+                    Err(Reason::ShuttingDown)
                 } else {
                     self.risk.check_new(flight.owner.account, side, kind, qty.0)
                 };
