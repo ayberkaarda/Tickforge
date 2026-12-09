@@ -42,11 +42,14 @@
 //! exposure and is never checked.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
 use engine::{OrderKind, Side, StpMode};
 
 use crate::md::L2Book;
 use crate::protocol::Reason;
+
+const DEFAULT_REFERENCE_TRADE_TTL_S: u64 = 60;
 
 /// Risk limits. Every limit is per order or per account; `0` disables it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +67,9 @@ pub struct RiskConfig {
     /// and `price_band_bps`. With both `0` there is no band. Reject:
     /// `price_band`.
     pub price_band_ticks: i64,
+    /// How long in seconds an eligible trade can anchor the band without a
+    /// two-sided book. Zero disables the trade fallback.
+    pub reference_trade_ttl_s: u64,
     /// Largest long or short exposure of an account in lots (position plus
     /// open orders on the side that would grow it). Reject: `position_limit`.
     pub max_position: i64,
@@ -78,6 +84,7 @@ impl Default for RiskConfig {
             max_notional: 1_000_000_000,
             price_band_bps: 500,
             price_band_ticks: 50,
+            reference_trade_ttl_s: DEFAULT_REFERENCE_TRADE_TTL_S,
             max_position: 100_000,
         }
     }
@@ -92,6 +99,7 @@ impl RiskConfig {
             max_notional: 0,
             price_band_bps: 0,
             price_band_ticks: 0,
+            reference_trade_ttl_s: DEFAULT_REFERENCE_TRADE_TTL_S,
             max_position: 0,
         }
     }
@@ -208,14 +216,14 @@ pub struct AccountView {
     pub open_sell: i64,
 }
 
-/// Risk state: accounts, the bridge's own view of the book and the last trade.
+/// Risk state: accounts, the bridge's view of the book and the last eligible trade.
 #[derive(Debug)]
 pub(crate) struct Risk {
     config: RiskConfig,
     accounts: HashMap<u64, Account>,
     /// Book as of the last engine event the bridge handled.
     book: L2Book,
-    last_trade: Option<i64>,
+    last_trade: Option<(i64, Instant)>,
 }
 
 impl Risk {
@@ -228,15 +236,21 @@ impl Risk {
         }
     }
 
-    /// The mid (rounded down) of a two-sided book, else the last trade
-    /// between two different accounts. (rounded down) of a two-sided book.
-    pub(crate) fn reference(&self) -> Option<i64> {
-        let mid = || {
-            let bid = *self.book.bids.keys().next_back()?;
-            let ask = *self.book.asks.keys().next()?;
-            Some(bid + (ask - bid) / 2)
-        };
-        mid().or(self.last_trade)
+    fn mid(&self) -> Option<i64> {
+        let bid = *self.book.bids.keys().next_back()?;
+        let ask = *self.book.asks.keys().next()?;
+        Some(bid + (ask - bid) / 2)
+    }
+
+    fn recent_trade(&self, now: Instant) -> Option<i64> {
+        let (price, traded_at) = self.last_trade?;
+        (now.duration_since(traded_at) < Duration::from_secs(self.config.reference_trade_ttl_s))
+            .then_some(price)
+    }
+
+    /// The mid (rounded down) of a two-sided book, else a fresh eligible trade.
+    fn reference(&self) -> Option<i64> {
+        self.mid().or_else(|| self.recent_trade(Instant::now()))
     }
 
     /// Estimated sweep of a market order of `qty` on `side`: (cost in ticks x
@@ -314,9 +328,9 @@ impl Risk {
             // resting orders in the way and keeps sweeping past them (other
             // modes stop the sweep there, short of the estimate).
             OrderKind::Market => match self.sweep(side, qty, self.own(owner, side, stp)) {
-                // Without a last trade or a two-sided book, the band is
-                // anchored at the best opposite price. The levels reached lie
-                // between `best` and `worst`, so checking both checks them all.
+                // Without a reference price, the band is anchored at the best
+                // opposite price. The levels reached lie between `best` and
+                // `worst`, so checking both checks them all.
                 Some((cost, worst, best)) => {
                     let reference = self.reference().or(Some(best));
                     if self.outside_band(reference, best) || self.outside_band(reference, worst) {
@@ -461,10 +475,16 @@ impl Risk {
         self.book.set(side, price, qty);
     }
 
-    /// A trade printed. Trades within one account never move the reference.
+    /// Only an in-band trade between distinct accounts can refresh the
+    /// fallback. Trade events precede the book delta for the filled level.
     pub(crate) fn on_trade(&mut self, price: i64, same_account: bool) {
-        if !same_account {
-            self.last_trade = Some(price);
+        if !same_account
+            && self.config.reference_trade_ttl_s != 0
+            && self
+                .mid()
+                .is_some_and(|mid| !self.outside_band(Some(mid), price))
+        {
+            self.last_trade = Some((price, Instant::now()));
         }
     }
 
@@ -494,11 +514,40 @@ mod tests {
             price_band_bps: 1_000,
             price_band_ticks: 2,
             max_position: 150,
+            ..RiskConfig::default()
         }
     }
 
     #[test]
-    fn band_uses_mid_then_cross_account_last_trade_then_nothing() {
+    fn first_comer_cannot_anchor_the_price_band() {
+        let mut r = Risk::new(RiskConfig::default());
+        let off_market = 1_000_000;
+        assert_eq!(
+            r.check_new(1, Side::Sell, (limit(off_market), StpMode::None), 1),
+            Ok(())
+        );
+        r.opened(1, Side::Sell, Some(off_market), 1);
+        r.on_level(Side::Sell, off_market, 1);
+        assert_eq!(
+            r.check_new(2, Side::Buy, (limit(off_market), StpMode::None), 1),
+            Ok(())
+        );
+        r.opened(2, Side::Buy, Some(off_market), 1);
+        r.on_trade(off_market, false);
+        r.filled(1, Side::Sell, Some(off_market), 1);
+        r.filled(2, Side::Buy, Some(off_market), 1);
+        r.on_level(Side::Sell, off_market, 0);
+        r.close(1);
+        r.close(2);
+
+        assert_eq!(
+            r.check_new(3, Side::Buy, (limit(10_000), StpMode::None), 1),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn band_uses_mid_then_eligible_last_trade_then_nothing() {
         let mut r = Risk::new(cfg());
         assert_eq!(r.reference(), None);
         // No reference: any limit price passes the band.
@@ -506,14 +555,12 @@ mod tests {
             r.check_new(1, Side::Buy, (limit(1), StpMode::None), 1),
             Ok(())
         );
-        // A trade within one account never sets the reference.
-        r.on_trade(1, true);
-        assert_eq!(r.reference(), None);
-        r.on_trade(200, false);
-        assert_eq!(r.reference(), Some(200), "one-sided book: last trade");
         r.on_level(Side::Buy, 98, 5);
-        assert_eq!(r.reference(), Some(200));
+        assert_eq!(r.reference(), None);
         r.on_level(Side::Sell, 103, 5);
+        r.on_trade(103, true);
+        assert!(r.last_trade.is_none());
+        r.on_trade(103, false);
         assert_eq!(r.reference(), Some(100), "two-sided book: mid");
         // 10% of 100 = 10 ticks.
         assert_eq!(
@@ -528,9 +575,13 @@ mod tests {
             r.check_new(1, Side::Sell, (limit(89), StpMode::None), 1),
             Err(Reason::PriceBand)
         );
-        // Tick floor: 10% of 10 is 1, the floor is 2.
         r.on_level(Side::Sell, 103, 0);
-        r.on_trade(10, false);
+        assert_eq!(r.reference(), Some(103), "one-sided book: last trade");
+
+        // Tick floor: 10% of 10 is 1, the floor is 2.
+        r.on_level(Side::Buy, 98, 0);
+        r.on_level(Side::Buy, 9, 1);
+        r.on_level(Side::Sell, 11, 1);
         assert_eq!(r.reference(), Some(10));
         assert_eq!(
             r.check_new(1, Side::Buy, (limit(12), StpMode::None), 1),
@@ -540,6 +591,28 @@ mod tests {
             r.check_new(1, Side::Buy, (limit(13), StpMode::None), 1),
             Err(Reason::PriceBand)
         );
+    }
+
+    #[test]
+    fn trade_reference_expires_and_unqualified_trades_do_not_refresh_it() {
+        let mut r = Risk::new(cfg());
+        r.on_level(Side::Buy, 95, 1);
+        r.on_level(Side::Sell, 105, 1);
+        r.on_trade(105, false);
+        let (_, traded_at) = r.last_trade.unwrap();
+
+        r.on_trade(111, false); // Outside the two-sided band.
+        r.on_level(Side::Buy, 95, 0);
+        r.on_level(Side::Sell, 106, 1);
+        r.on_trade(106, false); // Within the fallback band, but the book is one-sided.
+        assert_eq!(r.last_trade, Some((105, traded_at)));
+
+        let ttl = Duration::from_secs(r.config.reference_trade_ttl_s);
+        assert_eq!(
+            r.recent_trade(traded_at + ttl - Duration::from_nanos(1)),
+            Some(105)
+        );
+        assert_eq!(r.recent_trade(traded_at + ttl), None);
     }
 
     #[test]
@@ -665,9 +738,11 @@ mod tests {
     #[test]
     fn market_orders_are_banded_on_every_level_they_reach() {
         let mut r = Risk::new(cfg());
-        r.on_trade(100, false); // one-sided book: reference 100, band 90..=110
-        r.on_level(Side::Sell, 85, 1);
+        r.on_level(Side::Buy, 95, 1);
         r.on_level(Side::Sell, 100, 1);
+        r.on_trade(100, false);
+        r.on_level(Side::Buy, 95, 0); // one-sided book: reference 100, band 90..=110
+        r.on_level(Side::Sell, 85, 1);
         assert_eq!(
             r.check_new(1, Side::Buy, (OrderKind::Market, StpMode::None), 1),
             Err(Reason::PriceBand)
@@ -785,7 +860,8 @@ mod tests {
     #[test]
     fn disabled_config_passes_everything() {
         let mut r = Risk::new(RiskConfig::disabled());
-        r.on_trade(100, false);
+        r.on_level(Side::Buy, 95, 1);
+        r.on_level(Side::Sell, 105, 1);
         r.opened(1, Side::Buy, None, i64::MAX / 2);
         assert_eq!(
             r.check_new(

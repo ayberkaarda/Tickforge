@@ -175,7 +175,7 @@ pub(crate) enum Request {
 }
 
 /// Environment variables read by [`GatewayConfig::apply_risk_env`].
-pub const RISK_ENV: [&str; 8] = [
+pub const RISK_ENV: [&str; 9] = [
     "TICKFORGE_RISK_MAX_ORDER_SIZE",
     "TICKFORGE_RISK_MAX_NOTIONAL",
     "TICKFORGE_RISK_PRICE_BAND_BPS",
@@ -184,6 +184,7 @@ pub const RISK_ENV: [&str; 8] = [
     "TICKFORGE_STP_DEFAULT",
     "TICKFORGE_MAX_ACCOUNTS_PER_IP",
     "TICKFORGE_ACCOUNT_IDLE_S",
+    "TICKFORGE_RISK_REFERENCE_TRADE_TTL_S",
 ];
 
 fn parse_stp(v: &str) -> Option<StpMode> {
@@ -225,6 +226,7 @@ impl GatewayConfig {
         let mut idle = self.account_idle.as_secs();
         num(RISK_ENV[7], &get, &mut idle);
         self.account_idle = Duration::from_secs(idle);
+        num(RISK_ENV[8], &get, &mut r.reference_trade_ttl_s);
         if let Some(raw) = get(RISK_ENV[5]) {
             match parse_stp(raw.trim()) {
                 Some(m) => self.default_stp = m,
@@ -315,6 +317,7 @@ mod tests {
                     "TICKFORGE_RISK_MAX_NOTIONAL" => "-1",
                     "TICKFORGE_RISK_PRICE_BAND_BPS" => " 0 ",
                     "TICKFORGE_RISK_PRICE_BAND_TICKS" => "x",
+                    "TICKFORGE_RISK_REFERENCE_TRADE_TTL_S" => "15",
                     "TICKFORGE_RISK_MAX_POSITION" => "0",
                     "TICKFORGE_STP_DEFAULT" => "cancel_oldest",
                     _ => return None,
@@ -328,6 +331,7 @@ mod tests {
         assert_eq!(c.risk.max_notional, d.max_notional);
         assert_eq!(c.risk.price_band_bps, 0);
         assert_eq!(c.risk.price_band_ticks, d.price_band_ticks);
+        assert_eq!(c.risk.reference_trade_ttl_s, 15);
         assert_eq!(c.risk.max_position, 0);
         assert_eq!(c.default_stp, StpMode::CancelOldest);
         c.apply_risk_env(|k| (k == RISK_ENV[5]).then(|| "bogus".to_owned()));
