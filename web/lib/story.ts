@@ -54,6 +54,8 @@ function refusal(code: string): string {
 }
 
 export function story(i: StoryInput): Story {
+  // A book on screen is the last one received; say why no newer one comes, whatever the headline.
+  const refused = i.state === "offline" && i.rejected ? `Feed refused: ${refusal(i.rejected)}; retrying` : null;
   const sw = i.sweep;
   const age = sw ? i.now - sw.at : Infinity;
   if (sw && age < POUR.story) {
@@ -71,7 +73,7 @@ export function story(i: StoryInput): Story {
           : ` The ${book} have not refilled yet.`;
     const lat = latencyLine(i);
     return {
-      kicker: `Pour at ${clockFull(sw.at)}`,
+      kicker: refused ?? `Pour at ${clockFull(sw.at)}`,
       tone: "story",
       hot: age < POUR.done,
       headline: `${who} ${fmt(sw.qty)} lots through ${countWord(sw.levels)} levels`,
@@ -90,7 +92,7 @@ export function story(i: StoryInput): Story {
             ? `Gateway refused the feed (${i.rejected.replace(/_/g, " ")}); retrying`
             : "Gateway unreachable; retrying";
     return {
-      kicker: i.state === "offline" ? "Feed offline" : "Connecting",
+      kicker: i.ready && refused ? refused : i.state === "offline" ? "Feed offline" : "Connecting",
       tone: "report",
       hot: false,
       headline: i.ready ? "The book is empty" : waiting,
@@ -104,8 +106,7 @@ export function story(i: StoryInput): Story {
   const asks = restingNear(i.asks, i.mid);
   const lat = latencyLine(i);
   const deck = `Bids of ${fmt(bids)} lots and offers of ${fmt(asks)} lots rest within ${NEAR} ticks.${lat}`;
-  // The book on screen is the last one received; say why no newer one comes.
-  const kicker = i.state === "offline" && i.rejected ? `Feed refused: ${refusal(i.rejected)}; retrying` : "Market report";
+  const kicker = refused ?? "Market report";
   if (i.last === null) {
     return { kicker, tone: "report", hot: false, headline: `Book opens around ${px(Math.round(i.mid))}, no trades yet`, deck };
   }
