@@ -354,6 +354,10 @@ struct Bridge {
     /// Live order ids per owner id.
     by_owner: HashMap<u64, HashSet<u64>>,
     in_flight: VecDeque<InFlight>,
+    /// Cancelled orders the book still shows (account, side, (price, lots)):
+    /// the risk view keeps them as the account's until their level update,
+    /// or the end of their command.
+    unshown: Vec<(u64, Side, (i64, i64))>,
     /// Orders with an amend in flight, and the amends of each waiting for it
     /// (see [`Self::submit`]).
     amending: HashMap<u64, VecDeque<Submission>>,
@@ -463,6 +467,7 @@ impl Bridge {
             orders: HashMap::new(),
             by_owner: HashMap::new(),
             in_flight: VecDeque::new(),
+            unshown: Vec::new(),
             amending: HashMap::new(),
             ready: VecDeque::new(),
             waiting_by_owner: HashMap::new(),
@@ -1038,6 +1043,9 @@ impl Bridge {
     }
 
     fn finish(&mut self, done: InFlight) {
+        for (account, side, shown) in self.unshown.drain(..) {
+            self.risk.unshow(account, side, shown);
+        }
         // A limit order still live once its command has completed rests
         // where the book shows it.
         if done.is_new || done.kind == CommandKind::Amend {
@@ -1178,6 +1186,14 @@ impl Bridge {
                 }
             }
             Event::Cancelled { id, reason, .. } => {
+                // The level update follows (after any trades of the same
+                // sweep): until then the book still shows the order as the
+                // account's.
+                if let Some(info) = self.orders.get_mut(&id.0) {
+                    if let Some(shown) = info.shown.take() {
+                        self.unshown.push((info.owner.account, info.side, shown));
+                    }
+                }
                 if let Some(info) = self.remove_order(id.0) {
                     let mut report = base(ReportKind::Cancelled, id.0, &info);
                     report.leaves_qty = 0;
@@ -1228,6 +1244,14 @@ impl Bridge {
                 }
             }
             Event::BookDelta { side, price, qty } => {
+                let risk = &mut self.risk;
+                self.unshown.retain(|&(account, s, shown)| {
+                    let here = s == side && shown.0 == price.0;
+                    if here {
+                        risk.unshow(account, s, shown);
+                    }
+                    !here
+                });
                 self.risk.on_level(side, price.0, qty.0);
                 // The order of the command being handled entering, changing or
                 // leaving this level.
