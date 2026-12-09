@@ -129,7 +129,7 @@ export class OrderSession {
     return () => this.listeners.delete(fn);
   }
 
-  /** True when an engine command with this sequence number was one of ours. */
+  /** True when an engine command with this sequence number was one we sent. */
   isOwnEngineSeq(seq: number): boolean {
     return this.ownEngineSeqs.has(seq);
   }
@@ -302,7 +302,10 @@ export class OrderSession {
 
   private onReport(r: ExecReport): void {
     const now = this.now();
-    if (r.engine_seq) this.rememberEngineSeq(r.engine_seq);
+    // A command of ours is answered by an ack or amend (before any fill it causes) or a
+    // cancel or reject. A fill alone proves nothing: a resting order's owner gets one
+    // with the engine_seq of whoever took it.
+    if (r.engine_seq && r.kind !== "fill" && r.kind !== "partial_fill") this.rememberEngineSeq(r.engine_seq);
     let rtt: number | null = null;
     const pend = this.pendingNew.get(r.client_order_id);
     if (pend && (r.kind === "ack" || r.kind === "rejected") && (r.order_id === null || !this.orders.has(r.order_id))) {

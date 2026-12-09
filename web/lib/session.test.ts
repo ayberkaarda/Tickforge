@@ -57,6 +57,23 @@ describe("OrderSession", () => {
     expect(s.executions[0]).toMatchObject({ kind: "fill", qty: 6 });
   });
 
+  it("counts only commands it started as its own, not a maker fill from someone else's sweep", () => {
+    const { s, ws } = setup();
+    s.place({ side: "sell", type: "limit", price: 101, qty: 10 });
+    ws.push(report("ack", { side: "sell", price: 101, engine_seq: 5 }));
+    expect(s.isOwnEngineSeq(5)).toBe(true);
+    // Another account's buy sweeps through our resting sell: same engine_seq for both sides.
+    ws.push(report("fill", { side: "sell", price: 101, last_qty: 10, leaves_qty: 0, engine_seq: 77 }));
+    expect(s.isOwnEngineSeq(77)).toBe(false);
+    expect(s.executions[0]).toMatchObject({ kind: "fill", qty: 10 });
+
+    // Our own taker order: its ack and its fills share the command's engine_seq.
+    s.place({ side: "buy", type: "market", qty: 9 });
+    ws.push(report("ack", { order_id: 18, client_order_id: 2, price: null, leaves_qty: 9, engine_seq: 80 }));
+    ws.push(report("fill", { order_id: 18, client_order_id: 2, price: 102, last_qty: 9, leaves_qty: 0, engine_seq: 80 }));
+    expect(s.isOwnEngineSeq(80)).toBe(true);
+  });
+
   it("merges one command's fills into one execution with an average price", () => {
     const { s, ws } = setup();
     s.place({ side: "buy", type: "market", qty: 9 });
