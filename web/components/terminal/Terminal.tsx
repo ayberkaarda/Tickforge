@@ -54,8 +54,8 @@ function useReducedMotion(): React.RefObject<boolean> {
   return ref;
 }
 
-export function Terminal({ wsUrl }: { wsUrl: string | null }) {
-  const [rt] = useState(() => createRuntime(wsUrl));
+export function Terminal({ wsUrl, wsPort }: { wsUrl: string | null; wsPort: number }) {
+  const [rt] = useState(() => createRuntime(wsUrl, wsPort));
   const rootRef = useRef<HTMLDivElement>(null);
   const depthRef = useRef<HTMLCanvasElement>(null);
   const askRef = useRef<HTMLCanvasElement>(null);

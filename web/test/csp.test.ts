@@ -11,6 +11,13 @@ describe("page CSP connect-src", () => {
     expect(gatewayWsSources(req("[::1]:3000"), "")).toBe("ws://[::1]:8080 wss://[::1]:8080");
   });
 
+  it("follows the published gateway port when no URL is configured", () => {
+    expect(gatewayWsSources(req("localhost:3001"), "", "18080")).toBe("ws://localhost:18080 wss://localhost:18080");
+    // Anything that is not a port falls back to the default rather than widening the policy.
+    expect(gatewayWsSources(req("localhost:3001"), "", "8080 *")).toBe("ws://localhost:8080 wss://localhost:8080");
+    expect(gatewayWsSources(req("localhost:3001"), "", "70000")).toBe("ws://localhost:8080 wss://localhost:8080");
+  });
+
   it("uses a configured absolute URL as is, and a path against the page host", () => {
     expect(gatewayWsSources(req("localhost:3000"), "wss://gw.example:9443/ws")).toBe("wss://gw.example:9443");
     expect(gatewayWsSources(req("terminal.example"), "/ws")).toBe("ws://terminal.example wss://terminal.example");
