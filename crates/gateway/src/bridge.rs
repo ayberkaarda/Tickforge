@@ -1107,7 +1107,11 @@ impl Bridge {
             self.finish(done);
         }
         match self.in_flight.front_mut() {
-            Some(cur) if cur.seq == seq => cur.t1 = Some(arrived),
+            Some(cur) if cur.seq == seq => {
+                if cur.t1.replace(arrived).is_none() {
+                    self.risk.expire_trade_anchor();
+                }
+            }
             _ => debug_assert!(false, "event for a command the bridge did not send"),
         }
         let base = |kind, id: u64, info: &OrderInfo| ExecReport {

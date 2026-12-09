@@ -67,11 +67,11 @@ pub struct RiskConfig {
     /// and `price_band_bps`. With both `0` there is no band. Reject:
     /// `price_band`.
     pub price_band_ticks: i64,
-    /// How long in seconds an eligible trade can anchor the band.
-    /// Zero disables the trade anchor.
+    /// Age in seconds at which the trade anchor expires on a one-sided or
+    /// empty book. Zero disables the trade anchor.
     pub reference_trade_ttl_s: u64,
-    /// Opening and fallback anchor in ticks when no fresh eligible trade is
-    /// available. Unset by default.
+    /// Opening and fallback anchor in ticks when no trade anchor is available.
+    /// Unset by default.
     pub reference_price: Option<i64>,
     /// Largest long or short exposure of an account in lots (position plus
     /// open orders on the side that would grow it). Reject: `position_limit`.
@@ -265,7 +265,12 @@ impl Risk {
     /// Use the mid when present, bounded by the anchor's band. On a one-sided
     /// or empty book, use the anchor directly.
     fn reference_at(&self, mid: Option<i64>, now: Instant) -> Option<i64> {
-        let anchor = self.recent_trade(now).or(self.config.reference_price);
+        let trade = if mid.is_some() {
+            self.last_trade.map(|(price, _)| price)
+        } else {
+            self.recent_trade(now)
+        };
+        let anchor = trade.or(self.config.reference_price);
         match (mid, anchor) {
             (Some(mid), Some(anchor)) => Some(self.config.band(anchor).map_or(mid, |width| {
                 mid.clamp(anchor.saturating_sub(width), anchor.saturating_add(width))
@@ -506,6 +511,17 @@ impl Risk {
         self.tidy(owner);
     }
 
+    /// Retire an expired anchor between engine commands, when the book is
+    /// fully updated. A repricing amend can briefly remove a side mid-command.
+    pub(crate) fn expire_trade_anchor(&mut self) {
+        if self.last_trade.is_some()
+            && (self.book.bids.is_empty() || self.book.asks.is_empty())
+            && self.recent_trade(Instant::now()).is_none()
+        {
+            self.last_trade = None;
+        }
+    }
+
     pub(crate) fn on_level(&mut self, side: Side, price: i64, qty: i64) {
         self.book.set(side, price, qty);
     }
@@ -697,6 +713,58 @@ mod tests {
         r.on_level(Side::Buy, 90, 1);
         r.on_level(Side::Sell, 100, 1);
         assert_eq!(r.reference(), Some(105));
+    }
+
+    #[test]
+    fn t7_quiet_live_market_after_ttl() {
+        let mut r = Risk::new(RiskConfig {
+            reference_trade_ttl_s: 1,
+            reference_price: Some(10_000),
+            ..RiskConfig::default()
+        });
+        r.on_level(Side::Buy, 12_146, 1);
+        r.on_level(Side::Sell, 12_156, 2);
+        // The live market traded more than two opening bands away and went quiet.
+        r.last_trade = Some((12_151, Instant::now() - Duration::from_secs(2)));
+
+        assert_eq!(
+            r.check_new(1, Side::Sell, (limit(12_157), StpMode::None), 1),
+            Ok(()),
+            "maker can requote after the TTL"
+        );
+        // A repricing amend removes the old ask before adding its replacement.
+        assert_eq!(
+            r.check_amend(1, Side::Sell, (Some(12_156), 2), Some(12_157), 2),
+            Ok(())
+        );
+        r.on_level(Side::Sell, 12_156, 0);
+        r.on_level(Side::Sell, 12_157, 2);
+        for kind in [limit(12_157), OrderKind::Market] {
+            assert_eq!(
+                r.check_new(2, Side::Buy, (kind, StpMode::None), 1),
+                Ok(()),
+                "taker can cross after the TTL"
+            );
+        }
+        r.on_trade(12_157, false);
+        assert_eq!(r.last_trade.map(|(price, _)| price), Some(12_157));
+    }
+
+    #[test]
+    fn an_expired_trade_anchor_does_not_return_when_the_book_reopens() {
+        let mut r = Risk::new(RiskConfig {
+            reference_trade_ttl_s: 1,
+            reference_price: Some(10_000),
+            ..RiskConfig::default()
+        });
+        r.on_level(Side::Buy, 9_999, 1);
+        // The last trade has aged past the TTL while the book is one-sided.
+        r.last_trade = Some((12_151, Instant::now() - Duration::from_secs(2)));
+        assert_eq!(r.reference(), Some(10_000));
+
+        r.expire_trade_anchor();
+        r.on_level(Side::Sell, 10_001, 1);
+        assert_eq!(r.reference(), Some(10_000));
     }
 
     #[test]
