@@ -11,7 +11,7 @@ describe("story while the feed is down", () => {
   });
 
   it("says why the feed stopped even with a book already on screen", () => {
-    const shown = { ...base, ready: true, bids: [{ price: 99, qty: 4 }], asks: [{ price: 101, qty: 3 }], mid: 100, rejected: "subscription_limit" } as StoryInput;
+    const shown: StoryInput = { ...base, ready: true, bids: [{ price: 99, qty: 4, changedAt: 0, bornAt: 0 }], asks: [{ price: 101, qty: 3, changedAt: 0, bornAt: 0 }], mid: 100, rejected: "subscription_limit" };
     expect(story(shown).kicker).toBe("Feed refused: subscriber limit reached; retrying");
     expect(story({ ...shown, rejected: null }).kicker).toBe("Market report");
   });
