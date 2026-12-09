@@ -315,13 +315,10 @@ fn start_engine(config: &GatewayConfig) -> io::Result<StartedEngine> {
     );
     let last_seq = engine.last_seq();
     // A crash may have lost the last few acknowledged commands (ADR 0005),
-    // so the journal's highest id may be below ids clients have seen. Skip
-    // past every id that could have been issued.
-    let max_order_id = if report.last_seq == 0 {
-        0
-    } else {
-        report.max_order_id + journal_config.max_lost_on_crash()
-    };
+    // so the journal's highest id may be below ids clients have seen. `open`
+    // has already reserved past every id the previous run could have issued,
+    // and recorded that durably, so ids continue above it.
+    let max_order_id = report.max_order_id;
     let (sender, events, engine) = engine::spawn_engine(config.engine, engine, tap)?;
     Ok(StartedEngine {
         sender,
