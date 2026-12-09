@@ -62,6 +62,30 @@ status="$(run ok)"
 check "fullMeasurementSucceeds" test "$status" -eq 0
 check "fullMeasurementWritesSixRows" test "$(grep -c '^| fake |' "$tmp/results.md")" -eq 6
 
+# A report kept private stays private, and a symlinked report is written
+# through the link. Skipped where the file system cannot show either.
+printf 'x\n' >"$tmp/probe" && chmod 600 "$tmp/probe"
+if [[ "$(stat -c %a "$tmp/probe" 2>/dev/null)" == 600 ]]; then
+  printf '%s\n' "$previous" >"$tmp/private.md"
+  chmod 600 "$tmp/private.md"
+  PATH="$tmp/bin:$PATH" LOADTEST_BIN="$tmp/bin/ok" COMMANDS=10 OUT="$tmp/private.md" \
+    bash "$root/scripts/loadtest.sh" >"$tmp/out.log" 2>"$tmp/err.log" || true
+  check "keepsTheReportMode" test "$(stat -c %a "$tmp/private.md")" = 600
+  check "  ...and writes it" test "$(grep -c '^| fake |' "$tmp/private.md")" -eq 6
+else
+  echo "skip: file modes are not kept here"
+fi
+mkdir -p "$tmp/real"
+printf '%s\n' "$previous" >"$tmp/real/report.md"
+if ln -s "$tmp/real/report.md" "$tmp/link.md" 2>/dev/null && [[ -L "$tmp/link.md" ]]; then
+  PATH="$tmp/bin:$PATH" LOADTEST_BIN="$tmp/bin/ok" COMMANDS=10 OUT="$tmp/link.md" \
+    bash "$root/scripts/loadtest.sh" >"$tmp/out.log" 2>"$tmp/err.log" || true
+  check "keepsTheSymlink" test -L "$tmp/link.md"
+  check "  ...and writes its target" test "$(grep -c '^| fake |' "$tmp/real/report.md")" -eq 6
+else
+  echo "skip: symbolic links are not available here"
+fi
+
 if ((fails)); then
   echo "loadtest-report: $fails check(s) failed" >&2
   exit 1

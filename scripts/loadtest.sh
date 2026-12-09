@@ -130,12 +130,14 @@ fi
 
 if [[ -n "$OUT" ]]; then
   mkdir -p "$(dirname "$OUT")"
-  # Written next to the target and renamed, so a failure never leaves half a report.
-  tmp="$(mktemp "$OUT.XXXXXX")"
+  # The whole report is ready before the target is touched, so a failed run
+  # never leaves half a report.
+  tmp="$(mktemp "${TMPDIR:-/tmp}/loadtest-report.XXXXXX")"
   trap 'rm -f "$tmp"' EXIT
   report "$table" >"$tmp"
-  chmod 644 "$tmp"
-  mv -f "$tmp" "$OUT"
+  # Copying the content in keeps an existing report's mode and owner and writes
+  # through a symlink; a new file gets the usual mode from the umask.
+  cat "$tmp" >"$OUT"
   cat "$OUT"
 else
   report "$table"
