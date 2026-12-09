@@ -93,9 +93,10 @@ Client messages on `/ws` are JSON objects tagged by `"type"`:
   `0 < price <= max_price` (default 1,000,000,000); market orders must not carry
   a price. Amend: same rules for `qty` (the new **open** quantity) and for
   `price` when present (`null` keeps the price).
-- Amend semantics are the engine's: reducing quantity at the same price keeps
-  queue priority; increasing it or changing the price re-queues at the tail; a
-  crossing new price matches immediately.
+- Amend semantics are the engine's (see [Matching rules](#matching-rules)):
+  reducing quantity at the same price keeps queue priority; increasing it or
+  changing the price re-queues at the tail; a crossing new price matches
+  immediately.
 - **Cancel-on-disconnect** (default on, `cancel_on_disconnect`): when a
   WebSocket closes for any reason, all its live orders are cancelled. Each
   socket is its own owner; there is no session resume. Reports produced after
@@ -103,6 +104,64 @@ Client messages on `/ws` are JSON objects tagged by `"type"`:
 - An owner may have at most `max_open_orders` (1000) live orders, counting
   orders sent but not yet acknowledged; more are rejected with
   `too_many_orders`.
+
+### Matching rules
+
+This is the engine's written specification. Both books (`BaselineBook`,
+`DenseBook`) implement it, and the naive reference engine used by the property
+tests (`crates/engine/tests/reference/mod.rs`) is written from this section, not
+from either book. Engine reject reasons map to the `reason` values above
+(`NonPositiveQty` is `invalid_qty`, `UnknownId` is `unknown_order`, and so on).
+
+**Validation.** A command is checked in this order; the first failing rule
+rejects it with a single `Rejected` event and the book does not change:
+
+1. *Id*: a new order whose id is already live is `DuplicateId`; a cancel or
+   amend whose id is not live is `UnknownId`. Ids become free again as soon as
+   their order leaves the book (filled or cancelled).
+2. *Quantity* (the order quantity, or an amend's new open quantity): `<= 0` is
+   `NonPositiveQty`, then `> max_qty` is `QtyTooLarge`.
+3. *Price* (a limit price, or an amend's new price when one is given): `<= 0`
+   is `NonPositivePrice`, then `> max_price` is `PriceOutOfRange`. Market
+   orders and amends without a new price skip this rule.
+4. *Level headroom* (limit orders and amends only): the total of the own-side
+   level at the order's limit price, minus the order's own current size when an
+   amend keeps its price, plus the **full** new quantity must fit in an `i64`;
+   otherwise `QtyTooLarge`. The check is made up front against the full
+   quantity, never against a post-match remainder, so a command is either
+   rejected before anything happens or not at all: no partial trades are
+   followed by a reject. (An order that would trade cannot see an own-side level
+   at its limit price, since the book is never crossed, so this never refuses
+   an order that would have traded.)
+
+**Matching.** An accepted new order emits `Accepted`, then trades against the
+opposite side by price-time priority: best price first (lowest ask, highest
+bid), and within a price the earliest-queued order first. A limit order trades
+while the opposite best price is at or better than its limit; a market order
+trades at any price. Every trade prints at the **maker's** resting price with
+the incoming order as aggressor. After each price level the incoming order
+touches, one `BookDelta` reports that level's new total (`0` when it emptied).
+
+**Remainders.** A limit remainder rests at the tail of its level, followed by a
+`BookDelta` for that level. A market remainder never rests: it is cancelled
+with `Cancelled { reason: NoLiquidity }`.
+
+**Cancel.** Removes the order: `BookDelta` for its level, then `Cancelled {
+reason: UserRequested, remaining }` with the open quantity.
+
+**Amend at the same price** (no new price, or the current one). The new
+quantity is the new open quantity.
+- Lower than the open quantity: priority kept, `Amended { priority_kept: true }`
+  then a `BookDelta`.
+- Equal to the open quantity: a no-op that keeps priority and emits only
+  `Amended { priority_kept: true }`, with no `BookDelta`.
+- Higher: the order moves to the tail of its level, `Amended { priority_kept:
+  false }` then a `BookDelta`.
+
+**Amend to a new price.** `Amended { priority_kept: false }`, then the order
+leaves its old level (`BookDelta`), then it behaves like a new limit order with
+the new price and quantity and the same id: it matches as the aggressor if it
+crosses, and any remainder rests at the tail of the new level.
 
 ### Execution reports
 
