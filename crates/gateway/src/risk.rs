@@ -67,8 +67,9 @@ pub struct RiskConfig {
     /// and `price_band_bps`. With both `0` there is no band. Reject:
     /// `price_band`.
     pub price_band_ticks: i64,
-    /// Age in seconds at which the trade anchor expires on a one-sided or
-    /// empty book. Zero disables the trade anchor.
+    /// Seconds a one-sided or empty book keeps the trade anchor, counted from
+    /// the later of the trade and the moment the book stopped being two-sided.
+    /// Zero disables the trade anchor.
     pub reference_trade_ttl_s: u64,
     /// Opening and fallback anchor in ticks when no trade anchor is available.
     /// Unset by default.
@@ -234,6 +235,8 @@ pub(crate) struct Risk {
     /// Book as of the last engine event the bridge handled.
     book: L2Book,
     last_trade: Option<(i64, Instant)>,
+    /// When the book last stopped being two-sided; `None` while two-sided.
+    one_sided_since: Option<Instant>,
 }
 
 impl Risk {
@@ -243,6 +246,7 @@ impl Risk {
             accounts: HashMap::new(),
             book: L2Book::default(),
             last_trade: None,
+            one_sided_since: None,
         }
     }
 
@@ -252,10 +256,14 @@ impl Risk {
         Some(bid + (ask - bid) / 2)
     }
 
+    /// The trade anchor while it is fresh: its age runs from the later of the
+    /// trade and the moment the book stopped being two-sided.
     fn recent_trade(&self, now: Instant) -> Option<i64> {
         let (price, traded_at) = self.last_trade?;
-        (now.duration_since(traded_at) < Duration::from_secs(self.config.reference_trade_ttl_s))
-            .then_some(price)
+        let since = self.one_sided_since.map_or(traded_at, |t| t.max(traded_at));
+        (now.saturating_duration_since(since)
+            < Duration::from_secs(self.config.reference_trade_ttl_s))
+        .then_some(price)
     }
 
     fn reference(&self) -> Option<i64> {
@@ -523,7 +531,13 @@ impl Risk {
     }
 
     pub(crate) fn on_level(&mut self, side: Side, price: i64, qty: i64) {
+        let was_two_sided = self.mid().is_some();
         self.book.set(side, price, qty);
+        if self.mid().is_some() {
+            self.one_sided_since = None;
+        } else if was_two_sided {
+            self.one_sided_since = Some(Instant::now());
+        }
     }
 
     /// Only an in-band trade between distinct accounts on a two-sided book
@@ -768,6 +782,44 @@ mod tests {
     }
 
     #[test]
+    fn t7b_cancel_replace_on_a_quiet_thin_market() {
+        let mut r = Risk::new(RiskConfig {
+            reference_trade_ttl_s: 1,
+            reference_price: Some(10_000),
+            ..RiskConfig::default()
+        });
+        // One maker quote per side at the real price, far from the opening reference.
+        r.on_level(Side::Buy, 12_146, 5);
+        r.on_level(Side::Sell, 12_156, 5);
+        // The market traded there and went quiet past the TTL.
+        r.last_trade = Some((12_151, Instant::now() - Duration::from_secs(2)));
+
+        // The maker re-prices its ask by cancel + new: the book is one-sided
+        // across a command boundary.
+        r.on_level(Side::Sell, 12_156, 0);
+        r.expire_trade_anchor();
+        assert_eq!(
+            r.check_new(1, Side::Sell, (limit(12_157), StpMode::None), 5),
+            Ok(()),
+            "maker can re-ask after a cancel"
+        );
+        r.on_level(Side::Sell, 12_157, 5);
+        r.expire_trade_anchor();
+        assert_eq!(
+            r.check_new(2, Side::Buy, (limit(12_147), StpMode::None), 1),
+            Ok(()),
+            "two-sided again: honest bid at the real price"
+        );
+
+        // A book left one-sided for the TTL still loses the trade anchor.
+        r.on_level(Side::Sell, 12_157, 0);
+        r.one_sided_since = Some(Instant::now() - Duration::from_secs(2));
+        r.expire_trade_anchor();
+        assert_eq!(r.last_trade, None);
+        assert_eq!(r.reference(), Some(10_000));
+    }
+
+    #[test]
     fn trade_reference_expires_and_unqualified_trades_do_not_refresh_it() {
         let mut r = Risk::new(cfg());
         r.on_level(Side::Buy, 95, 1);
@@ -781,12 +833,21 @@ mod tests {
         r.on_trade(106, false); // Within the fallback band, but the book is one-sided.
         assert_eq!(r.last_trade, Some((105, traded_at)));
 
+        // The age runs from the moment the book stopped being two-sided.
+        let since = r.one_sided_since.unwrap();
+        assert!(since >= traded_at);
         let ttl = Duration::from_secs(r.config.reference_trade_ttl_s);
         assert_eq!(
-            r.recent_trade(traded_at + ttl - Duration::from_nanos(1)),
+            r.recent_trade(since + ttl - Duration::from_nanos(1)),
             Some(105)
         );
-        assert_eq!(r.recent_trade(traded_at + ttl), None);
+        assert_eq!(r.recent_trade(since + ttl), None);
+
+        // Two-sided again, the clock stops; one-sided again, it restarts.
+        r.on_level(Side::Buy, 95, 1);
+        assert_eq!(r.one_sided_since, None);
+        r.on_level(Side::Buy, 95, 0);
+        assert!(r.one_sided_since.unwrap() >= since);
     }
 
     #[test]
