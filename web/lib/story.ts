@@ -54,8 +54,9 @@ function refusal(code: string): string {
 }
 
 export function story(i: StoryInput): Story {
-  // A book on screen is the last one received; say why no newer one comes, whatever the headline.
-  const refused = i.state === "offline" && i.rejected ? `Feed refused: ${refusal(i.rejected)}; retrying` : null;
+  // A book on screen is the last one received; say why no newer one comes, whatever the
+  // headline, until a fresh snapshot clears the refusal (offline, then reconnecting).
+  const refused = i.state !== "live" && i.rejected ? `Feed refused: ${refusal(i.rejected)}; retrying` : null;
   const sw = i.sweep;
   const age = sw ? i.now - sw.at : Infinity;
   if (sw && age < POUR.story) {

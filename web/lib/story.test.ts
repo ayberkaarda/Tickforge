@@ -24,6 +24,8 @@ describe("story while the feed is down", () => {
     expect(s.headline).toBe("Buyer lifts 7 lots through two levels");
     expect(s.kicker).toBe("Feed refused: subscriber limit reached; retrying");
     expect(story({ ...shown, rejected: null }).kicker).toBe("Pour at " + clockFull(1_000));
+    // Reconnecting after the refusal: no fresh snapshot yet, so the reason still holds.
+    expect(story({ ...shown, state: "connecting" }).kicker).toBe("Feed refused: subscriber limit reached; retrying");
   });
 
   it("story keeps the refusal reason on an empty loaded book", () => {
@@ -32,5 +34,6 @@ describe("story while the feed is down", () => {
     expect(s.headline).toBe("The book is empty");
     expect(s.kicker).toBe("Feed refused: rate limited; retrying");
     expect(story({ ...empty, rejected: null }).kicker).toBe("Feed offline");
+    expect(story({ ...empty, state: "connecting" }).kicker).toBe("Feed refused: rate limited; retrying");
   });
 });
