@@ -38,21 +38,12 @@ pub async fn start(config: GatewayConfig) -> TestServer {
     let gw = Gateway::start(config).unwrap();
     let router = gw.router();
     let state = gw.state().clone();
-    let drain = state.clone();
     let (stop, stopped) = oneshot::channel::<()>();
-    let app = router.clone();
     let task = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
+        gw.serve(listener, async move {
             let _ = stopped.await;
-            drain.drain().await;
         })
-        .await
-        .unwrap();
-        gw.shutdown().await;
+        .await;
     });
     let token = new_token(&router).await;
     TestServer {

@@ -141,22 +141,68 @@ async fn rate_limit_rejects_without_closing() {
     })
     .await;
     let mut ws = srv.ws("/ws").await;
-    for _ in 0..6 {
+    for _ in 0..5 {
         ws.send_json(json!({"type": "ping"})).await;
     }
-    let mut pongs = 0;
-    let mut limited = 0;
-    for _ in 0..6 {
-        match ws.recv().await {
-            ServerMsg::Pong => pongs += 1,
-            ServerMsg::Error(e) if e.code == ErrorCode::RateLimited => limited += 1,
-            other => panic!("{other:?}"),
-        }
+    for _ in 0..3 {
+        assert_eq!(ws.recv().await, ServerMsg::Pong);
     }
-    assert_eq!(pongs, 3);
-    assert_eq!(limited, 3);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    expect_pong(&mut ws).await;
+    expect_error(&mut ws, ErrorCode::RateLimited).await;
+    assert_eq!(ws.recv().await, ServerMsg::Pong);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn sustained_ip_rate_overruns_close_the_socket() {
+    let srv = start(GatewayConfig {
+        ip_rate_per_sec: 1,
+        ip_rate_burst: 2,
+        ..GatewayConfig::default()
+    })
+    .await;
+    let mut ws = srv.ws("/ws").await;
+    for _ in 0..8 {
+        ws.send_json(json!({"type": "ping"})).await;
+    }
+    assert_eq!(ws.recv().await, ServerMsg::Pong);
+    expect_error(&mut ws, ErrorCode::RateLimited).await;
+    for _ in 0..3 {
+        assert_eq!(ws.recv().await, ServerMsg::Pong);
+    }
+    match ws.next_frame(common::TIMEOUT).await {
+        Some(Message::Close(Some(frame))) => assert_eq!(u16::from(frame.code), 1008),
+        other => panic!("expected policy close, got {other:?}"),
+    }
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn subscriptions_are_capped_per_ip_and_slots_are_reusable() {
+    let srv = start(GatewayConfig {
+        max_md_subscribers: 3,
+        max_md_subscribers_per_ip: 1,
+        ..GatewayConfig::default()
+    })
+    .await;
+    let mut a = srv.ws("/ws").await;
+    let mut b = srv.ws("/ws").await;
+    a.subscribe(None).await;
+    a.subscribe(Some(20)).await;
+    b.send_json(json!({"type": "subscribe"})).await;
+    expect_error(&mut b, ErrorCode::SubscriptionLimit).await;
+
+    a.send_json(json!({"type": "unsubscribe"})).await;
+    assert_eq!(a.recv().await, ServerMsg::Unsubscribed);
+    b.subscribe(None).await;
+    drop(b);
+    tokio::time::timeout(common::TIMEOUT, async {
+        while srv.rest("GET", "/stats", None).await.1["md_subscribers"] != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("disconnect did not release the subscription slot");
+    a.subscribe(None).await;
     srv.stop().await;
 }
 
