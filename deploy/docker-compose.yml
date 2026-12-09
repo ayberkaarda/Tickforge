@@ -10,6 +10,7 @@ services:
     environment:
       TICKFORGE_PORT: "8080"
       TICKFORGE_BIND: "0.0.0.0"
+      TICKFORGE_RISK_REFERENCE_PRICE: "${TICKFORGE_BOTS_START_PRICE:-10000}"
       RUST_LOG: info
       # OTLP/HTTP export of traces and metrics. The collector only runs with
       # the `observability` profile; without it, export fails quietly and
@@ -75,6 +76,7 @@ services:
       TICKFORGE_BOTS_WHALE: "1"
       TICKFORGE_BOTS_TARGET_OPS: "500"
       TICKFORGE_BOTS_SEED: "42"
+      TICKFORGE_BOTS_START_PRICE: "${TICKFORGE_BOTS_START_PRICE:-10000}"
       RUST_LOG: info
     depends_on:
       gateway:

@@ -70,6 +70,9 @@ pub struct RiskConfig {
     /// How long in seconds an eligible trade can anchor the band without a
     /// two-sided book. Zero disables the trade fallback.
     pub reference_trade_ttl_s: u64,
+    /// Opening and fallback reference in ticks when neither a two-sided
+    /// mid nor a fresh eligible trade is available. Unset by default.
+    pub reference_price: Option<i64>,
     /// Largest long or short exposure of an account in lots (position plus
     /// open orders on the side that would grow it). Reject: `position_limit`.
     pub max_position: i64,
@@ -85,6 +88,7 @@ impl Default for RiskConfig {
             price_band_bps: 500,
             price_band_ticks: 50,
             reference_trade_ttl_s: DEFAULT_REFERENCE_TRADE_TTL_S,
+            reference_price: None,
             max_position: 100_000,
         }
     }
@@ -100,12 +104,13 @@ impl RiskConfig {
             price_band_bps: 0,
             price_band_ticks: 0,
             reference_trade_ttl_s: DEFAULT_REFERENCE_TRADE_TTL_S,
+            reference_price: None,
             max_position: 0,
         }
     }
 
-    /// Rejects a band that could round to zero width: when either band
-    /// setting is non-zero, `price_band_ticks` must be at least 1.
+    /// Checks that risk limits are non-negative, an enabled band has a tick
+    /// floor of at least 1, and any configured reference price is positive.
     ///
     /// # Errors
     /// A description of the invalid setting.
@@ -116,6 +121,9 @@ impl RiskConfig {
                 "price_band_ticks must be >= 1 when the price band is enabled (got bps {} ticks {}); set both to 0 to disable the band",
                 self.price_band_bps, self.price_band_ticks
             ));
+        }
+        if let Some(price) = self.reference_price.filter(|&price| price <= 0) {
+            return Err(format!("reference_price must be > 0 (got {price})"));
         }
         for (name, v) in [
             ("max_order_size", self.max_order_size),
@@ -257,9 +265,12 @@ impl Risk {
             .then_some(price)
     }
 
-    /// The mid (rounded down) of a two-sided book, else a fresh eligible trade.
+    /// The two-sided mid (rounded down), else a fresh eligible trade, else
+    /// the configured opening price.
     fn reference(&self) -> Option<i64> {
-        self.mid().or_else(|| self.recent_trade(Instant::now()))
+        self.mid()
+            .or_else(|| self.recent_trade(Instant::now()))
+            .or(self.config.reference_price)
     }
 
     /// Estimated sweep of a market order of `qty` on `side`: (cost in ticks x
@@ -328,6 +339,8 @@ impl Risk {
         }
         let notional = match kind {
             OrderKind::Limit { price } => {
+                // Check against the pre-order reference, including for the
+                // first quote on either side of the book.
                 if self.outside_band(self.reference(), price.0) {
                     return Err(Reason::PriceBand);
                 }
@@ -611,6 +624,47 @@ mod tests {
     }
 
     #[test]
+    fn only_accepted_quotes_can_seed_a_trade_reference() {
+        for configured in [false, true] {
+            let mut c = crate::GatewayConfig::default();
+            c.apply_risk_env(|key| {
+                (configured && key == "TICKFORGE_RISK_REFERENCE_PRICE").then(|| "10000".to_owned())
+            });
+            let mut r = Risk::new(c.risk);
+            let (bid, ask, probe, expected) = if configured {
+                assert_eq!(
+                    r.check_new(1, Side::Sell, (limit(1_000_001), StpMode::None), 1),
+                    Err(Reason::PriceBand)
+                );
+                // The eligible trade's band reaches 11,000, past the opening band.
+                (10_000, 10_500, 11_000, Ok(()))
+            } else {
+                (999_999, 1_000_001, 10_000, Err(Reason::PriceBand))
+            };
+            for (side, price) in [(Side::Sell, ask), (Side::Buy, bid)] {
+                assert_eq!(
+                    r.check_new(1, side, (limit(price), StpMode::None), 1),
+                    Ok(())
+                );
+                r.on_level(side, price, 1);
+            }
+            assert_eq!(
+                r.check_new(2, Side::Buy, (OrderKind::Market, StpMode::None), 1),
+                Ok(())
+            );
+            r.on_trade(ask, false);
+            assert_eq!(r.reference(), Some(bid + (ask - bid) / 2));
+            r.on_level(Side::Sell, ask, 0);
+            r.on_level(Side::Buy, bid, 0);
+            assert_eq!(r.reference(), Some(ask));
+            assert_eq!(
+                r.check_new(3, Side::Buy, (limit(probe), StpMode::None), 1),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn trade_reference_expires_and_unqualified_trades_do_not_refresh_it() {
         let mut r = Risk::new(cfg());
         r.on_level(Side::Buy, 95, 1);
@@ -733,6 +787,12 @@ mod tests {
         assert_eq!(
             r.check_new(1, Side::Sell, (OrderKind::Market, StpMode::None), 99),
             Ok(())
+        );
+        // The opening reference takes precedence over a one-sided touch.
+        r.config.reference_price = Some(90);
+        assert_eq!(
+            r.check_new(1, Side::Buy, (OrderKind::Market, StpMode::None), 1),
+            Err(Reason::PriceBand)
         );
         // Notional of a sweep: 5*100 + 5*105 = 1025 for 10 lots.
         let tight = RiskConfig {
