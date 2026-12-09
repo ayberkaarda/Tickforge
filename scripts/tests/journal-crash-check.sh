@@ -6,6 +6,8 @@
 #
 #   bash scripts/tests/journal-crash-check.sh
 set -euo pipefail
+# The defaults are under test: nothing the caller set may leak in.
+unset CRASH_LOSS_BOUND GATEWAY_URL
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 tmp="$(mktemp -d)"
@@ -28,9 +30,17 @@ esac
 exit 0
 FAKE
 # /stats reports the journal at FAKE_WRITTEN; /book is at FAKE_AFTER once the
-# gateway was killed and restarted.
+# gateway was killed and restarted, after failing FAKE_BOOK_FAILS times.
 cat >"$tmp/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
+if [[ "${*: -1}" == */book* && -e "$FAKE_DIR/killed" ]]; then
+  n="$(cat "$FAKE_DIR/book-calls" 2>/dev/null || echo 0)"
+  echo $((n + 1)) >"$FAKE_DIR/book-calls"
+  if ((n < ${FAKE_BOOK_FAILS:-0})); then
+    echo "curl: (7) Failed to connect" >&2
+    exit 7
+  fi
+fi
 case "${*: -1}" in
   */stats) echo "{\"commands_total\":9,\"engine_seq\":$FAKE_WRITTEN${FAKE_NO_JOURNAL:+0},\"journal_written_seq\":$FAKE_WRITTEN}" | sed "${FAKE_NO_JOURNAL:+s/,\"journal_written_seq\":[0-9]*//}" ;;
   *) echo "{\"seq\":1,\"engine_seq\":$FAKE_AFTER,\"bids\":[],\"asks\":[]}" ;;
@@ -45,7 +55,7 @@ fails=0
 # engine sequence after it. Prints the exit status.
 scenario() {
   local written="$1" recovered="$2" after="$3" status=0
-  rm -f "$tmp/killed"
+  rm -f "$tmp/killed" "$tmp/book-calls"
   PATH="$tmp/bin:$PATH" FAKE_DIR="$tmp" FAKE_WRITTEN="$written" FAKE_RECOVERED="$recovered" \
     FAKE_AFTER="$after" FAKE_OLD="${FAKE_OLD:-999999}" \
     bash "$root/scripts/journal-crash.sh" >"$tmp/out.log" 2>&1 || status=$?
@@ -75,6 +85,10 @@ check "rejectsNoJournalProgressBeforeTheCrash" test "$(scenario 0 40 41)" -ne 0
 check "rejectsGatewayWithoutJournalProgress" test "$(FAKE_NO_JOURNAL=1 scenario 100 100 101)" -ne 0
 check "ignoresRecoveryLineFromAnEarlierStart" test "$(FAKE_OLD=100 scenario 100 '' 101)" -ne 0
 check "rejectsEngineThatDoesNotMoveOn" test "$(scenario 100 100 100)" -ne 0
+check "retriesAfterATransientBookFailure" test "$(FAKE_BOOK_FAILS=2 scenario 100 100 101)" -eq 0
+check "rejectsNonIntegerWrittenSeq" test "$(scenario 1e5 1 2)" -ne 0
+check "rejectsLeadingZeroRecoveredSeq" test "$(scenario 100 0100 101)" -ne 0
+check "rejectsNonIntegerEngineSeq" test "$(scenario 100 100 1e9)" -ne 0
 for bad in '1+1' '-5' 'x' '' '99999999999999999999' 'a[$(touch "$FAKE_DIR/pwned")]'; do
   check "rejectsLossBound '$bad' before the kill" test "$(CRASH_LOSS_BOUND="$bad" scenario 100 100 101)" -ne 0
   check "  ...and did not kill the gateway" not_killed

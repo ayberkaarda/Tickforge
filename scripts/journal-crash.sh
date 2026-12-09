@@ -24,23 +24,30 @@ if [[ ! "$CRASH_LOSS_BOUND" =~ ^[0-9]{1,15}$ ]]; then
 fi
 loss_bound=$((10#$CRASH_LOSS_BOUND))
 
-# A numeric field of a JSON body on stdin, empty if absent.
+# A field of a JSON body on stdin that is a plain non-negative integer (no
+# sign, exponent, fraction or leading zero), empty otherwise or if absent.
 field() {
-  grep -o "\"$1\":[0-9]*" | head -n 1 | cut -d: -f2 || true
+  local v
+  v="$(grep -o "\"$1\":[^,}]*" | head -n 1 | cut -d: -f2- | tr -d '[:space:]' || true)"
+  if [[ "$v" =~ ^(0|[1-9][0-9]{0,17})$ ]]; then echo "$v"; fi
+}
+
+# GET a gateway URL; prints nothing if it fails, so callers can retry.
+get() {
+  curl -fsS "$GATEWAY_URL$1" 2>/dev/null || true
 }
 
 # Let the bots trade for a moment so the journal has something in it.
 sleep 5
-written="$(curl -fsS "$GATEWAY_URL/stats" | field journal_written_seq)"
+written="$(get /stats | field journal_written_seq)"
 if [[ -z "$written" ]]; then
-  echo "FAIL: /stats reports no journal_written_seq; is the journal on?" >&2
+  echo "FAIL: /stats reports no integer journal_written_seq; is the journal on?" >&2
   exit 1
 fi
-if [[ ! "$written" =~ ^[0-9]{1,18}$ || "$written" -eq 0 ]]; then
-  echo "FAIL: the journal had written nothing before the crash (journal_written_seq '$written')" >&2
+if ((written == 0)); then
+  echo "FAIL: the journal had written nothing before the crash" >&2
   exit 1
 fi
-written=$((10#$written))
 echo "ok: journal written up to command $written before the crash"
 
 # Only log lines from this restart count, not an earlier start's recovery.
@@ -55,11 +62,10 @@ if [[ -z "$line" ]]; then
   exit 1
 fi
 last_seq="$(field last_seq <<<"$line")"
-if [[ ! "$last_seq" =~ ^[0-9]{1,18}$ || "$last_seq" -eq 0 ]]; then
+if [[ -z "$last_seq" ]] || ((last_seq == 0)); then
   echo "FAIL: recovery found no journaled commands: $line" >&2
   exit 1
 fi
-last_seq=$((10#$last_seq))
 floor=$((written - loss_bound))
 if ((last_seq < floor)); then
   echo "FAIL: recovered only to command $last_seq; the journal had written $written before the crash (allowed loss $loss_bound)" >&2
@@ -71,8 +77,9 @@ echo "    $line"
 # The recovered engine continues the sequence: new market data carries
 # engine sequence numbers above the recovered one.
 for _ in $(seq 1 90); do
-  seq_now="$(curl -fsS "$GATEWAY_URL/book?depth=1" | field engine_seq)"
-  if [[ "$seq_now" =~ ^[0-9]{1,18}$ ]] && ((10#$seq_now > last_seq)); then
+  # A failed read (the gateway still starting) is just another try.
+  seq_now="$(get "/book?depth=1" | field engine_seq)"
+  if [[ -n "$seq_now" ]] && ((seq_now > last_seq)); then
     echo "ok: engine sequence continues ($seq_now > $last_seq)"
     exit 0
   fi
