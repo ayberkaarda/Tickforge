@@ -17,6 +17,7 @@ pub mod limits;
 pub mod md;
 pub mod protocol;
 pub mod risk;
+mod server;
 pub mod sessions;
 pub mod stats;
 pub mod telemetry;
@@ -24,15 +25,14 @@ pub mod ws;
 
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{
-    DefaultBodyLimit, Path, Query, Request as HttpRequest, State, WebSocketUpgrade,
+    DefaultBodyLimit, FromRequest, Path, Query, Request as HttpRequest, State, WebSocketUpgrade,
 };
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -46,9 +46,9 @@ use tokio_util::sync::CancellationToken;
 use crate::accounts::{AccountLease, Accounts};
 use crate::bridge::{BridgeMsg, Owner, Submission};
 pub use crate::config::GatewayConfig;
-use crate::config::Request;
+use crate::config::{origin_matches_host, Request};
 pub use crate::limits::ClientIp;
-use crate::limits::IpLimits;
+use crate::limits::{IpLimits, RateLimiter};
 use crate::md::MarketData;
 use crate::protocol::{
     AccountResponse, AmendBody, AmendReq, ErrorCode, ErrorMsg, ExecReport, LatencyLab, NewOrderMsg,
@@ -68,6 +68,7 @@ pub struct AppState {
     md: Arc<MarketData>,
     stats: Arc<Stats>,
     ip_limits: Arc<IpLimits>,
+    origin_reject_logs: Arc<Mutex<RateLimiter>>,
     rest_sessions: Arc<RestSessions>,
     accounts: Arc<Accounts>,
     /// Set when shutdown starts: no new sockets.
@@ -179,11 +180,8 @@ impl Gateway {
         let stats = Arc::new(Stats::new());
         let (bridge_tx, bridge) = bridge::start(&config, md.clone(), stats.clone())?;
         let state = AppState {
-            ip_limits: Arc::new(IpLimits::new(
-                config.ip_rate_per_sec,
-                config.ip_rate_burst,
-                config.max_connections_per_ip,
-            )),
+            ip_limits: Arc::new(IpLimits::new(&config)),
+            origin_reject_logs: Arc::new(Mutex::new(RateLimiter::new(1, 5))),
             rest_sessions: Arc::new(RestSessions::new(
                 config.rest_session_idle,
                 config.max_rest_sessions,
@@ -220,11 +218,22 @@ impl Gateway {
         })
     }
 
-    /// The HTTP/WebSocket routes. Serve them with
-    /// `into_make_service_with_connect_info::<SocketAddr>()` so per-IP limits
-    /// see the peer address.
+    /// The HTTP/WebSocket routes. Use [`Self::serve`] for TCP admission and
+    /// the HTTP header deadline. When embedding the router in another server,
+    /// supply `ConnectInfo<SocketAddr>` so the routes can see the peer address.
     pub fn router(&self) -> Router {
         router(self.state.clone())
+    }
+
+    /// Serve a bound listener with the gateway's TCP and HTTP limits.
+    /// Drains the gateway before returning after `signal` resolves.
+    pub async fn serve(
+        self,
+        listener: tokio::net::TcpListener,
+        signal: impl Future<Output = ()> + Send,
+    ) {
+        server::serve(listener, self.router(), &self.state, signal).await;
+        tracing::info!("gateway stopped");
     }
 
     /// Shared state (for tests and embedding).
@@ -278,7 +287,7 @@ async fn reap(state: AppState) {
 /// Serves `listener` until `signal` resolves, then shuts down gracefully.
 ///
 /// # Errors
-/// If the gateway cannot start or the server fails.
+/// If the gateway cannot start.
 pub async fn serve<F>(
     listener: tokio::net::TcpListener,
     config: GatewayConfig,
@@ -287,21 +296,8 @@ pub async fn serve<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let gateway = Gateway::start(config)?;
-    let state = gateway.state().clone();
-    let result = axum::serve(
-        listener,
-        gateway
-            .router()
-            .into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        signal.await;
-        state.drain().await;
-    })
-    .await;
-    gateway.shutdown().await;
-    result
+    Gateway::start(config)?.serve(listener, signal).await;
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -316,23 +312,68 @@ async fn health() -> Json<Health> {
 /// Builds the router over existing state.
 pub fn router(state: AppState) -> Router {
     let body_limit = state.config.max_message_bytes;
-    let limited = Router::new()
+    let rate_limit = middleware::from_fn_with_state(state.clone(), ip_rate_limit);
+    let protected = Router::new()
         .route("/accounts", post(create_account))
         .route("/session", post(create_session).delete(end_session))
         .route("/orders", post(post_order))
         .route("/orders/{id}", delete(delete_order).patch(patch_order))
+        .route("/ws", get(ws_json))
+        .route("/ws/bin", get(ws_binary))
+        .route_layer(rate_limit.clone())
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_origin,
+        ));
+    let limited = Router::new()
         .route("/book", get(get_book))
         .route("/stats", get(get_stats))
         .route("/latency", get(get_latency))
-        .route("/ws", get(ws_json))
-        .route("/ws/bin", get(ws_binary))
-        .route_layer(middleware::from_fn_with_state(state.clone(), ip_rate_limit))
+        .route_layer(rate_limit)
+        .merge(protected)
         .route_layer(middleware::from_fn(http_span));
     Router::new()
         .route("/health", get(health))
         .merge(limited)
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
+}
+
+async fn enforce_origin(State(state): State<AppState>, req: HttpRequest, next: Next) -> Response {
+    let mut origins = req.headers().get_all(header::ORIGIN).into_iter();
+    if let Some(origin) = origins.next() {
+        let allowed = origins.next().is_none()
+            && origin.to_str().is_ok_and(|origin| {
+                ((origin.starts_with("http://") || origin.starts_with("https://"))
+                    && state
+                        .config
+                        .allowed_origins
+                        .iter()
+                        .any(|allowed| allowed == origin))
+                    || (matches!(req.uri().path(), "/ws" | "/ws/bin")
+                        && websocket_origin_matches_host(origin, req.headers()))
+            });
+        if !allowed {
+            if tracing::enabled!(tracing::Level::INFO)
+                && state
+                    .origin_reject_logs
+                    .try_lock()
+                    .is_ok_and(|mut bucket| bucket.allow())
+            {
+                tracing::info!(?origin, "rejected browser origin");
+            }
+            return (StatusCode::FORBIDDEN, "origin is not allowed").into_response();
+        }
+    }
+    next.run(req).await
+}
+
+fn websocket_origin_matches_host(origin: &str, headers: &HeaderMap) -> bool {
+    let mut hosts = headers.get_all(header::HOST).into_iter();
+    let Some(host) = hosts.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    hosts.next().is_none() && origin_matches_host(origin, host)
 }
 
 /// A trace span per HTTP request (route template, not the raw path).
@@ -456,10 +497,34 @@ async fn create_account(State(state): State<AppState>, ClientIp(ip): ClientIp) -
     }
 }
 
+/// Applies the existing byte limit and a deadline to REST body extraction.
+struct RequestBody(Bytes);
+
+impl FromRequest<AppState> for RequestBody {
+    type Rejection = Response;
+
+    async fn from_request(req: HttpRequest, state: &AppState) -> Result<Self, Self::Rejection> {
+        match tokio::time::timeout(
+            state.config.http_body_timeout,
+            Bytes::from_request(req, state),
+        )
+        .await
+        {
+            Ok(body) => body.map(Self).map_err(IntoResponse::into_response),
+            Err(_) => Err((
+                StatusCode::REQUEST_TIMEOUT,
+                [(header::CONNECTION, "close")],
+                "request body read timed out",
+            )
+                .into_response()),
+        }
+    }
+}
+
 async fn create_session(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
-    body: Bytes,
+    RequestBody(body): RequestBody,
 ) -> Response {
     if state.stopping.is_cancelled() {
         return shutting_down();
@@ -592,7 +657,11 @@ fn parse_json<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Respons
         .map_err(|e| error_response(StatusCode::BAD_REQUEST, ErrorCode::Malformed, e.to_string()))
 }
 
-async fn post_order(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn post_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RequestBody(body): RequestBody,
+) -> Response {
     let owner = match authenticate(&state, &headers) {
         Ok(o) => o,
         Err(resp) => return resp,
@@ -623,7 +692,7 @@ async fn patch_order(
     State(state): State<AppState>,
     Path(order_id): Path<u64>,
     headers: HeaderMap,
-    body: Bytes,
+    RequestBody(body): RequestBody,
 ) -> Response {
     let owner = match authenticate(&state, &headers) {
         Ok(o) => o,
@@ -810,7 +879,12 @@ mod tests {
         state.owners.store(u64::from(u32::MAX), Ordering::Relaxed);
         let named = create_account(State(state.clone()), ClientIp(ip)).await;
         assert_eq!(named.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let session = create_session(State(state.clone()), ClientIp(ip), Bytes::new()).await;
+        let session = create_session(
+            State(state.clone()),
+            ClientIp(ip),
+            RequestBody(Bytes::new()),
+        )
+        .await;
         assert_eq!(session.status(), StatusCode::SERVICE_UNAVAILABLE);
         gateway.shutdown().await;
     }

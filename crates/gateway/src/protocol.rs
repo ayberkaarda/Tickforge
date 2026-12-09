@@ -355,7 +355,7 @@ pub enum ErrorCode {
     /// Message larger than the gateway's application limit.
     TooLarge,
     RateLimited,
-    /// The gateway-wide market-data subscriber cap is reached.
+    /// The gateway-wide or per-IP market-data subscriber cap is reached.
     SubscriptionLimit,
     /// The gateway-wide or per-IP WebSocket connection cap is reached.
     ConnectionLimit,
@@ -369,7 +369,7 @@ pub enum ErrorCode {
     AccountLimit,
 }
 
-/// An error about a client message; the connection stays open.
+/// An error about a client message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorMsg {
     pub code: ErrorCode,

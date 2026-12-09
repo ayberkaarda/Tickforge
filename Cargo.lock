@@ -645,6 +645,8 @@ dependencies = [
  "getrandom 0.3.4",
  "hdrhistogram",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",

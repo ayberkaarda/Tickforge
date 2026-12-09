@@ -209,9 +209,9 @@ async fn fragmented_message_beyond_the_hard_limit_closes_only_that_socket() {
         other => panic!("{other:?}"),
     }
 
-    // Fragments summing past the hard limit close the socket.
-    let chunk = vec![b'b'; 256 * 1024];
-    let n = hard / chunk.len() + 2;
+    // Each frame is below the hard limit, but their combined message exceeds it.
+    let chunk = vec![b'b'; 1024];
+    let n = hard / chunk.len() + 1;
     let mut sent_all = true;
     for i in 0..n {
         let op = if i == 0 {

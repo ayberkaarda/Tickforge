@@ -1,7 +1,10 @@
 //! Gateway settings and request validation.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
+use axum::http::uri::Authority;
+use axum::http::Uri;
 use engine::journal::JournalConfig;
 use engine::{EngineConfig, OrderKind, Price, Qty};
 
@@ -39,22 +42,45 @@ pub struct GatewayConfig {
     pub max_connections: usize,
     /// Most concurrent WebSocket connections from one IP address.
     pub max_connections_per_ip: usize,
+    /// Most open TCP connections across all IPs, including upgraded sockets.
+    pub max_tcp_connections: usize,
+    /// Most open TCP connections from one IP, including upgraded sockets.
+    pub max_tcp_connections_per_ip: usize,
+    /// Longest time to receive a complete HTTP/1 request header.
+    pub http_header_timeout: Duration,
+    /// Longest time to read the full body of a REST request that uses one.
+    pub http_body_timeout: Duration,
+    /// Exact browser origins allowed on WebSocket and state-changing REST routes.
+    /// WebSocket upgrades also allow origins that match a non-loopback IP literal
+    /// in the Host header.
+    pub allowed_origins: Vec<String>,
     /// Most concurrent market-data subscriptions (one per socket).
     pub max_md_subscribers: usize,
+    /// Most concurrent market-data subscriptions from one IP address.
+    pub max_md_subscribers_per_ip: usize,
     /// Application limit on one client message (WS text/binary or REST body).
     /// Larger messages get an error reply; the connection stays open.
     pub max_message_bytes: usize,
-    /// Protocol limit on one WebSocket message. Larger ones close the socket.
+    /// Protocol limit on an inbound WebSocket frame or reassembled message.
+    /// Larger frames or messages close the socket.
     pub ws_hard_limit_bytes: usize,
-    /// Sustained messages per second per connection.
+    /// Sustained WebSocket messages, including Ping and Pong, per second per connection.
     pub rate_per_sec: u32,
     /// Burst size of the per-connection token bucket.
     pub rate_burst: u32,
-    /// Sustained requests per second per client IP, shared by every WebSocket
-    /// message and REST request from that address.
+    /// Sustained requests per second per client IP, shared by WebSocket
+    /// messages (including Ping and Pong) and rate-limited HTTP routes.
     pub ip_rate_per_sec: u32,
     /// Burst size of the per-IP token bucket.
     pub ip_rate_burst: u32,
+    /// Sustained WebSocket payload bytes per second per connection.
+    pub ws_bytes_per_sec: u32,
+    /// Byte burst per WebSocket connection.
+    pub ws_byte_burst: u32,
+    /// Sustained WebSocket payload bytes per second across sockets from one IP.
+    pub ip_ws_bytes_per_sec: u32,
+    /// WebSocket byte burst shared by sockets from one IP.
+    pub ip_ws_byte_burst: u32,
     /// Snapshots (subscribe or `snapshot` request) per second per connection.
     /// Requests beyond it are coalesced and served when the bucket refills.
     pub snapshot_rate_per_sec: u32,
@@ -122,13 +148,26 @@ impl Default for GatewayConfig {
             md_buffer: 1 << 16,
             max_connections: 1024,
             max_connections_per_ip: 64,
-            max_md_subscribers: 256,
+            max_tcp_connections: 4096,
+            max_tcp_connections_per_ip: 128,
+            http_header_timeout: Duration::from_secs(5),
+            http_body_timeout: Duration::from_secs(5),
+            allowed_origins: LOCAL_TERMINAL_HOSTS
+                .into_iter()
+                .map(|host| format_origin("http", host, Some(DEFAULT_WEB_PORT)))
+                .collect(),
+            max_md_subscribers: 1024,
+            max_md_subscribers_per_ip: 32,
             max_message_bytes: 4096,
-            ws_hard_limit_bytes: 1 << 20,
+            ws_hard_limit_bytes: 16 << 10,
             rate_per_sec: 5_000,
             rate_burst: 10_000,
             ip_rate_per_sec: 20_000,
             ip_rate_burst: 40_000,
+            ws_bytes_per_sec: 1 << 20,
+            ws_byte_burst: 2 << 20,
+            ip_ws_bytes_per_sec: 4 << 20,
+            ip_ws_byte_burst: 8 << 20,
             snapshot_rate_per_sec: 10,
             snapshot_burst: 20,
             snapshot_max_depth: 1000,
@@ -198,7 +237,166 @@ fn parse_stp(v: &str) -> Option<StpMode> {
     })
 }
 
+const DEFAULT_WEB_PORT: u16 = 3000;
+const LOCAL_TERMINAL_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
+
+fn format_origin(scheme: &str, host: &str, port: Option<u16>) -> String {
+    match (scheme, port) {
+        ("http", Some(80)) | ("https", Some(443)) | (_, None) => format!("{scheme}://{host}"),
+        (_, Some(port)) => format!("{scheme}://{host}:{port}"),
+    }
+}
+
+fn authority_host(authority: &Authority) -> Option<&str> {
+    if authority.as_str().contains('@') {
+        return None;
+    }
+    let host = authority.host();
+    let valid = !host.is_empty()
+        && !host.contains('*')
+        && (authority.as_str() == host || authority.port_u16().is_some());
+    valid.then_some(host)
+}
+
+fn origin_host(uri: &Uri) -> Option<(String, Option<u16>)> {
+    let authority = uri.authority()?;
+    Some((
+        authority_host(authority)?.to_ascii_lowercase(),
+        authority.port_u16(),
+    ))
+}
+
+fn ip_literal(host: &str) -> Option<IpAddr> {
+    match host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(ip) => ip.parse::<Ipv6Addr>().ok().map(IpAddr::V6),
+        None => host.parse::<Ipv4Addr>().ok().map(IpAddr::V4),
+    }
+}
+
+/// A serialized HTTP(S) origin matching the request's non-loopback IP literal.
+/// Loopback origins are checked against the exact allow-list, including port.
+pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let Some(origin) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if origin.contains(['/', '?', '#']) || host.contains(['/', '?', '#']) {
+        return false;
+    }
+    let (Ok(origin), Ok(host)) = (origin.parse::<Authority>(), host.parse::<Authority>()) else {
+        return false;
+    };
+    match (authority_host(&origin), authority_host(&host)) {
+        (Some(origin), Some(host)) => {
+            origin.eq_ignore_ascii_case(host)
+                && ip_literal(host).is_some_and(|ip| !ip.to_canonical().is_loopback())
+        }
+        _ => false,
+    }
+}
+
 impl GatewayConfig {
+    /// Overrides the global TCP cap, market-data caps and WebSocket byte budgets.
+    /// Empty values keep the current settings. Other invalid values are logged.
+    pub fn apply_transport_env(&mut self, get: impl Fn(&str) -> Option<String>) {
+        fn set<T: std::str::FromStr>(
+            get: &impl Fn(&str) -> Option<String>,
+            key: &str,
+            into: &mut T,
+        ) {
+            let Some(raw) = get(key) else { return };
+            match raw.trim() {
+                "" => {}
+                value => match value.parse() {
+                    Ok(n) => *into = n,
+                    Err(_) => tracing::warn!(key, value, "invalid value, keeping the default"),
+                },
+            }
+        }
+        set(
+            &get,
+            "TICKFORGE_MAX_TCP_CONNECTIONS",
+            &mut self.max_tcp_connections,
+        );
+        set(
+            &get,
+            "TICKFORGE_MAX_MD_SUBSCRIBERS",
+            &mut self.max_md_subscribers,
+        );
+        set(
+            &get,
+            "TICKFORGE_MAX_MD_SUBSCRIBERS_PER_IP",
+            &mut self.max_md_subscribers_per_ip,
+        );
+        set(
+            &get,
+            "TICKFORGE_WS_BYTES_PER_SEC",
+            &mut self.ws_bytes_per_sec,
+        );
+        set(&get, "TICKFORGE_WS_BYTE_BURST", &mut self.ws_byte_burst);
+        set(
+            &get,
+            "TICKFORGE_IP_WS_BYTES_PER_SEC",
+            &mut self.ip_ws_bytes_per_sec,
+        );
+        set(
+            &get,
+            "TICKFORGE_IP_WS_BYTE_BURST",
+            &mut self.ip_ws_byte_burst,
+        );
+    }
+
+    /// Adds browser origins from `TICKFORGE_ALLOWED_ORIGINS` (comma-separated
+    /// HTTP(S) origins) and an IP literal or localhost in `TICKFORGE_PUBLIC_WS`.
+    /// A configured `TICKFORGE_WEB_PORT` or concrete `TICKFORGE_PUBLISH_IP`
+    /// also adds the corresponding terminal origins.
+    pub fn apply_origin_env(&mut self, get: impl Fn(&str) -> Option<String>) {
+        let mut add = |origin| {
+            if !self.allowed_origins.contains(&origin) {
+                self.allowed_origins.push(origin);
+            }
+        };
+        let web_port = get("TICKFORGE_WEB_PORT")
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p != 0)
+            .unwrap_or(DEFAULT_WEB_PORT);
+        for host in LOCAL_TERMINAL_HOSTS {
+            add(format_origin("http", host, Some(web_port)));
+        }
+        if let Some(ip) = get("TICKFORGE_PUBLISH_IP")
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            .filter(|ip| !ip.is_unspecified())
+        {
+            let host = match ip {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            };
+            add(format_origin("http", &host, Some(web_port)));
+        }
+        if let Some(uri) = get("TICKFORGE_PUBLIC_WS").and_then(|s| s.trim().parse::<Uri>().ok()) {
+            let terminal = origin_host(&uri)
+                .filter(|(host, _)| host == "localhost" || ip_literal(host).is_some());
+            if let (Some(scheme @ ("ws" | "wss")), Some((host, port))) =
+                (uri.scheme_str(), terminal)
+            {
+                let scheme = if scheme == "ws" { "http" } else { "https" };
+                add(format_origin(scheme, &host, port));
+                add(format_origin(scheme, &host, Some(web_port)));
+            }
+        }
+        if let Some(raw) = get("TICKFORGE_ALLOWED_ORIGINS") {
+            for value in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(origin) = explicit_origin(value) {
+                    add(origin);
+                } else {
+                    tracing::warn!("invalid origin in TICKFORGE_ALLOWED_ORIGINS");
+                }
+            }
+        }
+    }
+
     /// Overrides the risk limits, the default STP mode and the account
     /// settings from `get` (the
     /// process environment in the binary): see [`RISK_ENV`]. Numbers are
@@ -301,10 +499,52 @@ impl GatewayConfig {
     }
 }
 
+fn explicit_origin(value: &str) -> Option<String> {
+    let uri = value.parse::<Uri>().ok()?;
+    let scheme @ ("http" | "https") = uri.scheme_str()? else {
+        return None;
+    };
+    if uri.path() != "/" || uri.query().is_some() || value.contains('#') {
+        return None;
+    }
+    let (host, port) = origin_host(&uri)?;
+    Some(format_origin(scheme, &host, port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use engine::Side;
+
+    #[test]
+    fn origin_env_adds_exact_origins_for_the_configured_web_port() {
+        let mut c = GatewayConfig::default();
+        c.apply_origin_env(|k| {
+            Some(
+                match k {
+                    "TICKFORGE_WEB_PORT" => "3100",
+                    "TICKFORGE_PUBLISH_IP" => "192.0.2.10",
+                    "TICKFORGE_PUBLIC_WS" => "wss://192.0.2.11:443/ws?x=1",
+                    "TICKFORGE_ALLOWED_ORIGINS" => {
+                        "https://terminal.example.test/, *, null, https://bad.example.test/path"
+                    }
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        });
+        for allowed in [
+            "http://localhost:3000",
+            "http://localhost:3100",
+            "http://192.0.2.10:3100",
+            "https://192.0.2.11",
+            "https://192.0.2.11:3100",
+            "https://terminal.example.test",
+        ] {
+            assert!(c.allowed_origins.iter().any(|origin| origin == allowed));
+        }
+        assert_eq!(c.allowed_origins.len(), 10);
+    }
 
     fn new(order_type: OrderType, price: Option<i64>, qty: i64) -> NewOrderReq {
         NewOrderReq {

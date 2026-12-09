@@ -130,6 +130,14 @@ docker compose -f deploy/docker-compose.yml --profile demo --profile observabili
 
 Portlar `127.0.0.1` üzerinde yayımlanır; `TICKFORGE_PUBLISH_IP` onları dışarı açar, ancak kimlik doğrulaması olmayan OTLP alıcısı yalnızca `TICKFORGE_OTLP_PUBLISH_IP` ile taşınır. Terminalin tarayıcı WebSocket bağlantıları `TICKFORGE_GATEWAY_PORT` değerini izler. Botların yayımlanan portu yoktur. Metrikler, izler, günlükler ve ayarları [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) dosyasında anlatılır.
 
+Yerel ağdan erişim için `TICKFORGE_PUBLISH_IP=0.0.0.0` ayarlayın. Yerel ağ adı
+kullanıyorsanız terminalin tam Origin değerini açıkça belirtin. Örneğin,
+`TICKFORGE_ALLOWED_ORIGINS=http://mybox.lan:3000` ayarlayın.
+`TICKFORGE_PUBLIC_WS` boşsa terminal, sayfayı sunan makinenin 8080 portuna
+bağlanır. WebSocket bağlantılarında `Host` ile eşleşen geri döngü dışındaki
+IP adreslerine otomatik olarak izin verilir.
+[Tarayıcı Origin kuralları](docs/PROTOCOL.md#browser-origins).
+
 Rust tarafında doğrudan çalışmak için:
 
 ```sh

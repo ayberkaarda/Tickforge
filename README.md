@@ -130,6 +130,13 @@ docker compose -f deploy/docker-compose.yml --profile demo --profile observabili
 
 Ports are published on `127.0.0.1`; `TICKFORGE_PUBLISH_IP` exposes them, except the unauthenticated OTLP receiver, which moves only with `TICKFORGE_OTLP_PUBLISH_IP`. The terminal's browser WebSockets follow `TICKFORGE_GATEWAY_PORT`. The bots have no published port. Metrics, traces, logs and their settings are described in [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
 
+For LAN access, set `TICKFORGE_PUBLISH_IP=0.0.0.0`. If you use a LAN hostname,
+set the terminal's full browser origin explicitly, for example
+`TICKFORGE_ALLOWED_ORIGINS=http://mybox.lan:3000`. With `TICKFORGE_PUBLIC_WS`
+empty, the terminal connects to port 8080 on the host that served the page.
+WebSocket upgrades automatically allow a matching non-loopback IP literal.
+See [docs/PROTOCOL.md](docs/PROTOCOL.md#browser-origins).
+
 To work on the Rust side directly:
 
 ```sh
