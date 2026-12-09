@@ -57,6 +57,53 @@ describe("OrderSession", () => {
     expect(s.executions[0]).toMatchObject({ kind: "fill", qty: 6 });
   });
 
+  it("counts only commands it started as its own, not a maker fill from someone else's sweep", () => {
+    const { s, ws } = setup();
+    s.place({ side: "sell", type: "limit", price: 101, qty: 10 });
+    ws.push(report("ack", { side: "sell", price: 101, engine_seq: 5 }));
+    expect(s.isOwnEngineSeq(5)).toBe(true);
+    // Another account's buy sweeps through our resting sell: same engine_seq for both sides.
+    ws.push(report("fill", { side: "sell", price: 101, last_qty: 10, leaves_qty: 0, engine_seq: 77 }));
+    expect(s.isOwnEngineSeq(77)).toBe(false);
+    expect(s.executions[0]).toMatchObject({ kind: "fill", qty: 10 });
+
+    // Our own taker order: its ack and its fills share the command's engine_seq.
+    s.place({ side: "buy", type: "market", qty: 9 });
+    ws.push(report("ack", { order_id: 18, client_order_id: 2, price: null, leaves_qty: 9, engine_seq: 80 }));
+    ws.push(report("fill", { order_id: 18, client_order_id: 2, price: 102, last_qty: 9, leaves_qty: 0, engine_seq: 80 }));
+    expect(s.isOwnEngineSeq(80)).toBe(true);
+  });
+
+  it("does not own a command that only cancelled its resting order (self-trade prevention)", () => {
+    const { s, ws } = setup();
+    s.place({ side: "sell", type: "limit", price: 101, qty: 10 });
+    ws.push(report("ack", { side: "sell", price: 101, engine_seq: 5 }));
+    // Another session of the same account takes liquidity; our order is cancelled by its command.
+    ws.push(report("cancelled", { side: "sell", price: 101, leaves_qty: 0, reason: "self_trade", engine_seq: 90 }));
+    expect(s.isOwnEngineSeq(90)).toBe(false);
+    // A rejection nobody asked for proves nothing either.
+    ws.push(report("rejected", { order_id: 55, client_order_id: 42, reason: "price_band", engine_seq: 91 }));
+    expect(s.isOwnEngineSeq(91)).toBe(false);
+    // Our own cancel and amend do count.
+    s.place({ side: "buy", type: "limit", price: 99, qty: 3 });
+    ws.push(report("ack", { order_id: 18, client_order_id: 2, price: 99, leaves_qty: 3, engine_seq: 92 }));
+    s.amend(18, 98, 3);
+    ws.push(report("amended", { order_id: 18, client_order_id: 2, price: 98, leaves_qty: 3, engine_seq: 93 }));
+    s.cancel(18);
+    ws.push(report("cancelled", { order_id: 18, client_order_id: 2, price: 98, leaves_qty: 0, reason: "user_requested", engine_seq: 94 }));
+    expect([92, 93, 94].map((q) => s.isOwnEngineSeq(q))).toEqual([true, true, true]);
+  });
+
+  it("forgets which commands were its own when the session reconnects", () => {
+    const { s, ws } = setup();
+    s.place({ side: "buy", type: "limit", price: 100, qty: 10 });
+    ws.push(report("ack", {}));
+    expect(s.isOwnEngineSeq(5)).toBe(true);
+    // After a gateway crash, engine sequence numbers can be issued again (ADR 0005).
+    ws.drop();
+    expect(s.isOwnEngineSeq(5)).toBe(false);
+  });
+
   it("merges one command's fills into one execution with an average price", () => {
     const { s, ws } = setup();
     s.place({ side: "buy", type: "market", qty: 9 });

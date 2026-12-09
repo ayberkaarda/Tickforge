@@ -94,7 +94,10 @@ export function LatencyLab({ release, children }: { release: string | null; chil
                 <i style={{ background: "var(--tf-heat-3)" }} />
                 Last {windowS} s
               </span>
-              <span data-off={poller.previous ? undefined : "true"} title={poller.previous ? undefined : "Shown once the window has turned over"}>
+              <span
+                data-off={poller.previous && poller.previous.count > 0 ? undefined : "true"}
+                title={poller.previous ? (poller.previous.count > 0 ? undefined : "No commands in the previous window") : "Shown once the window has turned over"}
+              >
                 <i className="lb-key-prev" />
                 Previous {windowS} s
               </span>

@@ -643,6 +643,7 @@ async fn get_stats(State(state): State<AppState>) -> Json<StatsResponse> {
             .filter(|r| !r.is_cancel())
             .map(|r| (r.as_str().to_owned(), state.stats.rejects(r)))
             .collect(),
+        journal_written_seq: state.stats.journal_written_seq(),
     })
 }
 

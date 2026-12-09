@@ -3,6 +3,7 @@
 // only to the gateway the terminal is configured for.
 
 import { NextResponse, type NextRequest } from "next/server";
+import { gatewayPort } from "@/lib/gateway-port";
 
 /**
  * The host the browser used, from the Host header. `req.nextUrl` is not it: behind the
@@ -14,14 +15,22 @@ export function browserHost(req: Pick<NextRequest, "headers">): { host: string; 
   return m ? { host, hostname: m[1] } : null;
 }
 
-/** Origins the browser may open WebSockets to, mirroring the client's URL resolution. */
-export function gatewayWsSources(req: Pick<NextRequest, "headers">, configured = process.env.GATEWAY_WS_URL): string {
+/**
+ * Origins the browser may open WebSockets to, mirroring the client's URL resolution: with
+ * no URL configured, the gateway's published port (`GATEWAY_WS_PORT`) on the page's host.
+ */
+export function gatewayWsSources(
+  req: Pick<NextRequest, "headers">,
+  configured = process.env.GATEWAY_WS_URL,
+  publishedPort = process.env.GATEWAY_WS_PORT,
+): string {
   if (configured && /^wss?:\/\//.test(configured)) return new URL(configured).origin;
   const h = browserHost(req);
   // A malformed Host gets no WebSocket source rather than a wildcard.
   if (!h) return "";
   if (configured && configured.startsWith("/")) return `ws://${h.host} wss://${h.host}`;
-  return `ws://${h.hostname}:8080 wss://${h.hostname}:8080`;
+  const port = gatewayPort(publishedPort);
+  return `ws://${h.hostname}:${port} wss://${h.hostname}:${port}`;
 }
 
 export function proxy(req: NextRequest) {

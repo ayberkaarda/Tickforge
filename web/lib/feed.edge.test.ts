@@ -108,6 +108,48 @@ describe("MarketFeed edge cases", () => {
     expect(FakeSocket.all.length).toBe(before + 1);
   });
 
+  it("retries with backoff when the gateway refuses the subscription, and says why", () => {
+    const { feed, ws } = setup({ backoffMinMs: 100, backoffMaxMs: 1_000 });
+    expect(ws.sent).toEqual([{ type: "subscribe", conflate_ms: 50 }]);
+    ws.push({ type: "error", code: "subscription_limit", message: "market-data subscriber limit reached" });
+    expect(feed.state).toBe("offline");
+    expect(feed.rejected).toBe("subscription_limit");
+
+    // Still full on the next try: the delay grows.
+    vi.advanceTimersByTime(100);
+    expect(FakeSocket.all).toHaveLength(2);
+    FakeSocket.last().open();
+    expect(FakeSocket.last().sent).toEqual([{ type: "subscribe", conflate_ms: 50 }]);
+    FakeSocket.last().push({ type: "error", code: "subscription_limit", message: "market-data subscriber limit reached" });
+    expect(feed.state).toBe("offline");
+
+    // A slot frees up: the next subscribe gets its snapshot without a page reload.
+    vi.advanceTimersByTime(200);
+    expect(FakeSocket.all).toHaveLength(3);
+    FakeSocket.last().open();
+    FakeSocket.last().push(snapshot(1));
+    expect(feed.state).toBe("live");
+    expect(feed.rejected).toBeNull();
+    feed.stop();
+  });
+
+  it("retries when the snapshot it asked for after a gap is refused", () => {
+    const { feed, ws } = setup({ backoffMinMs: 100, backoffMaxMs: 1_000 });
+    ws.push(snapshot(10));
+    ws.push(batch(20, 20));
+    expect(feed.state).toBe("resyncing");
+    ws.push({ type: "error", code: "rate_limited", message: "snapshot rate limit exceeded" });
+    expect(feed.state).toBe("offline");
+    expect(feed.rejected).toBe("rate_limited");
+    vi.advanceTimersByTime(100);
+    expect(FakeSocket.all).toHaveLength(2);
+    FakeSocket.last().open();
+    FakeSocket.last().push(snapshot(30));
+    expect(feed.state).toBe("live");
+    expect(feed.rejected).toBeNull();
+    feed.stop();
+  });
+
   it("opens no socket after stop, even with a retry pending, and unsubscribed listeners stay quiet", () => {
     const { feed, ws } = setup();
     const fn = vi.fn();

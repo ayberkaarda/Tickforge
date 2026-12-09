@@ -11,6 +11,8 @@ export class StatsPoller {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = true;
   private ctrl: AbortController | null = null;
+  /** Bumped by every start and stop, so a request from an older run cannot reschedule. */
+  private gen = 0;
 
   constructor(
     private readonly url = "/api/gateway/stats",
@@ -20,31 +22,34 @@ export class StatsPoller {
   start(): void {
     if (!this.stopped) return;
     this.stopped = false;
-    void this.tick();
+    void this.tick(++this.gen);
   }
 
   stop(): void {
     this.stopped = true;
+    this.gen++;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     this.ctrl?.abort();
   }
 
-  private async tick(): Promise<void> {
-    this.ctrl = new AbortController();
+  private async tick(gen: number): Promise<void> {
+    const ctrl = new AbortController();
+    this.ctrl = ctrl;
     try {
-      const res = await fetch(this.url, { cache: "no-store", signal: this.ctrl.signal });
+      const res = await fetch(this.url, { cache: "no-store", signal: ctrl.signal });
       if (!res.ok) throw new Error(String(res.status));
       const s = (await res.json()) as StatsResponse;
+      if (gen !== this.gen) return;
       this.latest = s;
       this.ok = true;
       this.peakOps = Math.max(this.peakOps, s.orders_per_sec);
     } catch {
-      if (this.stopped) return;
+      if (gen !== this.gen) return;
       this.ok = false;
     }
     this.version++;
-    if (!this.stopped) this.timer = setTimeout(() => void this.tick(), this.intervalMs);
+    this.timer = setTimeout(() => void this.tick(gen), this.intervalMs);
   }
 }
 

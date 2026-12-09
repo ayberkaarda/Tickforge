@@ -233,6 +233,9 @@ pub(crate) fn start(
         .max_order_id
         .checked_add(1)
         .ok_or_else(|| io::Error::other("order ids are exhausted"))?;
+    if let Some(journal) = &started.journal {
+        stats.set_journal(journal.status());
+    }
     let (sender, events, engine) = (started.sender, started.events, started.engine);
     let (tx, inbox) = mpsc::channel(config.command_queue.max(1));
     let bridge = Bridge {

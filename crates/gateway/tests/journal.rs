@@ -157,3 +157,42 @@ async fn order_ids_are_never_reissued_after_runs_that_journaled_nothing() {
     );
     srv.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stats_report_how_far_the_journal_has_written() {
+    let dir = std::env::temp_dir().join(format!("tickforge-gw-written-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _cleanup = Cleanup(dir.clone());
+
+    let srv = start(journaled(&dir)).await;
+    let mut last_seq = 0;
+    for (cid, side, price, qty) in [(1, "sell", 101, 5), (2, "buy", 99, 4)] {
+        let (status, body) = srv
+            .rest("POST", "/orders", Some(order(cid, side, price, qty)))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        for r in reports(body) {
+            last_seq = last_seq.max(r.engine_seq);
+        }
+    }
+    // The writer hands each drained batch to the OS right away.
+    let mut written = 0;
+    for _ in 0..200 {
+        let (_, stats) = srv.rest("GET", "/stats", None).await;
+        written = stats["journal_written_seq"]
+            .as_u64()
+            .expect("journal_written_seq");
+        if written >= last_seq {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(written, last_seq);
+    srv.stop().await;
+
+    // Without a journal the field is absent.
+    let plain = start(GatewayConfig::default()).await;
+    let (_, stats) = plain.rest("GET", "/stats", None).await;
+    assert!(stats.get("journal_written_seq").is_none(), "{stats}");
+    plain.stop().await;
+}
