@@ -185,17 +185,11 @@ struct OrderInfo {
     side: Side,
     price: Option<i64>,
     leaves: i64,
-    /// The engine has put the order in the book (as the bridge's mirror of
-    /// it shows): from then on it counts as the account's own liquidity for
-    /// self-trade prevention estimates.
-    shown: bool,
-}
-
-impl OrderInfo {
-    /// Where the order shows in the book, if it does.
-    fn shown_at(&self) -> Option<i64> {
-        self.price.filter(|_| self.shown)
-    }
+    /// What of the order the book (the bridge's mirror of it) shows, as
+    /// (price, lots): the account's own liquidity for self-trade prevention
+    /// estimates. Moved only on the events that change the book, so it never
+    /// counts more there than the book has.
+    shown: Option<(i64, i64)>,
 }
 
 #[derive(Debug)]
@@ -697,8 +691,7 @@ impl Bridge {
     }
 
     fn insert_order(&mut self, id: u64, info: OrderInfo) {
-        self.risk
-            .opened(info.owner.account, info.side, info.shown_at(), info.leaves);
+        self.risk.opened(info.owner.account, info.side, info.leaves);
         self.by_owner.entry(info.owner.id).or_default().insert(id);
         self.orders.insert(id, info);
     }
@@ -712,7 +705,9 @@ impl Bridge {
             }
         }
         self.risk
-            .released(info.owner.account, info.side, info.shown_at(), info.leaves);
+            .reshow(info.owner.account, info.side, info.shown, None);
+        self.risk
+            .released(info.owner.account, info.side, info.leaves);
         Some(info)
     }
 
@@ -854,7 +849,7 @@ impl Bridge {
                         side,
                         price,
                         leaves: qty.0,
-                        shown: false,
+                        shown: None,
                     },
                 );
                 flight.is_new = true;
@@ -1014,8 +1009,8 @@ impl Bridge {
         }
     }
 
-    /// Order `id`'s open quantity is now in the book (at `at`, if given:
-    /// only when it rests there). Counted once.
+    /// The book now reflects order `id` at level `at` (`None`: wherever it
+    /// is, once its command has completed).
     fn show(&mut self, id: u64, at: Option<(Side, i64)>) {
         let Some(info) = self.orders.get_mut(&id) else {
             return;
@@ -1023,17 +1018,24 @@ impl Bridge {
         let Some(price) = info.price else {
             return;
         };
-        if info.shown || info.leaves <= 0 || at.is_some_and(|a| a != (info.side, price)) {
-            return;
-        }
-        info.shown = true;
+        let shown = match at {
+            Some((side, _)) if side != info.side => return,
+            Some((_, level)) if level != price => match info.shown {
+                // The order left its old level (amended to a new price).
+                Some((old, _)) if old == level => None,
+                _ => return,
+            },
+            _ => Some((price, info.leaves)).filter(|&(_, q)| q > 0),
+        };
         self.risk
-            .shown(info.owner.account, info.side, price, info.leaves);
+            .reshow(info.owner.account, info.side, info.shown, shown);
+        info.shown = shown;
     }
 
     fn finish(&mut self, done: InFlight) {
-        // A limit order still live once its command has completed rests.
-        if done.is_new {
+        // A limit order still live once its command has completed rests
+        // where the book shows it.
+        if done.is_new || done.kind == CommandKind::Amend {
             self.show(done.order_id, None);
         }
         if let Some((side, qty)) = done.hold {
@@ -1145,8 +1147,12 @@ impl Bridge {
                         continue;
                     };
                     info.leaves -= qty.0;
+                    self.risk.filled(info.owner.account, info.side, qty.0);
+                    // A fill takes lots out of the book: show at most what is left.
+                    let shown = info.shown.map(|(p, q)| (p, q.min(info.leaves)));
                     self.risk
-                        .filled(info.owner.account, info.side, info.shown_at(), qty.0);
+                        .reshow(info.owner.account, info.side, info.shown, shown);
+                    info.shown = shown;
                     let kind = if info.leaves > 0 {
                         ReportKind::PartialFill
                     } else {
@@ -1191,12 +1197,20 @@ impl Bridge {
             }
             Event::Amended { id, price, qty, .. } => {
                 if let Some(info) = self.orders.get_mut(&id.0) {
-                    self.risk.resized(
-                        info.owner.account,
-                        info.side,
-                        (info.shown_at(), info.leaves),
-                        (info.shown.then_some(price.0), qty.0),
-                    );
+                    self.risk
+                        .resized(info.owner.account, info.side, qty.0 - info.leaves);
+                    // The level update follows: until then the book shows at
+                    // most the old quantity at the old price.
+                    let shown = info.shown.map(|(p, q)| {
+                        if p == price.0 {
+                            (p, q.min(qty.0))
+                        } else {
+                            (p, q)
+                        }
+                    });
+                    self.risk
+                        .reshow(info.owner.account, info.side, info.shown, shown);
+                    info.shown = shown;
                     info.price = Some(price.0);
                     info.leaves = qty.0;
                     let report = base(ReportKind::Amended, id.0, info);
@@ -1206,9 +1220,10 @@ impl Bridge {
             }
             Event::BookDelta { side, price, qty } => {
                 self.risk.on_level(side, price.0, qty.0);
-                // A new order's remainder entering the book.
-                if let Some(cur) = self.in_flight.front().filter(|f| f.is_new) {
-                    self.show(cur.order_id, Some((side, price.0)));
+                // The order of the command being handled entering, changing or
+                // leaving this level.
+                if let Some(id) = self.in_flight.front().map(|f| f.order_id) {
+                    self.show(id, Some((side, price.0)));
                 }
                 self.md_buf.push((
                     seq,
@@ -1312,6 +1327,21 @@ mod tests {
                 reply: None,
                 span: tracing::Span::none(),
             }));
+        }
+
+        /// Handles exactly one engine event, waiting for it.
+        fn step(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut got = None;
+                self.events.recv_batch(1, |e| got = Some(e));
+                if let Some(e) = got {
+                    self.on_event(e, Instant::now());
+                    return;
+                }
+                assert!(Instant::now() < deadline, "no engine event");
+                thread::yield_now();
+            }
         }
 
         /// Completes every command sent, without handling released amends.
@@ -1618,5 +1648,48 @@ mod tests {
         b.put(&a, amend(ids[0], None, 10));
         assert_eq!(rejects(&mut a), vec![(1, Some(Reason::Overloaded))]);
         b.settle();
+    }
+
+    /// An amend raising a shown order's quantity: until the book shows the
+    /// new quantity, only the old one counts as the account's own there.
+    #[test]
+    fn market_estimate_ignores_an_amended_quantity_the_book_does_not_show_yet() {
+        let mut b = bridge(RiskConfig {
+            max_notional: 300,
+            ..RiskConfig::disabled()
+        });
+        let mut a = Client::new(1);
+        let others: Vec<Client> = (2..=5).map(Client::new).collect();
+        b.put(&a, limit(1, Side::Buy, 110, 1));
+        b.put(&others[0], limit(1, Side::Buy, 110, 1));
+        for c in &others[1..] {
+            b.put(c, limit(1, Side::Buy, 100, 1));
+        }
+        b.settle();
+        let id = a.acked();
+        b.put(&a, amend(id, None, 2));
+        b.step(); // `Amended`; the level update is not read yet
+                  // The book shows 2 lots at 110, one of them the other account's:
+                  // 110 + 2 x 100 = 310.
+        b.put(
+            &a,
+            Request::New {
+                client_order_id: 9,
+                side: Side::Sell,
+                kind: OrderKind::Market,
+                qty: Qty(3),
+                stp: StpMode::CancelOldest,
+            },
+        );
+        b.settle();
+        let first = a
+            .reports()
+            .into_iter()
+            .find(|r| r.client_order_id == 9)
+            .map(|r| (r.kind, r.reason));
+        assert_eq!(
+            first,
+            Some((ReportKind::Rejected, Some(Reason::MaxNotional)))
+        );
     }
 }

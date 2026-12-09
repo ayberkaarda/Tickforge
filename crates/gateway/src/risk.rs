@@ -201,13 +201,6 @@ impl Account {
         self.open == [0, 0] && self.held == [0, 0]
     }
 
-    /// `qty` more (or fewer) lots of an order on `side` are open, shown in
-    /// the book at `price` (`None`: not in the book).
-    fn open_at(&mut self, side: Side, price: Option<i64>, qty: i64) {
-        self.open[idx(side)] += qty;
-        self.show(side, price, qty);
-    }
-
     /// `qty` more (or fewer) open lots on `side` are shown at `price`.
     fn show(&mut self, side: Side, price: Option<i64>, qty: i64) {
         if let Some(price) = price {
@@ -434,48 +427,52 @@ impl Risk {
         }
     }
 
-    /// An order of `qty` was sent, shown in the book at `price` (`None` until
-    /// the engine has put it there, see [`Self::shown`]). The `price` of the
-    /// calls below is likewise where the order is shown, if it is.
-    pub(crate) fn opened(&mut self, owner: u64, side: Side, price: Option<i64>, qty: i64) {
-        self.account(owner).open_at(side, price, qty);
+    /// An order of `qty` was sent.
+    pub(crate) fn opened(&mut self, owner: u64, side: Side, qty: i64) {
+        self.account(owner).open[idx(side)] += qty;
     }
 
-    /// The `qty` lots of an order already open now show in the book at
-    /// `price`.
-    pub(crate) fn shown(&mut self, owner: u64, side: Side, price: i64, qty: i64) {
-        self.account(owner).show(side, Some(price), qty);
-    }
-
-    /// An amend applied: a live order's (price, open quantity) went from
-    /// `old` to `new`.
-    pub(crate) fn resized(
+    /// What the book shows of an order on `side` went from `old` to `new`
+    /// (price, lots). The bridge moves it only on the engine events that
+    /// change the book, so it never counts more than the book shows.
+    pub(crate) fn reshow(
         &mut self,
         owner: u64,
         side: Side,
-        old: (Option<i64>, i64),
-        new: (Option<i64>, i64),
+        old: Option<(i64, i64)>,
+        new: Option<(i64, i64)>,
     ) {
+        if old == new {
+            return;
+        }
         let a = self.account(owner);
-        a.open_at(side, old.0, -old.1);
-        a.open_at(side, new.0, new.1);
+        if let Some((price, qty)) = old {
+            a.show(side, Some(price), -qty);
+        }
+        if let Some((price, qty)) = new {
+            a.show(side, Some(price), qty);
+        }
     }
 
-    /// `qty` of an order on `side` at `price` traded.
-    pub(crate) fn filled(&mut self, owner: u64, side: Side, price: Option<i64>, qty: i64) {
+    /// The open quantity of a live order changed by `delta` (amend applied).
+    pub(crate) fn resized(&mut self, owner: u64, side: Side, delta: i64) {
+        self.account(owner).open[idx(side)] += delta;
+    }
+
+    /// `qty` of an order on `side` traded.
+    pub(crate) fn filled(&mut self, owner: u64, side: Side, qty: i64) {
         let a = self.account(owner);
-        a.open_at(side, price, -qty);
+        a.open[idx(side)] -= qty;
         a.position += match side {
             Side::Buy => qty,
             Side::Sell => -qty,
         };
     }
 
-    /// An order at `price` left with `leaves` still open (cancelled,
-    /// rejected, unsent).
-    pub(crate) fn released(&mut self, owner: u64, side: Side, price: Option<i64>, leaves: i64) {
+    /// An order left with `leaves` still open (cancelled, rejected, unsent).
+    pub(crate) fn released(&mut self, owner: u64, side: Side, leaves: i64) {
         if let Some(a) = self.accounts.get_mut(&owner) {
-            a.open_at(side, price, -leaves);
+            a.open[idx(side)] -= leaves;
         }
         self.tidy(owner);
     }
@@ -556,16 +553,16 @@ mod tests {
             r.check_new(1, Side::Sell, (limit(off_market), StpMode::None), 1),
             Ok(())
         );
-        r.opened(1, Side::Sell, Some(off_market), 1);
+        r.opened(1, Side::Sell, 1);
         r.on_level(Side::Sell, off_market, 1);
         assert_eq!(
             r.check_new(2, Side::Buy, (limit(off_market), StpMode::None), 1),
             Ok(())
         );
-        r.opened(2, Side::Buy, Some(off_market), 1);
+        r.opened(2, Side::Buy, 1);
         r.on_trade(off_market, false);
-        r.filled(1, Side::Sell, Some(off_market), 1);
-        r.filled(2, Side::Buy, Some(off_market), 1);
+        r.filled(1, Side::Sell, 1);
+        r.filled(2, Side::Buy, 1);
         r.on_level(Side::Sell, off_market, 0);
         r.close(1);
         r.close(2);
@@ -713,8 +710,8 @@ mod tests {
         let mut r = Risk::new(cfg());
         r.on_level(Side::Buy, 95, 1);
         r.on_level(Side::Sell, 105, 1); // reference 100, band 90..=110
-        r.opened(1, Side::Buy, None, 150); // at the position limit
-                                           // Reduction at the same price: only position is checked.
+        r.opened(1, Side::Buy, 150); // at the position limit
+                                     // Reduction at the same price: only position is checked.
         assert_eq!(
             r.check_amend(1, Side::Buy, (Some(80), 100), None, 50),
             Ok(())
@@ -750,7 +747,7 @@ mod tests {
             r.check_amend(1, Side::Buy, (Some(100), 10), None, 11),
             Err(Reason::PositionLimit)
         );
-        r.released(1, Side::Buy, None, 140); // open 10, room 140
+        r.released(1, Side::Buy, 140); // open 10, room 140
         assert_eq!(
             r.check_amend(1, Side::Buy, (Some(100), 10), None, 100),
             Ok(())
@@ -863,7 +860,7 @@ mod tests {
             price_band_ticks: 0,
             ..cfg()
         });
-        r.opened(1, Side::Buy, None, 100);
+        r.opened(1, Side::Buy, 100);
         assert_eq!(
             r.check_new(1, Side::Buy, (limit(10), StpMode::None), 51),
             Err(Reason::PositionLimit)
@@ -878,7 +875,7 @@ mod tests {
             Ok(())
         );
         // A fill moves open quantity into the position: long exposure unchanged.
-        r.filled(1, Side::Buy, None, 60);
+        r.filled(1, Side::Buy, 60);
         assert_eq!(
             r.view(1),
             Some(AccountView {
@@ -896,7 +893,7 @@ mod tests {
             r.check_new(1, Side::Sell, (limit(10), StpMode::None), 100),
             Ok(())
         );
-        r.released(1, Side::Buy, None, 40);
+        r.released(1, Side::Buy, 40);
         assert_eq!(
             r.check_new(1, Side::Buy, (limit(10), StpMode::None), 90),
             Ok(())
@@ -926,11 +923,11 @@ mod tests {
     #[test]
     fn closed_accounts_are_dropped_once_idle() {
         let mut r = Risk::new(cfg());
-        r.opened(1, Side::Sell, None, 5);
+        r.opened(1, Side::Sell, 5);
         r.close(1);
         assert!(r.view(1).is_some(), "an order is still open");
-        r.filled(1, Side::Sell, None, 2);
-        r.released(1, Side::Sell, None, 3);
+        r.filled(1, Side::Sell, 2);
+        r.released(1, Side::Sell, 3);
         assert_eq!(r.view(1), None);
     }
 
@@ -939,7 +936,7 @@ mod tests {
         let mut r = Risk::new(RiskConfig::disabled());
         r.on_level(Side::Buy, 95, 1);
         r.on_level(Side::Sell, 105, 1);
-        r.opened(1, Side::Buy, None, i64::MAX / 2);
+        r.opened(1, Side::Buy, i64::MAX / 2);
         assert_eq!(
             r.check_new(
                 1,
