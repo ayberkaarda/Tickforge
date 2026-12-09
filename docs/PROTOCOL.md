@@ -94,8 +94,8 @@ more from several addresses), each with its own limits: the cap bounds how far
 limits multiply, it does not tie an account to a person. A real venue gates
 account creation behind onboarding and identity checks.
 
-Every route except `/health` counts against the caller IP's rate limit
-(section 6): `429 rate_limited` when exceeded.
+Every route except `/health` counts against the caller IP's rate limit after
+the Origin check (section 6). Excess requests get `429 rate_limited`.
 
 REST status codes for order requests (decided by the first report): `200`
 processed, `422` rejected (validation, order cap, pre-trade risk or engine), `404` unknown or
@@ -106,6 +106,25 @@ A REST response contains every report the request produced **about the order
 it names** (for a crossing order: `ack` then `fill`/`partial_fill`s). Reports
 produced later (a resting REST order filled by someone else's order) are not
 delivered anywhere; use a WebSocket session to receive them.
+
+### Browser origins
+
+Both WebSocket upgrades and state-changing REST routes (`/accounts`,
+`/session`, and `/orders`) require any supplied `Origin` to match the
+allow-list exactly. A forbidden, opaque, or repeated Origin gets 403
+before the gateway allocates any account or session. Native clients,
+including the bots, may omit the header.
+
+By default the web terminal is allowed at `http://localhost:3000`,
+`http://127.0.0.1:3000`, and `http://[::1]:3000`. Set
+`TICKFORGE_ALLOWED_ORIGINS` to add comma-separated HTTP(S) origins, with a
+scheme, host and optional port. When `TICKFORGE_PUBLIC_WS` is an absolute
+WebSocket URL, the gateway also allows that host at both the public WS port
+and the web terminal port, using HTTP for `ws:` and HTTPS for `wss:`.
+`TICKFORGE_WEB_PORT` adds the configured terminal port for loopback.
+A concrete `TICKFORGE_PUBLISH_IP` also allows the HTTP terminal at that IP
+and terminal port. Set `TICKFORGE_ALLOWED_ORIGINS` for other terminal
+hosts or schemes.
 
 ## 3. Order entry
 
@@ -472,11 +491,15 @@ Codes: `malformed` (not JSON/postcard or unknown message), `too_large`,
 |---|---|---|
 | `max_message_bytes` | 4096 | larger WS message: `too_large` error, socket stays; larger REST body: 413 |
 | `ws_hard_limit_bytes` | 1 MiB | larger WS frame/message: protocol error, that socket closes |
-| `rate_per_sec` / `rate_burst` | 5000 / 10000 | per-connection token bucket over all client messages; excess gets `rate_limited` |
-| `ip_rate_per_sec` / `ip_rate_burst` | 20000 / 40000 | per-IP token bucket shared by every WS message and REST request from that address; excess gets `rate_limited` / 429 |
+| `rate_per_sec` / `rate_burst` | 5000 / 10000 | per-connection token bucket for WS text and binary messages |
+| `ip_rate_per_sec` / `ip_rate_burst` | 20000 / 40000 | per-IP token bucket shared by WS text and binary messages and rate-limited HTTP routes; excess HTTP requests get 429 |
 | `max_connections` | 1024 | further upgrades get 503 `connection_limit` |
 | `max_connections_per_ip` | 64 | further upgrades from that IP get 503 `connection_limit` |
+| `max_tcp_connections_per_ip` | 128 | open TCP connections per IP, including HTTP keep-alive and upgraded WebSockets; excess sockets close at accept |
+| `http_header_timeout` | 5 s | HTTP/1 connection closes if a complete request header does not arrive in time |
+| `http_body_timeout` | 5 s | REST endpoints that read a body return 408 and close if the complete body does not arrive in time |
 | `max_md_subscribers` | 256 | further subscribes get `subscription_limit` |
+| `max_md_subscribers_per_ip` | 16 | further subscribes from that IP get `subscription_limit`; resubscribing on the same socket keeps its slot |
 | `max_open_orders` | 1000 | live orders per owner; more get `too_many_orders` |
 | `max_rest_sessions` | 10000 | `POST /session` gets 503 |
 | `max_rest_sessions_per_ip` | 64 | `POST /session` from that IP gets 503 `connection_limit` |
@@ -485,6 +508,14 @@ Codes: `malformed` (not JSON/postcard or unknown message), `too_large`,
 | `session_queue` / `report_grace` | 8192 / 5 s | past 8192 unsent reports, a socket with no completed write for 5 s is closed (1008); past 64x8192 it is closed at once. A reading client is never closed by a burst |
 | `ping_interval` / `idle_timeout` | 20 s / 60 s | the server pings; a socket silent (no frame, no pong) for 60 s is closed (1001) |
 | `command_queue` | 8192 | full: orders rejected `overloaded` |
+
+When a WS text or binary message exceeds either budget, the gateway discards
+it and pauses socket reads until both buckets have room (at least 10 ms).
+Execution reports and market data can still be sent during the pause. The
+first discarded message gets `rate_limited`. Further overruns within one
+second of resuming reads extend the episode without another error reply. The
+fourth overrun in an episode closes the socket with 1008. A depleted bucket
+with a zero refill rate also closes the socket with 1008.
 
 The client IP is the TCP peer address; forwarding headers are ignored. Every
 write is raced against the session's kill signal, so a client that stops
