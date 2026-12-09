@@ -3,7 +3,9 @@
 # for the baseline and the dense book, closed loop (max throughput) and open
 # loop (fixed offered rate, latency free of coordinated omission), and prints a
 # markdown table with the machine spec. The same report is written to
-# docs/benchmarks/results.md (override with OUT=path, or OUT= to skip).
+# docs/benchmarks/results.md (override with OUT=path, or OUT= to skip). The
+# file is replaced only when every row was measured; a failed run exits
+# non-zero and leaves the previous report as it was.
 #
 #   bash scripts/loadtest.sh
 #   COMMANDS=2000000 RATE=2000000 RUNS=5 bash scripts/loadtest.sh
@@ -19,8 +21,10 @@ RUNS="${RUNS:-3}"
 OUT="${OUT-docs/benchmarks/results.md}"
 
 cargo build --release --quiet -p engine --example loadtest >&2
-BIN=target/release/examples/loadtest
+# LOADTEST_BIN replaces the harness (for the script's own tests).
+BIN="${LOADTEST_BIN:-target/release/examples/loadtest}"
 [[ -x "$BIN" ]] || BIN="$BIN.exe"
+ROWS=6
 
 # Runs a short PowerShell query on Windows hosts (Git Bash / MSYS), quietly.
 ps_query() {
@@ -61,20 +65,23 @@ os_name() {
   esac
 }
 
+# Prints the $ROWS table rows; stops at the first run that fails. It runs in a
+# command substitution, where `set -e` does not apply, so every run is checked.
 rows() {
   local book idle
   # Closed loop measures maximum throughput: engine thread busy-spins.
   for book in baseline dense; do
-    "$BIN" --book "$book" --mode closed --idle spin --commands "$COMMANDS" --warmup "$WARMUP" --window "$WINDOW" --runs "$RUNS" --markdown
+    "$BIN" --book "$book" --mode closed --idle spin --commands "$COMMANDS" --warmup "$WARMUP" --window "$WINDOW" --runs "$RUNS" --markdown || return 1
   done
   # Open loop at a fixed rate: the runtime default (spin, then park) and busy-spin.
   for idle in park spin; do
     for book in baseline dense; do
-      "$BIN" --book "$book" --mode open --idle "$idle" --commands "$COMMANDS" --warmup "$WARMUP" --rate "$RATE" --runs "$RUNS" --markdown
+      "$BIN" --book "$book" --mode open --idle "$idle" --commands "$COMMANDS" --warmup "$WARMUP" --rate "$RATE" --runs "$RUNS" --markdown || return 1
     done
   done
 }
 
+# The report around the measured table ($1).
 report() {
   cat <<EOF
 # Engine load test results
@@ -107,13 +114,29 @@ histogram. Each row is the median of ${RUNS} runs.
 
 | Book | Mode | Idle | Commands | Orders/s | p50 (us) | p99 (us) | p99.9 (us) | Max (us) |
 |---|---|---|---|---|---|---|---|---|
-$(rows)
+$1
 EOF
 }
 
+if ! table="$(rows)"; then
+  echo "FAIL: a measurement failed; ${OUT:-the report} left as it was" >&2
+  exit 1
+fi
+measured="$(grep -c '^|' <<<"$table" || true)"
+if [[ "$measured" -ne "$ROWS" ]]; then
+  echo "FAIL: expected $ROWS result rows, got $measured; ${OUT:-the report} left as it was" >&2
+  exit 1
+fi
+
 if [[ -n "$OUT" ]]; then
   mkdir -p "$(dirname "$OUT")"
-  report | tee "$OUT"
+  # Written next to the target and renamed, so a failure never leaves half a report.
+  tmp="$(mktemp "$OUT.XXXXXX")"
+  trap 'rm -f "$tmp"' EXIT
+  report "$table" >"$tmp"
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$OUT"
+  cat "$OUT"
 else
-  report
+  report "$table"
 fi
