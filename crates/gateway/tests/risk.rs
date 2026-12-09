@@ -316,7 +316,9 @@ async fn walk_round(
     let ask2 = top - 1;
     try_rest(walker, limit(next(), "sell", ask2, 1)).await?;
     cancel(walker, ask1).await;
-    assert!(try_rest(lifter, limit(next(), "buy", ask2, 1)).await.is_some());
+    assert!(try_rest(lifter, limit(next(), "buy", ask2, 1))
+        .await
+        .is_some());
     let fill = report(lifter).await;
     assert_eq!((fill.kind, fill.price), (ReportKind::Fill, Some(ask2)));
     assert_eq!(report(walker).await.kind, ReportKind::Fill);

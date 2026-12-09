@@ -919,7 +919,11 @@ mod tests {
             Err(Reason::PriceBand)
         );
         r.on_level(Side::Sell, 13_100, 1);
-        assert_eq!(r.reference(), Some(12_000), "a clamped mid stays inside too");
+        assert_eq!(
+            r.reference(),
+            Some(12_000),
+            "a clamped mid stays inside too"
+        );
         // A qualifying trade outside the collar cannot carry the anchor out.
         r.on_trade(12_600, Some(1), Some(2));
         assert_eq!(r.reference(), Some(12_000));
