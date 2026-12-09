@@ -253,23 +253,33 @@ describe("lab poller", () => {
     expect(p.state).toBe("live");
   });
 
-  it("moves on to an identical window once a whole window has passed", () => {
+  it("keeps the window just before the current one, by the gateway's window number", () => {
     const p = new LabPoller();
     const full = hist([bucket(50, 5)]);
-    // One poll a second; the gateway turns its window over every 10 s.
-    let t = 0;
-    for (; t < 10_000; t += 1000) p.accept(lab({ window: full }), t);
-    for (; t < 20_000; t += 1000) p.accept(lab({ window: { ...empty } }), t);
+    p.accept(lab({ window: full, window_index: 4 }));
+    p.accept(lab({ window: full, window_index: 4 }));
+    expect(p.previous).toBeNull();
+    p.accept(lab({ window: { ...empty }, window_index: 5 }));
     expect(p.previous).toBe(full);
-    // A second idle window has the same (empty) content as the first one.
-    for (; t < 31_000; t += 1000) p.accept(lab({ window: { ...empty } }), t);
+    // The next idle window looks the same as the last one but is a new window.
+    const idle = { ...empty };
+    p.accept(lab({ window: idle, window_index: 6 }));
     expect(p.previous?.count).toBe(0);
   });
 
-  it("does not move on while the same window is polled again", () => {
+  it("drops the previous window when windows were skipped or the gateway restarted", () => {
     const p = new LabPoller();
     const a = hist([bucket(50, 3)]);
-    for (let t = 0; t <= 10_000; t += 1000) p.accept(lab({ window: a }), t);
+    const b = hist([bucket(52, 4)]);
+    p.accept(lab({ window: a, window_index: 4 }));
+    p.accept(lab({ window: b, window_index: 5 }));
+    expect(p.previous).toBe(a);
+    // The tab slept through windows 6 to 8: window 9's predecessor was never seen.
+    p.accept(lab({ window: a, window_index: 9 }));
+    expect(p.previous).toBeNull();
+    p.accept(lab({ window: b, window_index: 10 }));
+    expect(p.previous).toBe(a);
+    p.accept(lab({ window: a, window_index: 1 }));
     expect(p.previous).toBeNull();
   });
 

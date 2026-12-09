@@ -23,8 +23,6 @@ export class LabPoller {
   /** Bumped by every start and stop, so a request from an older run cannot reschedule. */
   private gen = 0;
   private running = false;
-  /** When the current window was first seen, to tell apart two windows with the same content. */
-  private windowSince = 0;
   private readonly listeners = new Set<() => void>();
 
   constructor(
@@ -58,20 +56,17 @@ export class LabPoller {
 
   /**
    * Takes one response: keeps it and, when the window turned over, the one it replaced. The
-   * gateway gives a window no id, so a turnover shows as new content; two windows with the
-   * same content (idle ones are all empty) are told apart by time instead: once a whole
-   * window and a poll have passed on the same content, the window has turned over.
+   * gateway numbers its windows: the previous window is kept only when the new one is the
+   * very next, and dropped when windows went by unseen or the gateway restarted. A gateway
+   * that sends no number is followed by content, as before.
    */
   accept(lab: LatencyLab, now = Date.now()): void {
-    const span = lab.window_s * 1000;
-    if (!this.latest) {
-      this.windowSince = now;
-    } else if (!sameHistogram(this.latest.window, lab.window)) {
-      this.previous = this.latest.window;
-      this.windowSince = now;
-    } else if (span > 0 && now - this.windowSince >= span + this.intervalMs) {
-      this.previous = this.latest.window;
-      this.windowSince += span * Math.floor((now - this.windowSince) / span);
+    const last = this.latest;
+    if (last && last.window_index !== undefined && lab.window_index !== undefined) {
+      if (lab.window_index === last.window_index + 1) this.previous = last.window;
+      else if (lab.window_index !== last.window_index) this.previous = null;
+    } else if (last && !sameHistogram(last.window, lab.window)) {
+      this.previous = last.window;
     }
     this.latest = lab;
     this.ok = true;
