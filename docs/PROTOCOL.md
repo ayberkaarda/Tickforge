@@ -111,9 +111,9 @@ delivered anywhere; use a WebSocket session to receive them.
 
 State-changing REST routes (`/accounts`, `/session`, and `/orders`)
 require any supplied `Origin` to match the allow-list exactly. WebSocket
-upgrades also accept an HTTP(S) Origin whose hostname matches the request's
-`Host` header, ignoring case and port. This lets a terminal loaded from
-`http://mybox.lan:3000` connect to `ws://mybox.lan:8080/ws`. A forbidden,
+upgrades also accept an HTTP(S) Origin whose non-loopback IP literal matches
+the request's `Host` header, ignoring case and port. This lets a terminal
+loaded from `http://192.0.2.10:3000` connect to `ws://192.0.2.10:8080/ws`. A forbidden,
 opaque, or repeated Origin gets 403 before the gateway allocates any account
 or session. Origin rejections are logged at info level with a global
 budget of one log per second and a burst of five. Native clients, including
@@ -122,13 +122,15 @@ the bots, may omit the header.
 By default the web terminal is allowed at `http://localhost:3000`,
 `http://127.0.0.1:3000`, and `http://[::1]:3000`. Set
 `TICKFORGE_ALLOWED_ORIGINS` to add comma-separated HTTP(S) origins, with a
-scheme, host and optional port. When `TICKFORGE_PUBLIC_WS` is an absolute
-WebSocket URL, the gateway also allows that host at both the public WS port
-and the web terminal port, using HTTP for `ws:` and HTTPS for `wss:`.
-`TICKFORGE_WEB_PORT` adds the configured terminal port for loopback.
+scheme, host and optional port. `TICKFORGE_WEB_PORT` adds the configured
+terminal port for loopback. Loopback origins require an exact allow-list
+entry, including the scheme and port. When `TICKFORGE_PUBLIC_WS` is an
+absolute WebSocket URL with an IP literal or `localhost`, the gateway also
+allows that host at both the public WS port and the web terminal port, using
+HTTP for `ws:` and HTTPS for `wss:`.
 A concrete `TICKFORGE_PUBLISH_IP` also allows the HTTP terminal at that IP
-and terminal port. Set `TICKFORGE_ALLOWED_ORIGINS` for a terminal on a
-different hostname from its WebSocket endpoint or for additional REST origins.
+and terminal port. Set `TICKFORGE_ALLOWED_ORIGINS` explicitly for LAN and
+other DNS hostnames, for example `TICKFORGE_ALLOWED_ORIGINS=http://mybox.lan:3000`.
 
 ## 3. Order entry
 
@@ -505,8 +507,8 @@ Codes: `malformed` (not JSON/postcard or unknown message), `too_large`,
 | `max_tcp_connections_per_ip` | 128 | open TCP connections per IP, including HTTP keep-alive and upgraded WebSockets; excess sockets close at accept |
 | `http_header_timeout` | 5 s | HTTP/1 connection closes if a complete request header does not arrive in time, including between requests on a keep-alive connection |
 | `http_body_timeout` | 5 s | REST endpoints that read a body return 408 and close if the complete body does not arrive in time |
-| `max_md_subscribers` | 256 | further subscribes get `subscription_limit` |
-| `max_md_subscribers_per_ip` | 4 | also capped at `max(1, floor(max_md_subscribers / 64))`, so filling the default 256 slots takes at least 64 IPs. Resubscribing on the same socket keeps its slot |
+| `max_md_subscribers` | 1024 | subscriptions across all IPs. Further subscribes get `subscription_limit` |
+| `max_md_subscribers_per_ip` | 32 | subscriptions from one IP. Further subscribes get `subscription_limit` |
 | `max_open_orders` | 1000 | live orders per owner; more get `too_many_orders` |
 | `max_rest_sessions` | 10000 | `POST /session` gets 503 |
 | `max_rest_sessions_per_ip` | 64 | `POST /session` from that IP gets 503 `connection_limit` |
@@ -518,8 +520,9 @@ Codes: `malformed` (not JSON/postcard or unknown message), `too_large`,
 
 Each inbound text or binary message and each Ping or Pong costs one request
 token and one byte token per payload byte, in both the connection and IP
-budgets. On overrun the gateway skips application handling and pauses socket
-reads until the budgets can cover that cost (at least 10 ms). Execution
+budgets. On overrun the gateway restores any tokens taken for that message,
+skips application handling and pauses socket reads until the budgets can
+cover that cost (at least 10 ms). Execution
 reports and market data can still go out during the pause. The first overrun
 gets `rate_limited`. Further overruns within one second of resuming reads
 extend the episode without another error reply. The fourth overrun in an
@@ -535,6 +538,15 @@ byte burst at least as large as the largest client payload you need to admit.
 The terminal's compact JSON commands are under 128 bytes with the default
 order limits. Each bot binary frame carries a single postcard command of
 at most 35 bytes, including the optional STP mode.
+
+Set `TICKFORGE_MAX_MD_SUBSCRIBERS` and `TICKFORGE_MAX_MD_SUBSCRIBERS_PER_IP`
+to override the global and per-IP subscription caps in the standalone gateway
+or Compose. Both take non-negative integers. An unset or empty value uses the
+default, and zero disables market-data subscriptions. Each subscribed
+socket holds one slot. Resubscribing keeps that slot. The nine Compose demo
+bots use ten WebSockets, including one shared feed. Five terminal tabs bring
+the total to 20 WebSockets and six subscriptions, within both per-IP caps
+even when the gateway sees all connections from one address.
 
 The client IP is the TCP peer address, with IPv4-mapped IPv6 addresses
 counted as IPv4. The gateway ignores forwarding headers. Every

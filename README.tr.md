@@ -130,12 +130,13 @@ docker compose -f deploy/docker-compose.yml --profile demo --profile observabili
 
 Botların yayımlanan portu yoktur. Metrikler, izler, günlükler ve ayarları [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) dosyasında anlatılır.
 
-Yerel ağdan erişim için `TICKFORGE_PUBLISH_IP=0.0.0.0` ayarlayın ve terminali
-`http://mybox.lan:3000` gibi bir yerel ağ adı ya da adresiyle açın.
-`TICKFORGE_PUBLIC_WS` boşsa terminal aynı adın 8080 portuna bağlanır ve ağ
-geçidi bu tarayıcı Origin'ine izin verir. WebSocket uç noktası farklı bir
-sunucu adı kullanıyorsa terminalin tam Origin değerini
-`TICKFORGE_ALLOWED_ORIGINS` listesine ekleyin. [Tarayıcı Origin kuralları](docs/PROTOCOL.md#browser-origins).
+Yerel ağdan erişim için `TICKFORGE_PUBLISH_IP=0.0.0.0` ayarlayın. Yerel ağ adı
+kullanıyorsanız terminalin tam Origin değerini açıkça belirtin. Örneğin,
+`TICKFORGE_ALLOWED_ORIGINS=http://mybox.lan:3000` ayarlayın.
+`TICKFORGE_PUBLIC_WS` boşsa terminal, sayfayı sunan makinenin 8080 portuna
+bağlanır. WebSocket bağlantılarında `Host` ile eşleşen geri döngü dışındaki
+IP adreslerine otomatik olarak izin verilir.
+[Tarayıcı Origin kuralları](docs/PROTOCOL.md#browser-origins).
 
 Rust tarafında doğrudan çalışmak için:
 
