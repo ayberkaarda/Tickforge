@@ -34,6 +34,15 @@ test("calm and sweep", async ({ page }) => {
   await page.screenshot({ path: path.join(OUT, "terminal-sweep.png") });
 });
 
+test("latency lab", async ({ page }) => {
+  await page.goto("/latency");
+  // Wait for a window with commands and the one before it, so the outline shows too.
+  await expect.poll(async () => Number(await page.getByTestId("histogram").getAttribute("data-count")), { timeout: 30_000 }).toBeGreaterThan(0);
+  await expect(page.locator(".lb-prev").first()).toBeAttached({ timeout: 30_000 });
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({ path: path.join(OUT, "latency.png"), fullPage: true });
+});
+
 test("engine report", async ({ page }) => {
   await page.goto("/engine");
   await expect(page.getByTestId("determinism-hash")).toBeVisible();

@@ -13,7 +13,7 @@
 
 </div>
 
-> **Durum.** P0-P5 aşamaları tamamlandı: temel ve optimize edilmiş defterli motor, deterministik tekrar oynatmalı iş parçacıklı çalışma zamanı, sıra numaralı piyasa verisi akışına sahip ağ geçidi, botlar, Engine sayfasıyla birlikte web terminali ve bir gözlemlenebilirlik profili. Geriye isteğe bağlı modüller kaldı. Bkz. [Proje durumu](#proje-durumu).
+> **Durum.** P0-P5 aşamaları tamamlandı: temel ve optimize edilmiş defterli motor, deterministik tekrar oynatmalı iş parçacıklı çalışma zamanı, sıra numaralı piyasa verisi akışına sahip ağ geçidi, botlar, Engine sayfasıyla birlikte web terminali ve bir gözlemlenebilirlik profili. İsteğe bağlı modüller M6 (özellik testleri), M3 (kendi kendine işlem engelleme ve risk), M1 (günlük ve anlık görüntüler) ve M4 (gecikme laboratuvarı) da tamamlandı. Bkz. [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -40,6 +40,10 @@ En üstteki görüntü, demo botları çalışırken bir balina süpürmesi anı
   </tr>
 </table>
 
+![Gecikme laboratuvarı sayfası: yüzdelik merdivenli canlı gecikme histogramı, zaman içinde gecikme, halka doluluğu, önce/sonra karşılaştırmaları ve iki defterin alev grafikleri](docs/images/latency.png)
+
+*Gecikme laboratuvarı (`/latency`): canlı hizmet süresi histogramı ve yüzdelik merdiveni, saniyelik yüzdelikler, halka doluluğu, kaydedilmiş önce/sonra ve koordineli ihmal karşılaştırmaları, her sürüm için CPU alev grafikleri.*
+
 ## Özellikler
 
 Her maddenin durumu belirtilmiştir: **yapıldı** ya da **planlandı**.
@@ -55,7 +59,7 @@ Her maddenin durumu belirtilmiştir: **yapıldı** ya da **planlandı**.
 - **Özellik tabanlı testler:** rastgele emir akışlarını iki defterden ve basit bir referans motordan geçirir: yapıldı (M6).
 - **Kendi kendine işlem engelleme ve işlem öncesi risk** (STP modları, emir büyüklüğü, nominal tutar, fiyat bantları, pozisyon limitleri, hesap başına): yapıldı (M3).
 - **Anlık görüntülü olay kaynaklı günlük:** her komut motor iş parçacığının dışında, toplu fsync ile günlüğe yazılır; defterin düzenli anlık görüntüleri alınır ve bir çökmeden sonra defter birebir aynı duruma kurtarılır (akışın ortasında süreç öldürülerek test edilir): yapıldı (M1).
-- **Sıradaki isteğe bağlı modül:** gecikme laboratuvarı sayfası (M4): planlandı.
+- **Gecikme laboratuvarı sayfası:** yüzdelik merdivenli canlı bir HDR histogramı, saniyelik p50/p99/p99.9, motor halkalarının doluluğu, yük aracından önce/sonra ve kapalı/açık döngü karşılaştırmaları ve her sürüm için kaydedilen iki defterin CPU alev grafikleri (`scripts/flamegraph.sh`): yapıldı (M4).
 - **Diğer fikirler:** gelişmiş emir türleri, daha fazla bot stratejisi, geçmiş veri tekrarı ve çoklu sembol parçalama: takvime alınmadı.
 
 ## Mimari
@@ -186,7 +190,7 @@ Pull request'ler ve `main` push'ları bu kapıları CI'da çalıştırır; bir p
 | M6 | Referans motora karşı özellik tabanlı testler | Yapıldı |
 | M3 | Kendi kendine işlem engelleme ve işlem öncesi risk | Yapıldı |
 | M1 | Olay kaynaklı günlük ve anlık görüntüler | Yapıldı |
-| M4 | Gecikme laboratuvarı sayfası | Planlandı, sıradaki |
+| M4 | Gecikme laboratuvarı sayfası | Yapıldı |
 
 Güncel durum [docs/STATUS.md](docs/STATUS.md) dosyasında izlenir.
 

@@ -103,3 +103,68 @@ export interface StatsResponse {
   connections: number;
   md_subscribers: number;
 }
+
+// ---- GET /latency (docs/PROTOCOL.md, "`GET /latency`") ----------------------------
+
+/** Samples with `lo_us <= latency < hi_us`; bucket `index` spans 2^(index/5) to 2^((index+1)/5) ns. */
+export interface LatencyBucket {
+  index: number;
+  lo_us: number;
+  hi_us: number;
+  count: number;
+}
+
+/** One rank of the percentile ladder. */
+export interface LatencyRank {
+  /** "p50", "p90", "p99", "p99.9", "p99.99" or "max". */
+  label: string;
+  /** 0 to 1 (1 for max). */
+  quantile: number;
+  us: number;
+  /** Samples slower than `us`. */
+  slower: number;
+}
+
+export interface LatencyHistogram {
+  count: number;
+  min_us: number;
+  mean_us: number;
+  /** Non-empty buckets only, in increasing latency order. */
+  buckets: LatencyBucket[];
+  /** Empty when `count` is 0. */
+  ladder: LatencyRank[];
+}
+
+/** Percentiles of one second. */
+export interface LatencyPoint {
+  /** End of the second, ms since the Unix epoch. */
+  t_ms: number;
+  count: number;
+  p50_us: number;
+  p99_us: number;
+  p999_us: number;
+  max_us: number;
+}
+
+export interface RingOccupancy {
+  capacity: number;
+  /** Highest occupancy over the last whole second. */
+  peak_1s: number;
+  /** Highest occupancy since the gateway started. */
+  high_water: number;
+}
+
+/** Body of `GET /latency`: the latency lab's live data, same t0 to t1 service time as /stats. */
+export interface LatencyLab {
+  buckets_per_octave: number;
+  /** Length of `window` in seconds. */
+  window_s: number;
+  /** The most recent completed window. */
+  window: LatencyHistogram;
+  /** Every command since the gateway started. */
+  cumulative: LatencyHistogram;
+  /** One point per second, oldest first, at most 120. */
+  series: LatencyPoint[];
+  rings: { inbound: RingOccupancy; outbound: RingOccupancy };
+  orders_per_sec: number;
+}

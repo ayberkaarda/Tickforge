@@ -1,25 +1,31 @@
 import type { Metadata } from "next";
 import { connection } from "next/server";
-import { LaterPage } from "@/components/LaterPage";
+import { LatencyLab } from "@/components/latency/LatencyLab";
+import { BeforeAfter, ClosedOpen, Flamegraphs } from "@/components/latency/Recorded";
+import { listFlameReleases } from "@/lib/flamegraphs";
 
 export const metadata: Metadata = { title: "Latency lab · Tickforge" };
 
-export default async function LatencyPage() {
+export default async function LatencyPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
+  // Rendered per request so the CSP nonce reaches the page's scripts, and so the
+  // flamegraph releases on disk are read as they are now.
   await connection();
+  const releases = listFlameReleases();
+  const asked = (await searchParams).release;
+  const current = releases.find((r) => r.version === asked) ?? releases[0] ?? null;
+
   return (
-    <LaterPage
-      current="latency"
-      kicker="Latency report"
-      headline="The latency lab opens with the load harness"
-      deck="It will replay the same open-loop load against each release and stamp every order with the time it was meant to leave, so stalls count in full. Until then the Terminal shows the gateway's own service-time percentiles."
-      plan={[
-        { title: "Latency histogram", text: "HDR buckets, five per octave on a log2 µs axis, count on log10, the previous release as a dashed outline." },
-        { title: "Percentile ladder", text: "p50 to max with the number of orders slower than each rank, on the histogram's axis." },
-        { title: "Latency over time", text: "p50, p99 and p99.9 each second, told apart by weight and dash, with sweeps marked as bands." },
-        { title: "Ring occupancy", text: "Inbound and outbound SPSC rings as 64-segment dials with their high-water marks." },
-        { title: "Before and after", text: "One dumbbell per percentile: the release before as a ring, this one as a dot." },
-        { title: "Coordinated omission", text: "The same run measured closed-loop and open-loop, and how much the closed loop hides." },
-      ]}
-    />
+    <LatencyLab release={releases[0]?.version ?? null}>
+      <section className="en-two en-band lb-recorded" aria-label="Recorded comparisons">
+        <BeforeAfter />
+        <ClosedOpen />
+      </section>
+      <Flamegraphs releases={releases} current={current} />
+      <div className="tf-foot" style={{ marginTop: 16 }}>
+        Live panels poll the gateway&apos;s /latency each second. The comparisons come from the load harness in
+        docs/benchmarks/results.md and the flamegraphs from scripts/flamegraph.sh, one directory per release. None is
+        sample data.
+      </div>
+    </LatencyLab>
   );
 }

@@ -17,15 +17,19 @@
 //! under the offered load, not response time to an open-loop arrival schedule;
 //! the P5 load harness stamps intended send times to correct for this.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hdrhistogram::Histogram;
 use opentelemetry::metrics::Histogram as OtelHistogram;
 use opentelemetry::KeyValue;
 
-use crate::protocol::{LatencyStats, Reason};
+use crate::protocol::{
+    LatencyBucket, LatencyHistogram, LatencyLab, LatencyPoint, LatencyRank, LatencyStats, Reason,
+    RingOccupancy, Rings, LATENCY_BUCKETS_PER_OCTAVE, LATENCY_SERIES_LEN,
+};
 
 /// Where a command spent its time between t0 and t1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +161,75 @@ impl Histograms {
     }
 }
 
+/// Index of the log2 bucket holding `nanos` ([`LATENCY_BUCKETS_PER_OCTAVE`]
+/// per doubling, bucket 0 starting at 1 ns).
+fn bucket_index(nanos: u64) -> u32 {
+    let per = f64::from(LATENCY_BUCKETS_PER_OCTAVE);
+    // Values are at least 1, so the log is non-negative; the cast truncates.
+    ((nanos.max(1) as f64).log2() * per + 1e-9).floor() as u32
+}
+
+fn bucket_edge_us(index: u32) -> f64 {
+    2f64.powf(f64::from(index) / f64::from(LATENCY_BUCKETS_PER_OCTAVE)) / 1000.0
+}
+
+/// Ranks of the percentile ladder: label and quantile.
+const LADDER: [(&str, f64); 6] = [
+    ("p50", 0.50),
+    ("p90", 0.90),
+    ("p99", 0.99),
+    ("p99.9", 0.999),
+    ("p99.99", 0.9999),
+    ("max", 1.0),
+];
+
+/// Log2 buckets and the percentile ladder of `h`.
+fn histogram(h: &Histogram<u64>) -> LatencyHistogram {
+    let us = |nanos: u64| nanos as f64 / 1000.0;
+    let mut buckets: Vec<LatencyBucket> = Vec::new();
+    for v in h.iter_recorded() {
+        let index = bucket_index(h.highest_equivalent(v.value_iterated_to()));
+        match buckets.last_mut() {
+            Some(b) if b.index == index => b.count += v.count_at_value(),
+            _ => buckets.push(LatencyBucket {
+                index,
+                lo_us: bucket_edge_us(index),
+                hi_us: bucket_edge_us(index + 1),
+                count: v.count_at_value(),
+            }),
+        }
+    }
+    let count = h.len();
+    let ladder = if count == 0 {
+        Vec::new()
+    } else {
+        LADDER
+            .iter()
+            .map(|&(label, quantile)| {
+                let nanos = if quantile >= 1.0 {
+                    h.max()
+                } else {
+                    h.value_at_quantile(quantile)
+                };
+                let at_or_below = h.count_between(0, nanos);
+                LatencyRank {
+                    label: label.to_owned(),
+                    quantile,
+                    us: us(nanos),
+                    slower: count.saturating_sub(at_or_below),
+                }
+            })
+            .collect()
+    };
+    LatencyHistogram {
+        count,
+        min_us: if count == 0 { 0.0 } else { us(h.min()) },
+        mean_us: if count == 0 { 0.0 } else { h.mean() / 1000.0 },
+        buckets,
+        ladder,
+    }
+}
+
 fn percentiles(h: &Histogram<u64>) -> LatencyStats {
     let us = |nanos: u64| nanos as f64 / 1000.0;
     LatencyStats {
@@ -265,6 +338,8 @@ struct Totals {
     spare: Histogram<u64>,
     cumulative: Histogram<u64>,
     rolling: Rolling,
+    /// Since the last per-second tick of [`Stats::sample_rate`].
+    second: Histogram<u64>,
 }
 
 /// Shared counters; the bridge writes, `/stats`, the metric callbacks and the
@@ -285,6 +360,13 @@ pub struct Stats {
     by_kind: [AtomicU64; 3],
     rejects: [AtomicU64; Reason::ALL.len()],
     rate_milli: AtomicU64,
+    /// Per-second latency percentiles for the latency lab, oldest first.
+    series: Mutex<VecDeque<LatencyPoint>>,
+    /// (inbound, outbound) ring peaks: since the last tick, over the last
+    /// whole second, and since start.
+    ring_second: [AtomicUsize; 2],
+    ring_last_second: [AtomicUsize; 2],
+    ring_high_water: [AtomicUsize; 2],
     /// Highest inbound-ring occupancy seen since the last read.
     inbound_peak: AtomicUsize,
     /// Highest outbound-ring occupancy seen by the bridge since the last read.
@@ -314,7 +396,12 @@ impl Stats {
                 spare: new_histogram(),
                 cumulative: new_histogram(),
                 rolling: Rolling::new(),
+                second: new_histogram(),
             }),
+            series: Mutex::new(VecDeque::with_capacity(LATENCY_SERIES_LEN)),
+            ring_second: Default::default(),
+            ring_last_second: Default::default(),
+            ring_high_water: Default::default(),
             window: Mutex::new(Histograms::new()),
             otel: OtelLatency::new(),
             commands: AtomicU64::new(0),
@@ -364,10 +451,14 @@ impl Stats {
 
     pub(crate) fn inbound_occupancy(&self, n: usize) {
         self.inbound_peak.fetch_max(n, Ordering::Relaxed);
+        self.ring_second[0].fetch_max(n, Ordering::Relaxed);
+        self.ring_high_water[0].fetch_max(n, Ordering::Relaxed);
     }
 
     pub(crate) fn outbound_occupancy(&self, n: usize) {
         self.outbound_peak.fetch_max(n, Ordering::Relaxed);
+        self.ring_second[1].fetch_max(n, Ordering::Relaxed);
+        self.ring_high_water[1].fetch_max(n, Ordering::Relaxed);
     }
 
     /// (inbound, outbound) peaks since the previous call, which resets them.
@@ -427,9 +518,75 @@ impl Stats {
             // Same bounds on both sides, so `add` cannot fail.
             let _ = t.cumulative.add(&t.spare);
             let _ = t.rolling.current.add(&t.spare);
+            let _ = t.second.add(&t.spare);
             t.spare.reset();
         }
         guard
+    }
+
+    /// Ends the current second: its percentiles join the series and its ring
+    /// peaks become the "last second" figures.
+    fn close_second(&self) {
+        let point = {
+            let mut t = self.refresh();
+            let p = percentiles(&t.second);
+            t.second.reset();
+            let t_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            LatencyPoint {
+                t_ms,
+                count: p.count,
+                p50_us: p.p50_us,
+                p99_us: p.p99_us,
+                p999_us: p.p999_us,
+                max_us: p.max_us,
+            }
+        };
+        {
+            let mut series = self.series.lock().unwrap_or_else(PoisonError::into_inner);
+            if series.len() == LATENCY_SERIES_LEN {
+                series.pop_front();
+            }
+            series.push_back(point);
+        }
+        for (second, last) in self.ring_second.iter().zip(&self.ring_last_second) {
+            last.store(second.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
+    /// Everything the latency lab shows. `capacities` are the (inbound,
+    /// outbound) ring sizes.
+    #[must_use]
+    pub fn lab(&self, capacities: (usize, usize)) -> LatencyLab {
+        let (window, cumulative) = {
+            let t = self.refresh();
+            (histogram(&t.rolling.last), histogram(&t.cumulative))
+        };
+        let series = self
+            .series
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect();
+        let ring = |i: usize, capacity: usize| RingOccupancy {
+            capacity,
+            peak_1s: self.ring_last_second[i].load(Ordering::Relaxed),
+            high_water: self.ring_high_water[i].load(Ordering::Relaxed),
+        };
+        LatencyLab {
+            buckets_per_octave: LATENCY_BUCKETS_PER_OCTAVE,
+            window_s: ROLLING_WINDOW.as_secs(),
+            window,
+            cumulative,
+            series,
+            rings: Rings {
+                inbound: ring(0, capacities.0),
+                outbound: ring(1, capacities.1),
+            },
+            orders_per_sec: self.orders_per_sec(),
+        }
     }
 
     /// Percentiles since start, in microseconds.
@@ -503,8 +660,9 @@ impl Stats {
                     .store((rate * 1000.0) as u64, Ordering::Relaxed);
             }
             last = now;
-            // Feed the rolling window even when nobody reads `/stats`.
-            drop(self.refresh());
+            // Feed the rolling window even when nobody reads `/stats`, and
+            // close this second for the latency lab.
+            self.close_second();
         }
     }
 }
@@ -512,6 +670,71 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buckets_are_five_per_octave() {
+        assert_eq!(bucket_index(1), 0);
+        assert_eq!(bucket_index(2), 5);
+        assert_eq!(bucket_index(1024), 50);
+        assert_eq!(bucket_index(1023), 49);
+        for i in 0..150 {
+            let lo = bucket_edge_us(i) * 1000.0;
+            // The first whole nanosecond at or above the edge lands in bucket i.
+            let first = lo.ceil() as u64;
+            if (first as f64) < bucket_edge_us(i + 1) * 1000.0 {
+                assert_eq!(bucket_index(first), i, "edge of bucket {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn lab_histogram_ladder_and_series_agree() {
+        let stats = Stats::new();
+        let samples: Vec<Sample> = (1..=1000).map(sample).collect();
+        stats.record(&samples);
+        stats.inbound_occupancy(7);
+        stats.outbound_occupancy(3);
+        stats.close_second();
+        let lab = stats.lab((16, 32));
+        let h = &lab.cumulative;
+        assert_eq!(h.count, 1000);
+        assert_eq!(h.buckets.iter().map(|b| b.count).sum::<u64>(), 1000);
+        assert!(h.buckets.windows(2).all(|w| w[0].index < w[1].index));
+        for b in &h.buckets {
+            assert!(b.lo_us < b.hi_us);
+        }
+        let labels: Vec<&str> = h.ladder.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["p50", "p90", "p99", "p99.9", "p99.99", "max"]);
+        assert!(h.ladder.windows(2).all(|w| w[0].us <= w[1].us));
+        assert!(h.ladder.windows(2).all(|w| w[0].slower >= w[1].slower));
+        let p50 = &h.ladder[0];
+        assert!((p50.us - 500.0).abs() < 2.0, "{p50:?}");
+        assert!((490..=510).contains(&p50.slower), "{p50:?}");
+        assert_eq!(h.ladder[5].slower, 0);
+        assert_eq!(lab.series.len(), 1);
+        assert_eq!(lab.series[0].count, 1000);
+        assert_eq!(lab.rings.inbound.peak_1s, 7);
+        assert_eq!(lab.rings.outbound.high_water, 3);
+        assert_eq!(lab.rings.outbound.capacity, 32);
+
+        // The next second is empty, and the ring peaks restart.
+        stats.close_second();
+        let lab = stats.lab((16, 32));
+        assert_eq!(lab.series.len(), 2);
+        assert_eq!(lab.series[1].count, 0);
+        assert_eq!(lab.rings.inbound.peak_1s, 0);
+        assert_eq!(lab.rings.inbound.high_water, 7);
+        assert!(lab.window.ladder.is_empty() || lab.window.count > 0);
+    }
+
+    #[test]
+    fn series_keeps_the_last_two_minutes() {
+        let stats = Stats::new();
+        for _ in 0..LATENCY_SERIES_LEN + 5 {
+            stats.close_second();
+        }
+        assert_eq!(stats.lab((2, 2)).series.len(), LATENCY_SERIES_LEN);
+    }
 
     fn sample(us: u64) -> Sample {
         let d = Duration::from_micros(us);

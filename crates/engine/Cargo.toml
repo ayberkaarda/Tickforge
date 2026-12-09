@@ -28,3 +28,6 @@ harness = false
 
 [lints]
 workspace = true
+
+[target."cfg(unix)".dev-dependencies]
+pprof = { version = "0.15.0", features = ["flamegraph"] }

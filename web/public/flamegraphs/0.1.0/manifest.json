@@ -1,0 +1,11 @@
+{
+  "version": "0.1.0",
+  "seed": "0x7f4a7c157469636b",
+  "commands": 1000000,
+  "rounds": 100,
+  "frequency_hz": 250,
+  "books": [
+    {"name": "baseline", "title": "Baseline book (BTreeMap of VecDeque levels)", "svg": "baseline.svg", "samples": 1292, "ns_per_command": 55.1},
+    {"name": "dense", "title": "Dense book (tick array, slab, intrusive lists)", "svg": "dense.svg", "samples": 490, "ns_per_command": 19.7}
+  ]
+}
