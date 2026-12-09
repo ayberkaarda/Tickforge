@@ -55,6 +55,11 @@ impl RateLimiter {
         }
     }
 
+    /// Restores a cost paid for work that was rejected by another bucket.
+    pub(crate) fn refund(&mut self, cost: usize) {
+        self.tokens = (self.tokens + cost as f64).min(self.burst);
+    }
+
     /// How long until a token is available.
     pub(crate) fn wait_time(&mut self) -> Duration {
         self.wait_for(1).unwrap_or_default()
@@ -133,9 +138,14 @@ impl IpLimits {
 
     pub(crate) fn allow_ws(&self, ip: IpAddr, bytes: usize) -> bool {
         self.with_entry(ip, |e| {
-            let has_request = e.bucket.allow();
-            let has_bytes = e.ws_bytes.allow_cost(bytes);
-            has_request && has_bytes
+            if !e.bucket.allow() {
+                return false;
+            }
+            if e.ws_bytes.allow_cost(bytes) {
+                return true;
+            }
+            e.bucket.refund(1);
+            false
         })
     }
 
@@ -259,6 +269,21 @@ mod tests {
         assert!(b.allow());
         assert!(!b.allow());
         assert_eq!(b.wait_for(1), None);
+    }
+
+    #[test]
+    fn rejected_ip_request_preserves_websocket_byte_tokens() {
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let t = IpLimits::new(&GatewayConfig {
+            ip_rate_per_sec: 0,
+            ip_rate_burst: 1,
+            ip_ws_bytes_per_sec: 0,
+            ip_ws_byte_burst: 4,
+            ..GatewayConfig::default()
+        });
+        assert!(t.allow(ip));
+        assert!(!t.allow_ws(ip, 4));
+        assert!(t.with_entry(ip, |e| e.ws_bytes.allow_cost(4)));
     }
 
     #[test]

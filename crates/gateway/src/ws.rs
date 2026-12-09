@@ -95,7 +95,7 @@ impl MdSlot {
     fn acquire(state: &AppState, ip: IpAddr) -> Option<Self> {
         if !state
             .ip_limits
-            .acquire_md(ip, state.config.md_subscriber_ip_cap())
+            .acquire_md(ip, state.config.max_md_subscribers_per_ip)
         {
             return None;
         }
@@ -452,6 +452,20 @@ async fn serve_socket_inner(
 }
 
 impl Conn {
+    fn allow_message(&mut self, bytes: usize) -> bool {
+        if !self.limiter.allow() {
+            return false;
+        }
+        if self.ws_bytes.allow_cost(bytes) {
+            if self.state.ip_limits.allow_ws(self.ip, bytes) {
+                return true;
+            }
+            self.ws_bytes.refund(bytes);
+        }
+        self.limiter.refund(1);
+        false
+    }
+
     fn read_wait(&mut self, bytes: usize) -> Option<Duration> {
         let local = self
             .limiter
@@ -570,10 +584,7 @@ impl Conn {
             Message::Binary(b) | Message::Ping(b) | Message::Pong(b) => b.len(),
             Message::Close(_) => return true,
         };
-        let has_message = self.limiter.allow();
-        let has_bytes = self.ws_bytes.allow_cost(len);
-        let has_ip_budget = self.state.ip_limits.allow_ws(self.ip, len);
-        if !(has_message && has_bytes && has_ip_budget) {
+        if !self.allow_message(len) {
             return self.rate_overrun(socket, len).await;
         }
         // The WebSocket layer handles the Ping response. Pong only refreshes liveness.

@@ -1,6 +1,6 @@
 //! Gateway settings and request validation.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use axum::http::uri::Authority;
@@ -51,12 +51,12 @@ pub struct GatewayConfig {
     /// Longest time to read the full body of a REST request that uses one.
     pub http_body_timeout: Duration,
     /// Exact browser origins allowed on WebSocket and state-changing REST routes.
-    /// WebSocket upgrades also allow origins that match the request hostname.
+    /// WebSocket upgrades also allow origins that match a non-loopback IP literal
+    /// in the Host header.
     pub allowed_origins: Vec<String>,
     /// Most concurrent market-data subscriptions (one per socket).
     pub max_md_subscribers: usize,
-    /// Configured per-IP ceiling, further capped at one sixty-fourth of
-    /// the global cap (rounded down, with a minimum of one).
+    /// Most concurrent market-data subscriptions from one IP address.
     pub max_md_subscribers_per_ip: usize,
     /// Application limit on one client message (WS text/binary or REST body).
     /// Larger messages get an error reply; the connection stays open.
@@ -156,8 +156,8 @@ impl Default for GatewayConfig {
                 .into_iter()
                 .map(|host| format_origin("http", host, Some(DEFAULT_WEB_PORT)))
                 .collect(),
-            max_md_subscribers: 256,
-            max_md_subscribers_per_ip: 4,
+            max_md_subscribers: 1024,
+            max_md_subscribers_per_ip: 32,
             max_message_bytes: 4096,
             ws_hard_limit_bytes: 16 << 10,
             rate_per_sec: 5_000,
@@ -264,7 +264,15 @@ fn origin_host(uri: &Uri) -> Option<(String, Option<u16>)> {
     ))
 }
 
-/// A serialized HTTP(S) origin and a Host header with the same hostname.
+fn ip_literal(host: &str) -> Option<IpAddr> {
+    match host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(ip) => ip.parse::<Ipv6Addr>().ok().map(IpAddr::V6),
+        None => host.parse::<Ipv4Addr>().ok().map(IpAddr::V4),
+    }
+}
+
+/// A serialized HTTP(S) origin matching the request's non-loopback IP literal.
+/// Loopback origins are checked against the exact allow-list, including port.
 pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
     let Some(origin) = origin
         .strip_prefix("http://")
@@ -279,18 +287,16 @@ pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
         return false;
     };
     match (authority_host(&origin), authority_host(&host)) {
-        (Some(origin), Some(host)) => origin.eq_ignore_ascii_case(host),
+        (Some(origin), Some(host)) => {
+            origin.eq_ignore_ascii_case(host)
+                && ip_literal(host).is_some_and(|ip| !ip.to_canonical().is_loopback())
+        }
         _ => false,
     }
 }
 
 impl GatewayConfig {
-    pub(crate) fn md_subscriber_ip_cap(&self) -> usize {
-        self.max_md_subscribers_per_ip
-            .min((self.max_md_subscribers / 64).max(1))
-    }
-
-    /// Overrides the global TCP cap and WebSocket byte budgets from the environment.
+    /// Overrides the global TCP cap, market-data caps and WebSocket byte budgets.
     /// Empty values keep the current settings. Other invalid values are logged.
     pub fn apply_transport_env(&mut self, get: impl Fn(&str) -> Option<String>) {
         fn set<T: std::str::FromStr>(
@@ -314,6 +320,16 @@ impl GatewayConfig {
         );
         set(
             &get,
+            "TICKFORGE_MAX_MD_SUBSCRIBERS",
+            &mut self.max_md_subscribers,
+        );
+        set(
+            &get,
+            "TICKFORGE_MAX_MD_SUBSCRIBERS_PER_IP",
+            &mut self.max_md_subscribers_per_ip,
+        );
+        set(
+            &get,
             "TICKFORGE_WS_BYTES_PER_SEC",
             &mut self.ws_bytes_per_sec,
         );
@@ -331,9 +347,9 @@ impl GatewayConfig {
     }
 
     /// Adds browser origins from `TICKFORGE_ALLOWED_ORIGINS` (comma-separated
-    /// HTTP(S) origins) and the host in `TICKFORGE_PUBLIC_WS`. A configured
-    /// `TICKFORGE_WEB_PORT` or concrete `TICKFORGE_PUBLISH_IP` also adds
-    /// the corresponding terminal origins.
+    /// HTTP(S) origins) and an IP literal or localhost in `TICKFORGE_PUBLIC_WS`.
+    /// A configured `TICKFORGE_WEB_PORT` or concrete `TICKFORGE_PUBLISH_IP`
+    /// also adds the corresponding terminal origins.
     pub fn apply_origin_env(&mut self, get: impl Fn(&str) -> Option<String>) {
         let mut add = |origin| {
             if !self.allowed_origins.contains(&origin) {
@@ -358,8 +374,10 @@ impl GatewayConfig {
             add(format_origin("http", &host, Some(web_port)));
         }
         if let Some(uri) = get("TICKFORGE_PUBLIC_WS").and_then(|s| s.trim().parse::<Uri>().ok()) {
+            let terminal = origin_host(&uri)
+                .filter(|(host, _)| host == "localhost" || ip_literal(host).is_some());
             if let (Some(scheme @ ("ws" | "wss")), Some((host, port))) =
-                (uri.scheme_str(), origin_host(&uri))
+                (uri.scheme_str(), terminal)
             {
                 let scheme = if scheme == "ws" { "http" } else { "https" };
                 add(format_origin(scheme, &host, port));
@@ -495,7 +513,7 @@ mod tests {
                 match k {
                     "TICKFORGE_WEB_PORT" => "3100",
                     "TICKFORGE_PUBLISH_IP" => "192.0.2.10",
-                    "TICKFORGE_PUBLIC_WS" => "wss://gateway.example.test:443/ws?x=1",
+                    "TICKFORGE_PUBLIC_WS" => "wss://192.0.2.11:443/ws?x=1",
                     "TICKFORGE_ALLOWED_ORIGINS" => {
                         "https://terminal.example.test/, *, null, https://bad.example.test/path"
                     }
@@ -508,8 +526,8 @@ mod tests {
             "http://localhost:3000",
             "http://localhost:3100",
             "http://192.0.2.10:3100",
-            "https://gateway.example.test",
-            "https://gateway.example.test:3100",
+            "https://192.0.2.11",
+            "https://192.0.2.11:3100",
             "https://terminal.example.test",
         ] {
             assert!(c.allowed_origins.iter().any(|origin| origin == allowed));
