@@ -105,6 +105,8 @@ const SEGMENT_HEADER_LEN: usize = 32;
 /// Longest command encoding (tag 3 limit order is 31 bytes); anything longer
 /// in a record length is damage.
 const MAX_COMMAND_LEN: usize = 64;
+/// Longest possible record: `len:u32 seq:u64`, the command, `check:u64`.
+const MAX_RECORD_LEN: usize = 4 + 8 + MAX_COMMAND_LEN + 8;
 const SNAPSHOT_ORDER_LEN: usize = 8 + 1 + 8 + 8 + 4 + 1;
 /// File in the journal directory that its owner holds an exclusive lock on.
 pub const LOCK_FILE: &str = "journal.lock";
@@ -543,10 +545,8 @@ where
         }
         let (seq, cmd) = match read_record(&mut r) {
             RecordRead::Record(seq, cmd) => (seq, cmd),
-            RecordRead::Incomplete => break,
-            RecordRead::Bad { end } => {
-                let after = end.unwrap_or(good);
-                torn_tail = bytes[after..].iter().all(|&b| b == 0);
+            stop => {
+                torn_tail = looks_torn(&bytes, good, &stop, expected);
                 break;
             }
         };
@@ -563,6 +563,33 @@ where
         good_len: good as u64,
         damaged: good < bytes.len(),
         torn_tail,
+    })
+}
+
+/// Whether the bytes from `good` (where reading stopped with `stop`) are the
+/// trace of an interrupted append rather than damage. They are only if no
+/// intact record for command `expected` or later starts anywhere after
+/// `good` (a damaged length field can make a frame seem to swallow the next
+/// record), and they are short (less than one record) or the frame is
+/// followed by nothing but zeros (a file extended but never written).
+fn looks_torn(bytes: &[u8], good: usize, stop: &RecordRead, expected: u64) -> bool {
+    let rest = &bytes[good..];
+    let short_or_zeros = rest.len() < MAX_RECORD_LEN
+        || match *stop {
+            RecordRead::Bad { end: Some(end) } => bytes[end..].iter().all(|&b| b == 0),
+            _ => rest.iter().all(|&b| b == 0),
+        };
+    if !short_or_zeros {
+        return false;
+    }
+    // Bounded: past the last non-zero byte no record can start, and only
+    // less than one record's worth of bytes (or one frame) precedes it.
+    let Some(last) = rest.iter().rposition(|&b| b != 0) else {
+        return true;
+    };
+    !(good + 1..=good + last).any(|pos| {
+        let mut r = Reader { bytes, pos };
+        matches!(read_record(&mut r), RecordRead::Record(seq, _) if seq >= expected)
     })
 }
 

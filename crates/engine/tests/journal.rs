@@ -662,3 +662,39 @@ fn a_failed_final_snapshot_shows_in_the_status() {
     assert!(status.failed());
     assert!(status.error().is_some());
 }
+
+#[test]
+fn a_corrupted_length_never_cuts_an_intact_record() {
+    let dir = temp_dir("badlen");
+    let commands = stream(3_000);
+    run_journaled(&config(&dir, 1_000_000), &commands);
+    fs::remove_file(files(&dir, "snap-").last().unwrap()).unwrap();
+    let segment = files(&dir, "seg-").last().unwrap().clone();
+    let full = fs::read(&segment).unwrap();
+    let bounds = record_bounds(&full);
+    // Two adjacent cancels (29 bytes each, payload length 9).
+    let k = (0..bounds.len() - 2)
+        .find(|&k| bounds[k + 1] - bounds[k] == 29 && bounds[k + 2] - bounds[k + 1] == 29)
+        .expect("two adjacent cancels");
+    let mut bad = full[..bounds[k + 2]].to_vec();
+    // One bit turns the first length 9 into 41: the frame now seems to run
+    // past the end of the file, but the second record is intact.
+    assert_eq!(bad[bounds[k]], 9);
+    bad[bounds[k]] ^= 0x20;
+    for zeros in [0, 30] {
+        let mut file = bad.clone();
+        file.extend(std::iter::repeat_n(0u8, zeros));
+        fs::write(&segment, &file).unwrap();
+        let err = journal::recover::<DenseBook>(&dir, Limits::default())
+            .expect_err("an intact record follows the damage");
+        assert!(
+            err.to_string().contains("not an interrupted write"),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read(&segment).unwrap(),
+            file,
+            "a refused recovery repaired"
+        );
+    }
+}
