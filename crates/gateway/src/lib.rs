@@ -113,17 +113,21 @@ impl AppState {
         }
     }
 
-    /// Tells the bridge a session ended.
+    /// Tells the bridge a session ended. The messages are sent from a task of
+    /// their own: the session record is already gone, so if they were lost
+    /// with the caller (an HTTP request dropped while it waits for room in
+    /// the bridge's queue) nothing would cancel the owner's orders.
     async fn session_ended(&self, ended: Ended, cancel: bool) {
-        if cancel {
-            let _ = self.bridge.send(BridgeMsg::OwnerClosed(ended.owner)).await;
-        }
-        if ended.ephemeral {
-            let _ = self
-                .bridge
-                .send(BridgeMsg::AccountClosed(ended.account))
-                .await;
-        }
+        let bridge = self.bridge.clone();
+        let task = tokio::spawn(async move {
+            if cancel {
+                let _ = bridge.send(BridgeMsg::OwnerClosed(ended.owner)).await;
+            }
+            if ended.ephemeral {
+                let _ = bridge.send(BridgeMsg::AccountClosed(ended.account)).await;
+            }
+        });
+        let _ = task.await;
     }
 
     /// The market-data mirror.
@@ -796,6 +800,42 @@ mod tests {
         assert_eq!(named.status(), StatusCode::SERVICE_UNAVAILABLE);
         let session = create_session(State(state.clone()), ClientIp(ip), Bytes::new()).await;
         assert_eq!(session.status(), StatusCode::SERVICE_UNAVAILABLE);
+        gateway.shutdown().await;
+    }
+
+    /// `DELETE /session` dropped while it waits for room in the bridge's
+    /// queue: the owner's orders must still be cancelled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_session_delete_still_closes_the_owner() {
+        let gateway = Gateway::start(GatewayConfig::default()).unwrap();
+        let mut state = gateway.state().clone();
+        let (tx, mut rx) = mpsc::channel(1);
+        state.bridge = tx;
+        state.bridge.try_send(BridgeMsg::AccountClosed(0)).unwrap(); // full
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let account = state.accounts.ephemeral(state.next_session_id(), ip);
+        let owner = state.next_session_id();
+        let token = state
+            .rest_sessions
+            .create(owner, ip, account.unwrap())
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let delete = end_session(State(state.clone()), headers);
+        let _ = tokio::time::timeout(Duration::from_millis(50), delete).await;
+        let mut closed = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !closed && Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+                Ok(Some(BridgeMsg::OwnerClosed(id))) => closed = id == owner,
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => break,
+            }
+        }
+        assert!(closed, "OwnerClosed was lost with the request");
         gateway.shutdown().await;
     }
 }
