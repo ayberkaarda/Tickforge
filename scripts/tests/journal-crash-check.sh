@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# scripts/journal-crash.sh against fake `docker` and `curl`: recovery after the
-# kill must reach the journal's written sequence read just before it (less
+# scripts/journal-crash.sh against fake `docker` and `curl`: the journal's
+# written sequence must grow while the bots trade, and recovery after the
+# kill must reach the value read just before it (less
 # CRASH_LOSS_BOUND), from a recovery line of this restart, and the engine must
 # then move past it.
 #
@@ -29,10 +30,16 @@ case " $* " in
 esac
 exit 0
 FAKE
-# /stats reports the journal at FAKE_WRITTEN; /book is at FAKE_AFTER once the
+# /stats reports the journal at FAKE_WRITTEN less FAKE_GROWTH (default 1) on
+# its first read and at FAKE_WRITTEN after that; /book is at FAKE_AFTER once the
 # gateway was killed and restarted, after failing FAKE_BOOK_FAILS times.
 cat >"$tmp/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
+if [[ "${*: -1}" == */stats && "$FAKE_WRITTEN" =~ ^[0-9]+$ && ! -e "$FAKE_DIR/stats-read" ]]; then
+  touch "$FAKE_DIR/stats-read"
+  FAKE_WRITTEN=$((FAKE_WRITTEN - ${FAKE_GROWTH:-1}))
+  ((FAKE_WRITTEN >= 0)) || FAKE_WRITTEN=0
+fi
 if [[ "${*: -1}" == */book* && -e "$FAKE_DIR/killed" ]]; then
   n="$(cat "$FAKE_DIR/book-calls" 2>/dev/null || echo 0)"
   echo $((n + 1)) >"$FAKE_DIR/book-calls"
@@ -55,7 +62,7 @@ fails=0
 # engine sequence after it. Prints the exit status.
 scenario() {
   local written="$1" recovered="$2" after="$3" status=0
-  rm -f "$tmp/killed" "$tmp/book-calls"
+  rm -f "$tmp/killed" "$tmp/book-calls" "$tmp/stats-read"
   PATH="$tmp/bin:$PATH" FAKE_DIR="$tmp" FAKE_WRITTEN="$written" FAKE_RECOVERED="$recovered" \
     FAKE_AFTER="$after" FAKE_OLD="${FAKE_OLD:-999999}" \
     bash "$root/scripts/journal-crash.sh" >"$tmp/out.log" 2>&1 || status=$?
@@ -82,6 +89,8 @@ check "acceptsFullRecovery" test "$(scenario 50000 50000 50001)" -eq 0
 check "acceptsLossWithinConfiguredBound" test "$(CRASH_LOSS_BOUND=16 scenario 100 90 101)" -eq 0
 check "rejectsLossBeyondConfiguredBound" test "$(CRASH_LOSS_BOUND=16 scenario 100 80 101)" -ne 0
 check "rejectsNoJournalProgressBeforeTheCrash" test "$(scenario 0 40 41)" -ne 0
+check "rejectsWrittenSeqThatDoesNotMoveBeforeTheKill" test "$(FAKE_GROWTH=0 scenario 100 100 101)" -ne 0
+check "  ...and did not kill the gateway" not_killed
 check "rejectsGatewayWithoutJournalProgress" test "$(FAKE_NO_JOURNAL=1 scenario 100 100 101)" -ne 0
 check "ignoresRecoveryLineFromAnEarlierStart" test "$(FAKE_OLD=100 scenario 100 '' 101)" -ne 0
 check "rejectsEngineThatDoesNotMoveOn" test "$(scenario 100 100 100)" -ne 0
