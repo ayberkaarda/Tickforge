@@ -22,6 +22,7 @@ services:
       TICKFORGE_IP_WS_BYTES_PER_SEC: ${TICKFORGE_IP_WS_BYTES_PER_SEC:-}
       TICKFORGE_IP_WS_BYTE_BURST: ${TICKFORGE_IP_WS_BYTE_BURST:-}
       TICKFORGE_RISK_REFERENCE_PRICE: "${TICKFORGE_BOTS_START_PRICE:-10000}"
+      TICKFORGE_RISK_REFERENCE_COLLAR_BPS: ${TICKFORGE_RISK_REFERENCE_COLLAR_BPS:-2000}
       RUST_LOG: info
       # OTLP/HTTP export of traces and metrics. The collector only runs with
       # the `observability` profile; without it, export fails quietly and

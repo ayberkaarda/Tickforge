@@ -50,6 +50,7 @@ use crate::md::L2Book;
 use crate::protocol::Reason;
 
 const DEFAULT_REFERENCE_TRADE_TTL_S: u64 = 60;
+const DEFAULT_REFERENCE_COLLAR_BPS: u32 = 2_000;
 
 /// Risk limits. Every limit is per order or per account; `0` disables it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +75,10 @@ pub struct RiskConfig {
     /// Opening and fallback anchor in ticks when no trade anchor is available.
     /// Unset by default.
     pub reference_price: Option<i64>,
+    /// Hard limit, in basis points of `reference_price`, on how far the anchor
+    /// and the band's reference may move from `reference_price`, 1 to 10,000;
+    /// no effect without a `reference_price`.
+    pub reference_collar_bps: u32,
     /// Largest long or short exposure of an account in lots (position plus
     /// open orders on the side that would grow it). Reject: `position_limit`.
     pub max_position: i64,
@@ -90,6 +95,7 @@ impl Default for RiskConfig {
             price_band_ticks: 50,
             reference_trade_ttl_s: DEFAULT_REFERENCE_TRADE_TTL_S,
             reference_price: None,
+            reference_collar_bps: DEFAULT_REFERENCE_COLLAR_BPS,
             max_position: 100_000,
         }
     }
@@ -106,12 +112,14 @@ impl RiskConfig {
             price_band_ticks: 0,
             reference_trade_ttl_s: DEFAULT_REFERENCE_TRADE_TTL_S,
             reference_price: None,
+            reference_collar_bps: DEFAULT_REFERENCE_COLLAR_BPS,
             max_position: 0,
         }
     }
 
     /// Checks that risk limits are non-negative, an enabled band has a tick
-    /// floor of at least 1, and any configured reference price is positive.
+    /// floor of at least 1, any configured reference price is positive and
+    /// the reference collar is 1 to 10,000 basis points.
     ///
     /// # Errors
     /// A description of the invalid setting.
@@ -125,6 +133,12 @@ impl RiskConfig {
         }
         if let Some(price) = self.reference_price.filter(|&price| price <= 0) {
             return Err(format!("reference_price must be > 0 (got {price})"));
+        }
+        if !(1..=10_000).contains(&self.reference_collar_bps) {
+            return Err(format!(
+                "reference_collar_bps must be in 1..=10000 (got {})",
+                self.reference_collar_bps
+            ));
         }
         for (name, v) in [
             ("max_order_size", self.max_order_size),
@@ -147,6 +161,18 @@ impl RiskConfig {
         let pct = i64::try_from(pct).unwrap_or(i64::MAX);
         // `validate` keeps the tick floor >= 1; never a zero-width band.
         Some(pct.max(self.price_band_ticks).max(1))
+    }
+
+    /// `price` held within the collar around the configured reference price.
+    fn collar(&self, price: i64) -> i64 {
+        self.reference_price.map_or(price, |reference| {
+            let width = i128::from(reference) * i128::from(self.reference_collar_bps) / 10_000;
+            let width = i64::try_from(width).unwrap_or(i64::MAX).max(1);
+            price.clamp(
+                reference.saturating_sub(width),
+                reference.saturating_add(width),
+            )
+        })
     }
 }
 
@@ -271,20 +297,40 @@ impl Risk {
     }
 
     /// Use the mid when present, bounded by the anchor's band. On a one-sided
-    /// or empty book, use the anchor directly.
+    /// or empty book, use the anchor directly. Both stay within the collar
+    /// around the configured reference price.
     fn reference_at(&self, mid: Option<i64>, now: Instant) -> Option<i64> {
         let trade = if mid.is_some() {
             self.last_trade.map(|(price, _)| price)
         } else {
             self.recent_trade(now)
         };
-        let anchor = trade.or(self.config.reference_price);
-        match (mid, anchor) {
+        let anchor = trade
+            .or(self.config.reference_price)
+            .map(|price| self.config.collar(price));
+        let reference = match (mid, anchor) {
             (Some(mid), Some(anchor)) => Some(self.config.band(anchor).map_or(mid, |width| {
                 mid.clamp(anchor.saturating_sub(width), anchor.saturating_add(width))
             })),
             _ => mid.or(anchor),
-        }
+        };
+        reference.map(|price| self.config.collar(price))
+    }
+
+    /// Whether the book shows bids and asks from accounts other than the two
+    /// distinct `parties`.
+    fn two_sided_without(&self, parties: [Option<u64>; 2]) -> bool {
+        let others = |side: Side, levels: &BTreeMap<i64, i64>| {
+            levels.iter().any(|(price, &qty)| {
+                let own: i64 = parties
+                    .iter()
+                    .flatten()
+                    .filter_map(|p| self.accounts.get(p)?.resting[idx(side)].get(price))
+                    .sum();
+                qty > own
+            })
+        };
+        others(Side::Buy, &self.book.bids) && others(Side::Sell, &self.book.asks)
     }
 
     /// Estimated sweep of a market order of `qty` on `side`: (cost in ticks x
@@ -475,6 +521,14 @@ impl Risk {
         }
     }
 
+    /// A gone order's `(price, lots)` left the book. Unlike [`Self::reshow`],
+    /// this never brings back an account that was already dropped.
+    pub(crate) fn unshow(&mut self, owner: u64, side: Side, (price, qty): (i64, i64)) {
+        if let Some(a) = self.accounts.get_mut(&owner) {
+            a.show(side, Some(price), -qty);
+        }
+    }
+
     /// The open quantity of a live order changed by `delta` (amend applied).
     pub(crate) fn resized(&mut self, owner: u64, side: Side, delta: i64) {
         self.account(owner).open[idx(side)] += delta;
@@ -540,13 +594,20 @@ impl Risk {
         }
     }
 
-    /// Only an in-band trade between distinct accounts on a two-sided book
-    /// can refresh the anchor. Trade events precede the filled level's delta.
-    pub(crate) fn on_trade(&mut self, price: i64, same_account: bool) {
+    /// Only an in-band trade between distinct accounts can refresh the
+    /// anchor, and only while the book is two-sided without the orders of
+    /// the two accounts that traded: on a book only they quote, the trade
+    /// executes but leaves the anchor alone. Trade events precede the filled
+    /// level's delta. `maker` and `taker` are the accounts, when known.
+    pub(crate) fn on_trade(&mut self, price: i64, maker: Option<u64>, taker: Option<u64>) {
+        let same_account = maker.is_some() && maker == taker;
         if same_account || self.config.reference_trade_ttl_s == 0 {
             return;
         }
         let Some(mid) = self.mid() else { return };
+        if !self.two_sided_without([maker, taker]) {
+            return;
+        }
         let now = Instant::now();
         if !self.outside_band(self.reference_at(Some(mid), now), price) {
             self.last_trade = Some((price, now));
@@ -598,7 +659,7 @@ mod tests {
             Ok(())
         );
         r.opened(2, Side::Buy, 1);
-        r.on_trade(off_market, false);
+        r.on_trade(off_market, Some(1), Some(2));
         r.filled(1, Side::Sell, 1);
         r.filled(2, Side::Buy, 1);
         r.on_level(Side::Sell, off_market, 0);
@@ -623,9 +684,9 @@ mod tests {
         r.on_level(Side::Buy, 98, 5);
         assert_eq!(r.reference(), None);
         r.on_level(Side::Sell, 103, 5);
-        r.on_trade(103, true);
+        r.on_trade(103, Some(1), Some(1));
         assert!(r.last_trade.is_none());
-        r.on_trade(103, false);
+        r.on_trade(103, Some(1), Some(2));
         assert_eq!(r.reference(), Some(100), "two-sided book: mid");
         // 10% of 100 = 10 ticks.
         assert_eq!(
@@ -687,7 +748,7 @@ mod tests {
                 r.check_new(2, Side::Buy, (OrderKind::Market, StpMode::None), 1),
                 Ok(())
             );
-            r.on_trade(ask, false);
+            r.on_trade(ask, Some(1), Some(2));
             assert_eq!(r.reference(), Some(bid + (ask - bid) / 2));
             r.on_level(Side::Sell, ask, 0);
             r.on_level(Side::Buy, bid, 0);
@@ -705,19 +766,20 @@ mod tests {
             price_band_bps: 0,
             price_band_ticks: 10,
             reference_price: Some(100),
+            reference_collar_bps: 10_000,
             ..cfg()
         });
         r.on_level(Side::Buy, 115, 1);
         r.on_level(Side::Sell, 125, 1);
         // The raw mid of 120 would qualify this trade. The reference of 110 does not.
-        r.on_trade(125, false);
+        r.on_trade(125, Some(1), Some(2));
         assert!(r.last_trade.is_none());
         assert_eq!(r.reference(), Some(110));
 
         r.on_level(Side::Sell, 125, 0);
         r.on_level(Side::Sell, 150, 1);
         // The bid is now outside the raw mid's band and inside the clamped band.
-        r.on_trade(115, false);
+        r.on_trade(115, Some(1), Some(2));
         assert_eq!(r.last_trade.map(|(price, _)| price), Some(115));
         assert_eq!(r.reference(), Some(125));
         r.on_level(Side::Sell, 150, 0);
@@ -760,7 +822,7 @@ mod tests {
                 "taker can cross after the TTL"
             );
         }
-        r.on_trade(12_157, false);
+        r.on_trade(12_157, Some(1), Some(2));
         assert_eq!(r.last_trade.map(|(price, _)| price), Some(12_157));
     }
 
@@ -819,18 +881,89 @@ mod tests {
         assert_eq!(r.reference(), Some(10_000));
     }
 
+    /// Rests `qty` of account `owner` at `price` as the bridge would.
+    fn rest(r: &mut Risk, owner: u64, side: Side, price: i64, qty: i64) {
+        r.opened(owner, side, qty);
+        r.reshow(owner, side, None, Some((price, qty)));
+        let level = match side {
+            Side::Buy => r.book.bids.get(&price),
+            Side::Sell => r.book.asks.get(&price),
+        };
+        let level = level.copied().unwrap_or(0);
+        r.on_level(side, price, level + qty);
+    }
+
+    #[test]
+    fn trades_refresh_the_anchor_only_on_a_book_others_quote() {
+        let mut r = Risk::new(RiskConfig {
+            reference_price: Some(10_000),
+            ..RiskConfig::default()
+        });
+        // Only the two trading accounts quote: the trade leaves the anchor.
+        rest(&mut r, 1, Side::Buy, 10_100, 1);
+        rest(&mut r, 1, Side::Sell, 10_200, 1);
+        rest(&mut r, 2, Side::Buy, 10_000, 1);
+        r.on_trade(10_200, Some(1), Some(2));
+        assert_eq!(r.last_trade, None);
+        // A third account's bid alone is still not a two-sided book.
+        rest(&mut r, 3, Side::Buy, 10_100, 1);
+        r.on_trade(10_200, Some(1), Some(2));
+        assert_eq!(r.last_trade, None);
+        // Its ask, even at a level the traders share, makes it two-sided.
+        rest(&mut r, 3, Side::Sell, 10_200, 1);
+        r.on_trade(10_200, Some(1), Some(2));
+        assert_eq!(r.last_trade.map(|(price, _)| price), Some(10_200));
+    }
+
+    #[test]
+    fn the_collar_bounds_anchor_and_reference() {
+        let mut r = Risk::new(RiskConfig {
+            reference_price: Some(10_000),
+            ..RiskConfig::default()
+        });
+        // Default collar 20%: 8,000..=12,000.
+        r.last_trade = Some((13_000, Instant::now()));
+        r.on_level(Side::Buy, 12_900, 1);
+        assert_eq!(r.reference(), Some(12_000));
+        assert_eq!(
+            r.check_new(1, Side::Buy, (limit(12_601), StpMode::None), 1),
+            Err(Reason::PriceBand)
+        );
+        r.on_level(Side::Sell, 13_100, 1);
+        assert_eq!(
+            r.reference(),
+            Some(12_000),
+            "a clamped mid stays inside too"
+        );
+        // A qualifying trade outside the collar cannot carry the anchor out.
+        r.on_trade(12_600, Some(1), Some(2));
+        assert_eq!(r.reference(), Some(12_000));
+        r.on_level(Side::Buy, 12_900, 0);
+        r.on_level(Side::Sell, 13_100, 0);
+        r.on_level(Side::Buy, 7_000, 1);
+        r.last_trade = Some((5_000, Instant::now()));
+        assert_eq!(r.reference(), Some(8_000));
+        assert_eq!(
+            r.check_new(1, Side::Sell, (limit(7_599), StpMode::None), 1),
+            Err(Reason::PriceBand)
+        );
+        // Without a configured reference the collar has no effect.
+        r.config.reference_price = None;
+        assert_eq!(r.reference(), Some(5_000));
+    }
+
     #[test]
     fn trade_reference_expires_and_unqualified_trades_do_not_refresh_it() {
         let mut r = Risk::new(cfg());
         r.on_level(Side::Buy, 95, 1);
         r.on_level(Side::Sell, 105, 1);
-        r.on_trade(105, false);
+        r.on_trade(105, Some(1), Some(2));
         let (_, traded_at) = r.last_trade.unwrap();
 
-        r.on_trade(111, false); // Outside the two-sided band.
+        r.on_trade(111, Some(1), Some(2)); // Outside the two-sided band.
         r.on_level(Side::Buy, 95, 0);
         r.on_level(Side::Sell, 106, 1);
-        r.on_trade(106, false); // Within the fallback band, but the book is one-sided.
+        r.on_trade(106, Some(1), Some(2)); // Within the fallback band, but the book is one-sided.
         assert_eq!(r.last_trade, Some((105, traded_at)));
 
         // The age runs from the moment the book stopped being two-sided.
@@ -865,6 +998,11 @@ mod tests {
             ..RiskConfig::disabled()
         };
         assert!(ticks_only.validate().is_ok());
+        let no_collar = RiskConfig {
+            reference_collar_bps: 0,
+            ..RiskConfig::default()
+        };
+        assert!(no_collar.validate().is_err());
         let negative = RiskConfig {
             max_position: -1,
             ..RiskConfig::disabled()
@@ -981,7 +1119,7 @@ mod tests {
         let mut r = Risk::new(cfg());
         r.on_level(Side::Buy, 95, 1);
         r.on_level(Side::Sell, 100, 1);
-        r.on_trade(100, false);
+        r.on_trade(100, Some(1), Some(2));
         r.on_level(Side::Buy, 95, 0); // one-sided book: reference 100, band 90..=110
         r.on_level(Side::Sell, 85, 1);
         assert_eq!(
