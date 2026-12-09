@@ -206,18 +206,31 @@ band, notional, position; the first failure is reported. `qty_too_large` (the
 protocol cap `max_order_qty`, 1,000,000) is checked earlier and is not a risk
 limit.
 
-**Price band.** The gateway first uses the two-sided book's mid (rounded down),
-then the most recent eligible trade, then `TICKFORGE_RISK_REFERENCE_PRICE`
-(positive ticks, unset by default). A trade qualifies when it is between
-different accounts and inside the two-sided band observed at the trade event.
-It expires after
-`TICKFORGE_RISK_REFERENCE_TRADE_TTL_S` seconds (default `60`, `0` disables the
-trade fallback). The band extends by the larger of `price_band_bps` of the
-reference and `price_band_ticks` in either direction, including for the first
-quote on either side. With no reference, limit prices skip the band and the
-market band uses the best opposite price in the estimated sweep. A market
-order on a one-sided book can therefore fill at an extreme price before the
-first eligible trade or after the trade fallback expires.
+**Price band.** The anchor is the most recent eligible trade, falling back to
+`TICKFORGE_RISK_REFERENCE_PRICE` (positive ticks up to `max_price`, unset by
+default). The reference is the two-sided book's mid (rounded down), clamped
+to one band on either side of the anchor when present. A one-sided or empty
+book uses the anchor directly. A trade qualifies when it is between different
+accounts and inside the band around the two-sided reference at the trade
+event. The trade anchor expires only on a one-sided or empty book, once
+`TICKFORGE_RISK_REFERENCE_TRADE_TTL_S` seconds have elapsed since the trade
+(default `60`, `0` disables the trade anchor). A two-sided book keeps its trade
+anchor through quiet periods. Each band extends in either direction by the
+larger of `price_band_bps` of its center and `price_band_ticks`, and order
+checks apply to the first quote on either side. With no reference, limit
+prices skip the band and the market band uses the best opposite price in the
+estimated sweep. A market order on a one-sided book can therefore fill at an
+extreme price before the first eligible trade or after the trade anchor
+expires when the opening reference is unset.
+
+Two colluding accounts can move the anchor up to one band from the reference
+that qualifies each crossing trade. The movement is cumulative because each
+qualifying trade sets the anchor for the next one. When the clamped reference
+is already at the edge of the old anchor's band, one trade can move the anchor
+by roughly two bands from its previous value. If the market has drifted beyond
+the configured band when the gateway opens with an empty book, the operator
+must update `TICKFORGE_RISK_REFERENCE_PRICE` and restart the gateway to admit
+opening quotes at the market price.
 
 **Market orders.** A market order has no price, so the gateway estimates its
 sweep on the book as of the last engine event it has processed: it walks the

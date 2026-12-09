@@ -235,6 +235,37 @@ async fn opening_quotes_use_configured_reference() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t5_single_account_cannot_walk_the_mid_past_the_reference() {
+    let srv = start(config(RiskConfig {
+        reference_price: Some(10_000),
+        ..RiskConfig::default()
+    }))
+    .await;
+    let mut walker = srv.ws("/ws").await;
+    let mut ask = rest_on(&mut walker, limit(1, "sell", 10_001, 1)).await;
+    let mut bid = rest_on(&mut walker, limit(2, "buy", 9_999, 1)).await;
+
+    // Step the ask to the band edge and bring the bid up just below it.
+    // The cancels also let the bridge process the preceding book updates.
+    for (cid, ask_price, bid_price) in [(3, 10_500, 10_499), (5, 11_023, 11_022)] {
+        let next_ask = rest_on(&mut walker, limit(cid, "sell", ask_price, 1)).await;
+        cancel(&mut walker, ask).await;
+        ask = next_ask;
+        let next_bid = rest_on(&mut walker, limit(cid + 1, "buy", bid_price, 1)).await;
+        cancel(&mut walker, bid).await;
+        bid = next_bid;
+    }
+
+    // The book's raw mid is 11,022, but the band must still allow 10,000.
+    let mut honest = srv.ws("/ws").await;
+    honest.send_json(limit(1, "buy", 10_000, 10)).await;
+    let r = report(&mut honest).await;
+    assert_eq!((r.kind, r.reason), (ReportKind::Ack, None), "{r:?}");
+    rejected(&mut walker, limit(7, "sell", 11_573, 1), Reason::PriceBand).await;
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_trade_falls_back_to_configured_reference() {
     for configured in [false, true] {
         let mut c = config(RiskConfig {
@@ -355,7 +386,11 @@ async fn position_limit_counts_fills_and_open_orders_and_resets_on_cancel() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_limits_leave_ordinary_and_sweep_sized_orders_alone() {
-    let srv = start(GatewayConfig::default()).await;
+    let srv = start(config(RiskConfig {
+        reference_price: Some(10_000),
+        ..RiskConfig::default()
+    }))
+    .await;
     let mut maker = srv.ws("/ws").await;
     let mut whale = srv.ws("/ws").await;
     // A deep ladder like the demo makers', then a five-level sweep.

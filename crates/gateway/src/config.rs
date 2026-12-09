@@ -401,9 +401,9 @@ impl GatewayConfig {
     /// settings from `get` (the
     /// process environment in the binary): see [`RISK_ENV`]. Numbers are
     /// non-negative integers (`0` disables a limit). An opening reference
-    /// price must be positive. The STP mode is `none`, `cancel_newest`,
-    /// `cancel_oldest` or `cancel_both`. Invalid values are logged and keep
-    /// the current setting.
+    /// price must be positive and at most `max_price`. The STP mode is `none`,
+    /// `cancel_newest`, `cancel_oldest` or `cancel_both`. Invalid values are
+    /// logged and keep the current setting.
     pub fn apply_risk_env(&mut self, get: impl Fn(&str) -> Option<String>) {
         fn num<T: std::str::FromStr + Default + PartialOrd>(
             key: &str,
@@ -430,7 +430,9 @@ impl GatewayConfig {
         let key = RISK_ENV[9];
         if let Some(raw) = get(key) {
             match raw.trim().parse::<i64>() {
-                Ok(price) if price > 0 => r.reference_price = Some(price),
+                Ok(price) if self.check_price(price).is_ok() => {
+                    self.risk.reference_price = Some(price);
+                }
                 _ => tracing::warn!(key, value = %raw, "invalid value, keeping the default"),
             }
         }
@@ -442,6 +444,17 @@ impl GatewayConfig {
                 }
             }
         }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        self.risk.validate()?;
+        if let Some(price) = self.risk.reference_price.filter(|&p| p > self.max_price) {
+            return Err(format!(
+                "reference_price must be <= max_price ({}) (got {price})",
+                self.max_price
+            ));
+        }
+        Ok(())
     }
 
     fn check_qty(&self, qty: i64) -> Result<Qty, Reason> {
@@ -601,6 +614,23 @@ mod tests {
         }
         c.risk.reference_price = Some(0);
         assert!(c.risk.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn reference_price_above_max_price_is_rejected() {
+        let mut c = GatewayConfig {
+            max_price: 10_000,
+            ..GatewayConfig::default()
+        };
+        c.apply_risk_env(|k| (k == RISK_ENV[9]).then(|| "10000".to_owned()));
+        assert_eq!(c.risk.reference_price, Some(10_000));
+        c.apply_risk_env(|k| (k == RISK_ENV[9]).then(|| "10001".to_owned()));
+        assert_eq!(c.risk.reference_price, Some(10_000));
+
+        c.risk.reference_price = Some(10_001);
+        let error = crate::Gateway::start(c).expect_err("reference exceeds max_price");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("reference_price"));
     }
 
     #[test]
