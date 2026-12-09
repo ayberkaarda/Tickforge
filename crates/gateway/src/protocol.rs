@@ -521,6 +521,10 @@ pub struct LatencyLab {
     pub window_s: u64,
     /// The most recent completed window.
     pub window: LatencyHistogram,
+    /// Number of `window` since the gateway started (0 before the first
+    /// window completed). Consecutive windows differ by 1; a larger step
+    /// means idle windows were skipped.
+    pub window_index: u64,
     /// Every command since the gateway started.
     pub cumulative: LatencyHistogram,
     /// One point per second, oldest first, at most [`LATENCY_SERIES_LEN`].
@@ -557,6 +561,11 @@ pub struct StatsResponse {
     /// included). Absent in responses of older gateways.
     #[serde(default)]
     pub rejects: std::collections::BTreeMap<String, u64>,
+    /// Last engine command the input journal has handed to the operating
+    /// system, which a crash of the process does not lose. Absent without a
+    /// journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_written_seq: Option<u64>,
 }
 
 #[cfg(test)]

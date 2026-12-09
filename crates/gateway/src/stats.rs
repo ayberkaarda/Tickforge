@@ -19,9 +19,10 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use engine::journal::JournalStatus;
 use hdrhistogram::Histogram;
 use opentelemetry::metrics::Histogram as OtelHistogram;
 use opentelemetry::KeyValue;
@@ -296,6 +297,9 @@ struct Rolling {
     last: Histogram<u64>,
     /// Start of `current`'s window.
     started: Instant,
+    /// Number of `current`'s window since start (the first is 1), so `last`
+    /// is window `index - 1`.
+    index: u64,
 }
 
 impl Rolling {
@@ -306,7 +310,14 @@ impl Rolling {
             current: h(),
             last: h(),
             started: Instant::now(),
+            index: 1,
         }
+    }
+
+    /// Number of the window `last` holds: 0 before the first one completed,
+    /// then one more per window, skipped (idle) windows included.
+    fn last_index(&self) -> u64 {
+        self.index - 1
     }
 
     /// Moves to the window containing `now`.
@@ -318,10 +329,15 @@ impl Rolling {
         if elapsed < 2 * ROLLING_WINDOW {
             std::mem::swap(&mut self.current, &mut self.last);
             self.started += ROLLING_WINDOW;
+            self.index += 1;
         } else {
             // Idle for more than a whole window: the last window was empty.
             self.last.reset();
             self.started = now;
+            let windows = elapsed.as_nanos() / ROLLING_WINDOW.as_nanos();
+            self.index = self
+                .index
+                .saturating_add(u64::try_from(windows).unwrap_or(u64::MAX));
         }
         self.current.reset();
     }
@@ -376,6 +392,8 @@ pub struct Stats {
     bridge_slow: [AtomicU64; BRIDGE_TIMERS],
     pub(crate) connections: AtomicUsize,
     pub(crate) md_subscribers: AtomicUsize,
+    /// The input journal's progress, when the engine is journaled.
+    journal: OnceLock<Arc<JournalStatus>>,
 }
 
 impl Default for Stats {
@@ -414,7 +432,19 @@ impl Stats {
             bridge_slow: Default::default(),
             connections: AtomicUsize::new(0),
             md_subscribers: AtomicUsize::new(0),
+            journal: OnceLock::new(),
         }
+    }
+
+    /// Reports the progress of the engine's input journal in `/stats`.
+    pub(crate) fn set_journal(&self, status: Arc<JournalStatus>) {
+        let _ = self.journal.set(status);
+    }
+
+    /// Last command the journal handed to the OS, `None` without a journal.
+    #[must_use]
+    pub fn journal_written_seq(&self) -> Option<u64> {
+        self.journal.get().map(|j| j.written_seq())
     }
 
     /// Counts a command handed to the engine.
@@ -559,9 +589,13 @@ impl Stats {
     /// outbound) ring sizes.
     #[must_use]
     pub fn lab(&self, capacities: (usize, usize)) -> LatencyLab {
-        let (window, cumulative) = {
+        let (window, window_index, cumulative) = {
             let t = self.refresh();
-            (histogram(&t.rolling.last), histogram(&t.cumulative))
+            (
+                histogram(&t.rolling.last),
+                t.rolling.last_index(),
+                histogram(&t.cumulative),
+            )
         };
         let series = self
             .series
@@ -579,6 +613,7 @@ impl Stats {
             buckets_per_octave: LATENCY_BUCKETS_PER_OCTAVE,
             window_s: ROLLING_WINDOW.as_secs(),
             window,
+            window_index,
             cumulative,
             series,
             rings: Rings {
@@ -785,6 +820,23 @@ mod tests {
         // Idle for longer than a window: nothing is reported.
         r.rotate(t0 + 10 * ROLLING_WINDOW);
         assert_eq!((r.current.len(), r.last.len()), (0, 0));
+    }
+
+    #[test]
+    fn rolling_window_numbers_each_completed_window() {
+        let mut r = Rolling::new();
+        let t0 = r.started;
+        assert_eq!(r.last_index(), 0);
+        r.rotate(t0 + ROLLING_WINDOW / 2);
+        assert_eq!(r.last_index(), 0);
+        r.rotate(t0 + ROLLING_WINDOW);
+        assert_eq!(r.last_index(), 1);
+        r.rotate(t0 + 2 * ROLLING_WINDOW + ROLLING_WINDOW / 3);
+        assert_eq!(r.last_index(), 2);
+        // Idle for eight whole windows: the numbering skips the windows nobody saw.
+        r.rotate(t0 + 10 * ROLLING_WINDOW);
+        assert_eq!(r.last_index(), 10);
+        assert_eq!(Stats::new().lab((2, 2)).window_index, 0);
     }
 
     #[test]

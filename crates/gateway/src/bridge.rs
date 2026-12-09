@@ -229,6 +229,9 @@ pub(crate) fn start(
     stats: Arc<Stats>,
 ) -> io::Result<(mpsc::Sender<BridgeMsg>, JoinHandle<()>)> {
     let started = start_engine(config)?;
+    if let Some(journal) = &started.journal {
+        stats.set_journal(journal.status());
+    }
     let (sender, events, engine) = (started.sender, started.events, started.engine);
     let (tx, inbox) = mpsc::channel(config.command_queue.max(1));
     let bridge = Bridge {
