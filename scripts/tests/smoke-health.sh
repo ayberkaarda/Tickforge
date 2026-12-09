@@ -56,6 +56,8 @@ cases() {
   check "$via rejectsTrailingGarbage" test "$(smoke '{"status":"ok"} garbage')" -ne 0
   check "$via rejectsOkWithNewline" test "$(smoke '{"status":"ok\\n"}')" -ne 0
   check "$via rejectsArray" test "$(smoke '[{"status":"ok"}]')" -ne 0
+  # A raw NUL byte (printf turns \0 into one) must reach the parser, which refuses it.
+  check "$via rejectsRawNulInStatus" test "$(smoke '{"status":"o\0k"}')" -ne 0
 }
 
 if command -v jq >/dev/null 2>&1; then
