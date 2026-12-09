@@ -1,7 +1,9 @@
 //! Gateway settings and request validation.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
+use axum::http::Uri;
 use engine::journal::JournalConfig;
 use engine::{EngineConfig, OrderKind, Price, Qty};
 
@@ -39,19 +41,29 @@ pub struct GatewayConfig {
     pub max_connections: usize,
     /// Most concurrent WebSocket connections from one IP address.
     pub max_connections_per_ip: usize,
+    /// Most open TCP connections from one IP, including upgraded sockets.
+    pub max_tcp_connections_per_ip: usize,
+    /// Longest time to receive a complete HTTP/1 request header.
+    pub http_header_timeout: Duration,
+    /// Longest time to read the full body of a REST request that uses one.
+    pub http_body_timeout: Duration,
+    /// Exact browser origins allowed on WebSocket and state-changing REST routes.
+    pub allowed_origins: Vec<String>,
     /// Most concurrent market-data subscriptions (one per socket).
     pub max_md_subscribers: usize,
+    /// Most concurrent market-data subscriptions from one IP address.
+    pub max_md_subscribers_per_ip: usize,
     /// Application limit on one client message (WS text/binary or REST body).
     /// Larger messages get an error reply; the connection stays open.
     pub max_message_bytes: usize,
     /// Protocol limit on one WebSocket message. Larger ones close the socket.
     pub ws_hard_limit_bytes: usize,
-    /// Sustained messages per second per connection.
+    /// Sustained WebSocket text and binary messages per second per connection.
     pub rate_per_sec: u32,
     /// Burst size of the per-connection token bucket.
     pub rate_burst: u32,
-    /// Sustained requests per second per client IP, shared by every WebSocket
-    /// message and REST request from that address.
+    /// Sustained requests per second per client IP, shared by WebSocket text
+    /// and binary messages and rate-limited HTTP routes.
     pub ip_rate_per_sec: u32,
     /// Burst size of the per-IP token bucket.
     pub ip_rate_burst: u32,
@@ -122,7 +134,15 @@ impl Default for GatewayConfig {
             md_buffer: 1 << 16,
             max_connections: 1024,
             max_connections_per_ip: 64,
+            max_tcp_connections_per_ip: 128,
+            http_header_timeout: Duration::from_secs(5),
+            http_body_timeout: Duration::from_secs(5),
+            allowed_origins: LOCAL_TERMINAL_HOSTS
+                .into_iter()
+                .map(|host| format_origin("http", host, Some(DEFAULT_WEB_PORT)))
+                .collect(),
             max_md_subscribers: 256,
+            max_md_subscribers_per_ip: 16,
             max_message_bytes: 4096,
             ws_hard_limit_bytes: 1 << 20,
             rate_per_sec: 5_000,
@@ -196,7 +216,75 @@ fn parse_stp(v: &str) -> Option<StpMode> {
     })
 }
 
+const DEFAULT_WEB_PORT: u16 = 3000;
+const LOCAL_TERMINAL_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
+
+fn format_origin(scheme: &str, host: &str, port: Option<u16>) -> String {
+    match (scheme, port) {
+        ("http", Some(80)) | ("https", Some(443)) | (_, None) => format!("{scheme}://{host}"),
+        (_, Some(port)) => format!("{scheme}://{host}:{port}"),
+    }
+}
+
+fn origin_host(uri: &Uri) -> Option<(String, Option<u16>)> {
+    let authority = uri.authority()?;
+    let host = authority.host();
+    let port = authority.port_u16();
+    let valid = !authority.as_str().contains('@')
+        && !host.is_empty()
+        && !host.contains('*')
+        && (authority.as_str() == host || port.is_some());
+    valid.then(|| (host.to_ascii_lowercase(), port))
+}
+
 impl GatewayConfig {
+    /// Adds browser origins from `TICKFORGE_ALLOWED_ORIGINS` (comma-separated
+    /// HTTP(S) origins) and the host in `TICKFORGE_PUBLIC_WS`. A configured
+    /// `TICKFORGE_WEB_PORT` or concrete `TICKFORGE_PUBLISH_IP` also adds
+    /// the corresponding terminal origins.
+    pub fn apply_origin_env(&mut self, get: impl Fn(&str) -> Option<String>) {
+        let mut add = |origin| {
+            if !self.allowed_origins.contains(&origin) {
+                self.allowed_origins.push(origin);
+            }
+        };
+        let web_port = get("TICKFORGE_WEB_PORT")
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p != 0)
+            .unwrap_or(DEFAULT_WEB_PORT);
+        for host in LOCAL_TERMINAL_HOSTS {
+            add(format_origin("http", host, Some(web_port)));
+        }
+        if let Some(ip) = get("TICKFORGE_PUBLISH_IP")
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            .filter(|ip| !ip.is_unspecified())
+        {
+            let host = match ip {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            };
+            add(format_origin("http", &host, Some(web_port)));
+        }
+        if let Some(uri) = get("TICKFORGE_PUBLIC_WS").and_then(|s| s.trim().parse::<Uri>().ok()) {
+            if let (Some(scheme @ ("ws" | "wss")), Some((host, port))) =
+                (uri.scheme_str(), origin_host(&uri))
+            {
+                let scheme = if scheme == "ws" { "http" } else { "https" };
+                add(format_origin(scheme, &host, port));
+                add(format_origin(scheme, &host, Some(web_port)));
+            }
+        }
+        if let Some(raw) = get("TICKFORGE_ALLOWED_ORIGINS") {
+            for value in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(origin) = explicit_origin(value) {
+                    add(origin);
+                } else {
+                    tracing::warn!("invalid origin in TICKFORGE_ALLOWED_ORIGINS");
+                }
+            }
+        }
+    }
+
     /// Overrides the risk limits, the default STP mode and the account
     /// settings from `get` (the
     /// process environment in the binary): see [`RISK_ENV`]. Numbers are
@@ -290,10 +378,52 @@ impl GatewayConfig {
     }
 }
 
+fn explicit_origin(value: &str) -> Option<String> {
+    let uri = value.parse::<Uri>().ok()?;
+    let scheme @ ("http" | "https") = uri.scheme_str()? else {
+        return None;
+    };
+    if uri.path() != "/" || uri.query().is_some() || value.contains('#') {
+        return None;
+    }
+    let (host, port) = origin_host(&uri)?;
+    Some(format_origin(scheme, &host, port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use engine::Side;
+
+    #[test]
+    fn origin_env_adds_exact_origins_for_the_configured_web_port() {
+        let mut c = GatewayConfig::default();
+        c.apply_origin_env(|k| {
+            Some(
+                match k {
+                    "TICKFORGE_WEB_PORT" => "3100",
+                    "TICKFORGE_PUBLISH_IP" => "192.0.2.10",
+                    "TICKFORGE_PUBLIC_WS" => "wss://gateway.example.test:443/ws?x=1",
+                    "TICKFORGE_ALLOWED_ORIGINS" => {
+                        "https://terminal.example.test/, *, null, https://bad.example.test/path"
+                    }
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        });
+        for allowed in [
+            "http://localhost:3000",
+            "http://localhost:3100",
+            "http://192.0.2.10:3100",
+            "https://gateway.example.test",
+            "https://gateway.example.test:3100",
+            "https://terminal.example.test",
+        ] {
+            assert!(c.allowed_origins.iter().any(|origin| origin == allowed));
+        }
+        assert_eq!(c.allowed_origins.len(), 10);
+    }
 
     fn new(order_type: OrderType, price: Option<i64>, qty: i64) -> NewOrderReq {
         NewOrderReq {

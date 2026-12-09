@@ -5,8 +5,8 @@
 //! deferred snapshots. A bad message gets an error reply and the socket stays
 //! open. The socket is closed on: protocol-level failures (frames over the hard
 //! limit), a write that does not finish within `write_timeout`, a report
-//! backlog that is not drained (1008), silence beyond `idle_timeout`, or server
-//! shutdown (1001, after the bridge has delivered every report).
+//! backlog that is not drained (1008), sustained rate overruns (1008), silence
+//! beyond `idle_timeout`, or shutdown (1001, after the bridge delivers reports).
 //!
 //! When the socket ends, its live orders are cancelled
 //! (`cancel_on_disconnect`).
@@ -35,6 +35,10 @@ use crate::sessions::Ended;
 use crate::stats::CommandKind;
 use crate::{telemetry, AppState};
 use tracing::Instrument;
+
+const MIN_READ_PAUSE: Duration = Duration::from_millis(10);
+const RATE_RECOVERY: Duration = Duration::from_secs(1);
+const MAX_RATE_OVERRUNS: u8 = 4;
 
 /// Wire encoding of a socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,26 +88,39 @@ impl Drop for ConnSlot {
 #[derive(Debug)]
 struct MdSlot {
     state: AppState,
+    ip: IpAddr,
 }
 
 impl MdSlot {
-    fn acquire(state: &AppState) -> Option<Self> {
+    fn acquire(state: &AppState, ip: IpAddr) -> Option<Self> {
+        if !state
+            .ip_limits
+            .acquire_md(ip, state.config.max_md_subscribers_per_ip)
+        {
+            return None;
+        }
         let cap = state.config.max_md_subscribers;
-        state
+        if state
             .stats
             .md_subscribers
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < cap).then_some(n + 1)
             })
-            .ok()
-            .map(|_| Self {
-                state: state.clone(),
-            })
+            .is_err()
+        {
+            state.ip_limits.release_md(ip);
+            return None;
+        }
+        Some(Self {
+            state: state.clone(),
+            ip,
+        })
     }
 }
 
 impl Drop for MdSlot {
     fn drop(&mut self) {
+        self.state.ip_limits.release_md(self.ip);
         self.state
             .stats
             .md_subscribers
@@ -203,6 +220,7 @@ enum Wake {
     Md(Result<MdEvent, broadcast::error::RecvError>),
     Flush,
     Heartbeat,
+    ReadDue,
     SnapshotDue,
 }
 
@@ -235,6 +253,9 @@ struct Conn {
     /// The account this socket trades on; released when the socket ends.
     account: AccountLease,
     limiter: RateLimiter,
+    read_due: Option<Instant>,
+    rate_recovery: Option<Instant>,
+    rate_overruns: u8,
     snapshots: RateLimiter,
     /// A coalesced snapshot request waiting for the snapshot bucket.
     snapshot_due: Option<Instant>,
@@ -281,6 +302,9 @@ async fn serve_socket_inner(
     let kill = session.kill.clone();
     let mut conn = Conn {
         limiter: RateLimiter::new(config.rate_per_sec, config.rate_burst),
+        read_due: None,
+        rate_recovery: None,
+        rate_overruns: 0,
         snapshots: RateLimiter::new(config.snapshot_rate_per_sec, config.snapshot_burst),
         snapshot_due: None,
         state,
@@ -302,8 +326,9 @@ async fn serve_socket_inner(
             () = closing.cancelled() => Wake::Shutdown,
             () = kill.cancelled() => Wake::Kill,
             Some(r) = reports.recv() => Wake::Report(r),
-            m = socket.recv() => Wake::Incoming(m),
+            m = socket.recv(), if conn.read_due.is_none() => Wake::Incoming(m),
             _ = heartbeat.tick() => Wake::Heartbeat,
+            () = sleep_until(conn.read_due) => Wake::ReadDue,
             () = sleep_until(conn.snapshot_due) => Wake::SnapshotDue,
             w = next_feed(sub.as_mut()) => w,
         };
@@ -361,6 +386,19 @@ async fn serve_socket_inner(
                     break;
                 }
             }
+            Wake::ReadDue => {
+                // Another socket or REST request may have used the IP token
+                // while we slept. Check again before polling the socket.
+                match conn.read_wait() {
+                    Some(wait) if wait.is_zero() => conn.read_due = None,
+                    Some(wait) => conn.pause_reads(wait),
+                    None => {
+                        conn.close(&mut socket, 1008, "message rate limit exceeded")
+                            .await;
+                        break;
+                    }
+                }
+            }
             Wake::Md(Ok(event)) => {
                 let conflator = sub
                     .as_mut()
@@ -410,6 +448,40 @@ async fn serve_socket_inner(
 }
 
 impl Conn {
+    fn read_wait(&mut self) -> Option<Duration> {
+        let local = self.limiter.wait_for_token()?;
+        let shared = self.state.ip_limits.wait_for_token(self.ip)?;
+        Some(local.max(shared))
+    }
+
+    fn pause_reads(&mut self, wait: Duration) {
+        let due = Instant::now() + wait.max(MIN_READ_PAUSE);
+        self.read_due = Some(due);
+        self.rate_recovery = Some(due + RATE_RECOVERY);
+    }
+
+    async fn rate_overrun(&mut self, socket: &mut WebSocket) -> bool {
+        self.state.stats.reject(Reason::RateLimited);
+        let now = Instant::now();
+        if self.rate_recovery.is_none_or(|until| now >= until) {
+            self.rate_overruns = 0;
+        }
+        self.rate_overruns += 1;
+        let message = "message rate limit exceeded";
+        if self.rate_overruns == 1 && !self.error(socket, ErrorCode::RateLimited, message).await {
+            return false;
+        }
+        if let Some(wait) = self
+            .read_wait()
+            .filter(|_| self.rate_overruns < MAX_RATE_OVERRUNS)
+        {
+            self.pause_reads(wait);
+            return true;
+        }
+        self.close(socket, 1008, message).await;
+        false
+    }
+
     fn owner(&self) -> Owner {
         Owner {
             id: self.session.id,
@@ -493,14 +565,7 @@ impl Conn {
             _ => return true,
         };
         if !self.limiter.allow() || !self.state.ip_limits.allow(self.ip) {
-            self.state.stats.reject(Reason::RateLimited);
-            return self
-                .error(
-                    socket,
-                    ErrorCode::RateLimited,
-                    "message rate limit exceeded",
-                )
-                .await;
+            return self.rate_overrun(socket).await;
         }
         if len > self.state.config.max_message_bytes {
             return self
@@ -666,7 +731,7 @@ impl Conn {
         }
         let slot = match sub.take() {
             Some(old) => old.slot,
-            None => match MdSlot::acquire(&self.state) {
+            None => match MdSlot::acquire(&self.state, self.ip) {
                 Some(slot) => slot,
                 None => {
                     return self

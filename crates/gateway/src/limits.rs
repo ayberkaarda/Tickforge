@@ -49,11 +49,18 @@ impl RateLimiter {
 
     /// How long until a token is available.
     pub(crate) fn wait_time(&mut self) -> Duration {
+        self.wait_for_token().unwrap_or_default()
+    }
+
+    /// How long until a token is available, or `None` if it cannot refill.
+    pub(crate) fn wait_for_token(&mut self) -> Option<Duration> {
         self.refill();
-        if self.tokens >= 1.0 || self.rate <= 0.0 {
-            Duration::ZERO
+        if self.tokens >= 1.0 {
+            Some(Duration::ZERO)
+        } else if self.rate <= 0.0 {
+            None
         } else {
-            Duration::from_secs_f64((1.0 - self.tokens) / self.rate)
+            Some(Duration::from_secs_f64((1.0 - self.tokens) / self.rate))
         }
     }
 
@@ -67,6 +74,8 @@ impl RateLimiter {
 #[derive(Debug)]
 struct IpEntry {
     conns: usize,
+    tcp_conns: usize,
+    md_subscribers: usize,
     bucket: RateLimiter,
 }
 
@@ -93,6 +102,8 @@ impl IpLimits {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = table.entry(ip).or_insert_with(|| IpEntry {
             conns: 0,
+            tcp_conns: 0,
+            md_subscribers: 0,
             bucket: RateLimiter::new(self.rate, self.burst),
         });
         f(entry)
@@ -101,6 +112,10 @@ impl IpLimits {
     /// Takes one request token for `ip`.
     pub(crate) fn allow(&self, ip: IpAddr) -> bool {
         self.with_entry(ip, |e| e.bucket.allow())
+    }
+
+    pub(crate) fn wait_for_token(&self, ip: IpAddr) -> Option<Duration> {
+        self.with_entry(ip, |e| e.bucket.wait_for_token())
     }
 
     /// Counts a new connection from `ip` unless it is at its cap.
@@ -119,10 +134,40 @@ impl IpLimits {
         self.with_entry(ip, |e| e.conns = e.conns.saturating_sub(1));
     }
 
+    pub(crate) fn acquire_tcp(&self, ip: IpAddr, cap: usize) -> bool {
+        self.with_entry(ip, |e| {
+            if e.tcp_conns >= cap {
+                return false;
+            }
+            e.tcp_conns += 1;
+            true
+        })
+    }
+
+    pub(crate) fn release_tcp(&self, ip: IpAddr) {
+        self.with_entry(ip, |e| e.tcp_conns -= 1);
+    }
+
+    pub(crate) fn acquire_md(&self, ip: IpAddr, cap: usize) -> bool {
+        self.with_entry(ip, |e| {
+            if e.md_subscribers >= cap {
+                return false;
+            }
+            e.md_subscribers += 1;
+            true
+        })
+    }
+
+    pub(crate) fn release_md(&self, ip: IpAddr) {
+        self.with_entry(ip, |e| e.md_subscribers -= 1);
+    }
+
     /// Forgets addresses with no connections and a full bucket.
     pub(crate) fn prune(&self) {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-        table.retain(|_, e| e.conns > 0 || !e.bucket.is_full());
+        table.retain(|_, e| {
+            e.conns > 0 || e.tcp_conns > 0 || e.md_subscribers > 0 || !e.bucket.is_full()
+        });
     }
 }
 
@@ -140,7 +185,9 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
             parts
                 .extensions
                 .get::<ConnectInfo<SocketAddr>>()
-                .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip()),
+                .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| {
+                    c.0.ip().to_canonical()
+                }),
         ))
     }
 }
@@ -162,6 +209,14 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_zero_rate_bucket_has_no_refill_deadline() {
+        let mut b = RateLimiter::new(0, 1);
+        assert!(b.allow());
+        assert!(!b.allow());
+        assert_eq!(b.wait_for_token(), None);
+    }
+
+    #[test]
     fn per_ip_connection_cap() {
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let t = IpLimits::new(100, 100, 2);
@@ -169,5 +224,19 @@ mod tests {
         assert!(!t.acquire_conn(ip));
         t.release_conn(ip);
         assert!(t.acquire_conn(ip));
+    }
+
+    #[test]
+    fn market_data_slots_are_isolated_by_ip_and_survive_pruning() {
+        let a = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let t = IpLimits::new(100, 100, 2);
+        assert!(t.acquire_md(a, 1));
+        t.prune();
+        assert!(!t.acquire_md(a, 1));
+        assert!(t.acquire_md(b, 1));
+        t.release_md(a);
+        assert!(t.acquire_md(a, 1));
+        assert!(!t.acquire_md(b, 1));
     }
 }

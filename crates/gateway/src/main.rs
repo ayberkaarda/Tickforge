@@ -51,6 +51,7 @@ fn config_from_env() -> GatewayConfig {
         }
     }
     config.apply_risk_env(|k| std::env::var(k).ok());
+    config.apply_origin_env(|k| std::env::var(k).ok());
     config.journal = journal_from_env();
     config
 }

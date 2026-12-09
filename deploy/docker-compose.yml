@@ -10,6 +10,10 @@ services:
     environment:
       TICKFORGE_PORT: "8080"
       TICKFORGE_BIND: "0.0.0.0"
+      TICKFORGE_ALLOWED_ORIGINS: ${TICKFORGE_ALLOWED_ORIGINS:-}
+      TICKFORGE_PUBLIC_WS: ${TICKFORGE_PUBLIC_WS:-}
+      TICKFORGE_WEB_PORT: ${TICKFORGE_WEB_PORT:-3000}
+      TICKFORGE_PUBLISH_IP: ${TICKFORGE_PUBLISH_IP:-127.0.0.1}
       RUST_LOG: info
       # OTLP/HTTP export of traces and metrics. The collector only runs with
       # the `observability` profile; without it, export fails quietly and
