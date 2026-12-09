@@ -228,32 +228,8 @@ pub(crate) fn start(
     md: Arc<MarketData>,
     stats: Arc<Stats>,
 ) -> io::Result<(mpsc::Sender<BridgeMsg>, JoinHandle<()>)> {
-    let started = start_engine(config)?;
-    let (sender, events, engine) = (started.sender, started.events, started.engine);
     let (tx, inbox) = mpsc::channel(config.command_queue.max(1));
-    let bridge = Bridge {
-        sender: Some(sender),
-        events,
-        engine: Some(engine),
-        inbox,
-        md,
-        stats,
-        max_open_orders: config.max_open_orders,
-        risk: Risk::new(config.risk),
-        busy_poll: config.bridge_busy_poll,
-        next_order_id: started.max_order_id + 1,
-        next_engine_seq: started.last_seq + 1,
-        journal_status: started.journal.as_ref().map(JournalWriter::status),
-        journal: started.journal,
-        journal_failure_logged: false,
-        orders: HashMap::new(),
-        by_owner: HashMap::new(),
-        in_flight: VecDeque::new(),
-        backlog: VecDeque::new(),
-        scratch: Vec::with_capacity(BATCH),
-        md_buf: Vec::with_capacity(BATCH),
-        samples: Vec::with_capacity(BATCH),
-    };
+    let bridge = Bridge::new(config, md, stats, inbox)?;
     let handle = thread::Builder::new()
         .name("tickforge-bridge".into())
         .spawn(move || bridge.run())?;
@@ -419,6 +395,40 @@ fn account_of(account: u64) -> AccountId {
 }
 
 impl Bridge {
+    /// Starts the engine; the bridge reads its requests from `inbox`.
+    fn new(
+        config: &GatewayConfig,
+        md: Arc<MarketData>,
+        stats: Arc<Stats>,
+        inbox: mpsc::Receiver<BridgeMsg>,
+    ) -> io::Result<Self> {
+        let started = start_engine(config)?;
+        let (sender, events, engine) = (started.sender, started.events, started.engine);
+        Ok(Self {
+            sender: Some(sender),
+            events,
+            engine: Some(engine),
+            inbox,
+            md,
+            stats,
+            max_open_orders: config.max_open_orders,
+            risk: Risk::new(config.risk),
+            busy_poll: config.bridge_busy_poll,
+            next_order_id: started.max_order_id + 1,
+            next_engine_seq: started.last_seq + 1,
+            journal_status: started.journal.as_ref().map(JournalWriter::status),
+            journal: started.journal,
+            journal_failure_logged: false,
+            orders: HashMap::new(),
+            by_owner: HashMap::new(),
+            in_flight: VecDeque::new(),
+            backlog: VecDeque::new(),
+            scratch: Vec::with_capacity(BATCH),
+            md_buf: Vec::with_capacity(BATCH),
+            samples: Vec::with_capacity(BATCH),
+        })
+    }
+
     fn sender(&mut self) -> &mut CommandSender {
         self.sender.as_mut().expect("sender lives until shutdown")
     }
