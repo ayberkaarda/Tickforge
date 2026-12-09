@@ -94,11 +94,12 @@ pub(crate) async fn serve(
             Some(_) = connections.join_next() => continue,
             accepted = Listener::accept(&mut listener) => accepted,
         };
-        let ip = peer.ip().to_canonical();
-        if !state
-            .ip_limits
-            .acquire_tcp(ip, state.config.max_tcp_connections_per_ip)
-        {
+        let ip = peer.ip();
+        if !state.ip_limits.acquire_tcp(
+            ip,
+            state.config.max_tcp_connections,
+            state.config.max_tcp_connections_per_ip,
+        ) {
             continue;
         }
         let io = TcpConnection {

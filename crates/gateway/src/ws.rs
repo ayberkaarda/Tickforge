@@ -95,7 +95,7 @@ impl MdSlot {
     fn acquire(state: &AppState, ip: IpAddr) -> Option<Self> {
         if !state
             .ip_limits
-            .acquire_md(ip, state.config.max_md_subscribers_per_ip)
+            .acquire_md(ip, state.config.md_subscriber_ip_cap())
         {
             return None;
         }
@@ -253,7 +253,9 @@ struct Conn {
     /// The account this socket trades on; released when the socket ends.
     account: AccountLease,
     limiter: RateLimiter,
-    read_due: Option<Instant>,
+    ws_bytes: RateLimiter,
+    /// When to resume reads and the payload size that caused the pause.
+    read_due: Option<(Instant, usize)>,
     rate_recovery: Option<Instant>,
     rate_overruns: u8,
     snapshots: RateLimiter,
@@ -302,6 +304,7 @@ async fn serve_socket_inner(
     let kill = session.kill.clone();
     let mut conn = Conn {
         limiter: RateLimiter::new(config.rate_per_sec, config.rate_burst),
+        ws_bytes: RateLimiter::new(config.ws_bytes_per_sec, config.ws_byte_burst),
         read_due: None,
         rate_recovery: None,
         rate_overruns: 0,
@@ -328,7 +331,7 @@ async fn serve_socket_inner(
             Some(r) = reports.recv() => Wake::Report(r),
             m = socket.recv(), if conn.read_due.is_none() => Wake::Incoming(m),
             _ = heartbeat.tick() => Wake::Heartbeat,
-            () = sleep_until(conn.read_due) => Wake::ReadDue,
+            () = sleep_until(conn.read_due.map(|(due, _)| due)) => Wake::ReadDue,
             () = sleep_until(conn.snapshot_due) => Wake::SnapshotDue,
             w = next_feed(sub.as_mut()) => w,
         };
@@ -387,13 +390,14 @@ async fn serve_socket_inner(
                 }
             }
             Wake::ReadDue => {
-                // Another socket or REST request may have used the IP token
+                let (_, bytes) = conn.read_due.expect("read timer armed");
+                // Other sockets or REST requests may have spent shared tokens
                 // while we slept. Check again before polling the socket.
-                match conn.read_wait() {
+                match conn.read_wait(bytes) {
                     Some(wait) if wait.is_zero() => conn.read_due = None,
-                    Some(wait) => conn.pause_reads(wait),
+                    Some(wait) => conn.pause_reads(wait, bytes),
                     None => {
-                        conn.close(&mut socket, 1008, "message rate limit exceeded")
+                        conn.close(&mut socket, 1008, "WebSocket rate limit exceeded")
                             .await;
                         break;
                     }
@@ -448,34 +452,37 @@ async fn serve_socket_inner(
 }
 
 impl Conn {
-    fn read_wait(&mut self) -> Option<Duration> {
-        let local = self.limiter.wait_for_token()?;
-        let shared = self.state.ip_limits.wait_for_token(self.ip)?;
+    fn read_wait(&mut self, bytes: usize) -> Option<Duration> {
+        let local = self
+            .limiter
+            .wait_for(1)?
+            .max(self.ws_bytes.wait_for(bytes)?);
+        let shared = self.state.ip_limits.wait_for_ws(self.ip, bytes)?;
         Some(local.max(shared))
     }
 
-    fn pause_reads(&mut self, wait: Duration) {
+    fn pause_reads(&mut self, wait: Duration, bytes: usize) {
         let due = Instant::now() + wait.max(MIN_READ_PAUSE);
-        self.read_due = Some(due);
+        self.read_due = Some((due, bytes));
         self.rate_recovery = Some(due + RATE_RECOVERY);
     }
 
-    async fn rate_overrun(&mut self, socket: &mut WebSocket) -> bool {
+    async fn rate_overrun(&mut self, socket: &mut WebSocket, bytes: usize) -> bool {
         self.state.stats.reject(Reason::RateLimited);
         let now = Instant::now();
         if self.rate_recovery.is_none_or(|until| now >= until) {
             self.rate_overruns = 0;
         }
         self.rate_overruns += 1;
-        let message = "message rate limit exceeded";
+        let message = "WebSocket rate limit exceeded";
         if self.rate_overruns == 1 && !self.error(socket, ErrorCode::RateLimited, message).await {
             return false;
         }
         if let Some(wait) = self
-            .read_wait()
+            .read_wait(bytes)
             .filter(|_| self.rate_overruns < MAX_RATE_OVERRUNS)
         {
-            self.pause_reads(wait);
+            self.pause_reads(wait, bytes);
             return true;
         }
         self.close(socket, 1008, message).await;
@@ -558,14 +565,20 @@ impl Conn {
         msg: Message,
         sub: &mut Option<Subscription>,
     ) -> bool {
-        let (len, is_text) = match &msg {
-            Message::Text(t) => (t.len(), true),
-            Message::Binary(b) => (b.len(), false),
-            // Pings are answered by the WebSocket layer; pongs only refresh liveness.
-            _ => return true,
+        let len = match &msg {
+            Message::Text(t) => t.len(),
+            Message::Binary(b) | Message::Ping(b) | Message::Pong(b) => b.len(),
+            Message::Close(_) => return true,
         };
-        if !self.limiter.allow() || !self.state.ip_limits.allow(self.ip) {
-            return self.rate_overrun(socket).await;
+        let has_message = self.limiter.allow();
+        let has_bytes = self.ws_bytes.allow_cost(len);
+        let has_ip_budget = self.state.ip_limits.allow_ws(self.ip, len);
+        if !(has_message && has_bytes && has_ip_budget) {
+            return self.rate_overrun(socket, len).await;
+        }
+        // The WebSocket layer handles the Ping response. Pong only refreshes liveness.
+        if matches!(msg, Message::Ping(_) | Message::Pong(_)) {
+            return true;
         }
         if len > self.state.config.max_message_bytes {
             return self
@@ -579,6 +592,7 @@ impl Conn {
                 )
                 .await;
         }
+        let is_text = matches!(msg, Message::Text(_));
         let parsed: Result<ClientMsg, String> = match (self.enc, msg) {
             (Encoding::Json, Message::Text(text)) => {
                 serde_json::from_str::<ClientMsg>(&text).map_err(|e| e.to_string())

@@ -3,11 +3,14 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
+
+use crate::GatewayConfig;
 
 /// Token bucket: `rate` tokens per second, up to `burst`.
 #[derive(Debug, Clone)]
@@ -38,9 +41,14 @@ impl RateLimiter {
 
     /// Takes a token if one is available.
     pub(crate) fn allow(&mut self) -> bool {
+        self.allow_cost(1)
+    }
+
+    pub(crate) fn allow_cost(&mut self, cost: usize) -> bool {
+        let cost = cost as f64;
         self.refill();
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        if self.tokens >= cost {
+            self.tokens -= cost;
             true
         } else {
             false
@@ -49,18 +57,19 @@ impl RateLimiter {
 
     /// How long until a token is available.
     pub(crate) fn wait_time(&mut self) -> Duration {
-        self.wait_for_token().unwrap_or_default()
+        self.wait_for(1).unwrap_or_default()
     }
 
-    /// How long until a token is available, or `None` if it cannot refill.
-    pub(crate) fn wait_for_token(&mut self) -> Option<Duration> {
+    /// How long until the cost can be paid, or `None` if it cannot be paid.
+    pub(crate) fn wait_for(&mut self, cost: usize) -> Option<Duration> {
+        let cost = cost as f64;
         self.refill();
-        if self.tokens >= 1.0 {
+        if self.tokens >= cost {
             Some(Duration::ZERO)
-        } else if self.rate <= 0.0 {
+        } else if self.rate <= 0.0 || cost > self.burst {
             None
         } else {
-            Some(Duration::from_secs_f64((1.0 - self.tokens) / self.rate))
+            Some(Duration::from_secs_f64((cost - self.tokens) / self.rate))
         }
     }
 
@@ -77,24 +86,31 @@ struct IpEntry {
     tcp_conns: usize,
     md_subscribers: usize,
     bucket: RateLimiter,
+    ws_bytes: RateLimiter,
 }
 
-/// Per-IP request bucket (shared by WebSocket and REST) and connection count.
+/// Per-IP request, WebSocket byte and connection limits, plus the total TCP count.
 #[derive(Debug)]
 pub(crate) struct IpLimits {
     table: Mutex<HashMap<IpAddr, IpEntry>>,
     rate: u32,
     burst: u32,
+    ws_bytes_per_sec: u32,
+    ws_byte_burst: u32,
     max_conns: usize,
+    tcp_conns: AtomicUsize,
 }
 
 impl IpLimits {
-    pub(crate) fn new(rate: u32, burst: u32, max_conns: usize) -> Self {
+    pub(crate) fn new(config: &GatewayConfig) -> Self {
         Self {
             table: Mutex::new(HashMap::new()),
-            rate,
-            burst,
-            max_conns,
+            rate: config.ip_rate_per_sec,
+            burst: config.ip_rate_burst,
+            ws_bytes_per_sec: config.ip_ws_bytes_per_sec,
+            ws_byte_burst: config.ip_ws_byte_burst,
+            max_conns: config.max_connections_per_ip,
+            tcp_conns: AtomicUsize::new(0),
         }
     }
 
@@ -105,6 +121,7 @@ impl IpLimits {
             tcp_conns: 0,
             md_subscribers: 0,
             bucket: RateLimiter::new(self.rate, self.burst),
+            ws_bytes: RateLimiter::new(self.ws_bytes_per_sec, self.ws_byte_burst),
         });
         f(entry)
     }
@@ -114,8 +131,18 @@ impl IpLimits {
         self.with_entry(ip, |e| e.bucket.allow())
     }
 
-    pub(crate) fn wait_for_token(&self, ip: IpAddr) -> Option<Duration> {
-        self.with_entry(ip, |e| e.bucket.wait_for_token())
+    pub(crate) fn allow_ws(&self, ip: IpAddr, bytes: usize) -> bool {
+        self.with_entry(ip, |e| {
+            let has_request = e.bucket.allow();
+            let has_bytes = e.ws_bytes.allow_cost(bytes);
+            has_request && has_bytes
+        })
+    }
+
+    pub(crate) fn wait_for_ws(&self, ip: IpAddr, bytes: usize) -> Option<Duration> {
+        self.with_entry(ip, |e| {
+            Some(e.bucket.wait_for(1)?.max(e.ws_bytes.wait_for(bytes)?))
+        })
     }
 
     /// Counts a new connection from `ip` unless it is at its cap.
@@ -134,18 +161,32 @@ impl IpLimits {
         self.with_entry(ip, |e| e.conns = e.conns.saturating_sub(1));
     }
 
-    pub(crate) fn acquire_tcp(&self, ip: IpAddr, cap: usize) -> bool {
-        self.with_entry(ip, |e| {
-            if e.tcp_conns >= cap {
+    pub(crate) fn acquire_tcp(&self, ip: IpAddr, global_cap: usize, ip_cap: usize) -> bool {
+        if self
+            .tcp_conns
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                n.checked_add(1).filter(|&next| next <= global_cap)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let acquired = self.with_entry(ip.to_canonical(), |e| {
+            if e.tcp_conns >= ip_cap {
                 return false;
             }
             e.tcp_conns += 1;
             true
-        })
+        });
+        if !acquired {
+            self.tcp_conns.fetch_sub(1, Ordering::AcqRel);
+        }
+        acquired
     }
 
     pub(crate) fn release_tcp(&self, ip: IpAddr) {
-        self.with_entry(ip, |e| e.tcp_conns -= 1);
+        self.with_entry(ip.to_canonical(), |e| e.tcp_conns -= 1);
+        self.tcp_conns.fetch_sub(1, Ordering::AcqRel);
     }
 
     pub(crate) fn acquire_md(&self, ip: IpAddr, cap: usize) -> bool {
@@ -162,11 +203,15 @@ impl IpLimits {
         self.with_entry(ip, |e| e.md_subscribers -= 1);
     }
 
-    /// Forgets addresses with no connections and a full bucket.
+    /// Forgets addresses with no connections and full buckets.
     pub(crate) fn prune(&self) {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
         table.retain(|_, e| {
-            e.conns > 0 || e.tcp_conns > 0 || e.md_subscribers > 0 || !e.bucket.is_full()
+            e.conns > 0
+                || e.tcp_conns > 0
+                || e.md_subscribers > 0
+                || !e.bucket.is_full()
+                || !e.ws_bytes.is_full()
         });
     }
 }
@@ -213,13 +258,16 @@ mod tests {
         let mut b = RateLimiter::new(0, 1);
         assert!(b.allow());
         assert!(!b.allow());
-        assert_eq!(b.wait_for_token(), None);
+        assert_eq!(b.wait_for(1), None);
     }
 
     #[test]
     fn per_ip_connection_cap() {
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let t = IpLimits::new(100, 100, 2);
+        let t = IpLimits::new(&GatewayConfig {
+            max_connections_per_ip: 2,
+            ..GatewayConfig::default()
+        });
         assert!(t.acquire_conn(ip) && t.acquire_conn(ip));
         assert!(!t.acquire_conn(ip));
         t.release_conn(ip);
@@ -227,10 +275,56 @@ mod tests {
     }
 
     #[test]
+    fn tcp_cap_is_shared_across_distinct_ips() {
+        let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let t = IpLimits::new(&GatewayConfig::default());
+        assert!(t.acquire_tcp(a, 2, 1));
+        assert!(!t.acquire_tcp(a, 2, 1));
+        assert!(t.acquire_tcp(b, 2, 1));
+        let c = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
+        assert!(!t.acquire_tcp(c, 2, 1));
+        t.release_tcp(a);
+        assert!(t.acquire_tcp(c, 2, 1));
+    }
+
+    #[tokio::test]
+    async fn ipv4_mapped_ipv6_shares_per_ip_caps() {
+        let t = IpLimits::new(&GatewayConfig {
+            max_connections_per_ip: 1,
+            ..GatewayConfig::default()
+        });
+        let ipv4: SocketAddr = "192.0.2.1:5000".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:6000".parse().unwrap();
+        assert!(t.acquire_tcp(ipv4.ip(), 2, 1));
+        assert!(!t.acquire_tcp(mapped.ip(), 2, 1));
+        t.release_tcp(ipv4.ip());
+        assert!(t.acquire_tcp(mapped.ip(), 2, 1));
+        t.release_tcp(mapped.ip());
+
+        let mut ips = Vec::new();
+        for peer in [ipv4, mapped] {
+            let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+            parts.extensions.insert(ConnectInfo(peer));
+            ips.push(
+                ClientIp::from_request_parts(&mut parts, &())
+                    .await
+                    .unwrap()
+                    .0,
+            );
+        }
+        assert_eq!(ips[0], ips[1]);
+        assert!(t.acquire_conn(ips[0]));
+        assert!(!t.acquire_conn(ips[1]));
+        assert!(t.acquire_md(ips[0], 1));
+        assert!(!t.acquire_md(ips[1], 1));
+    }
+
+    #[test]
     fn market_data_slots_are_isolated_by_ip_and_survive_pruning() {
         let a = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        let t = IpLimits::new(100, 100, 2);
+        let t = IpLimits::new(&GatewayConfig::default());
         assert!(t.acquire_md(a, 1));
         t.prune();
         assert!(!t.acquire_md(a, 1));

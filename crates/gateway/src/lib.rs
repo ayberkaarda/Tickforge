@@ -26,7 +26,7 @@ pub mod ws;
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -46,9 +46,9 @@ use tokio_util::sync::CancellationToken;
 use crate::accounts::{AccountLease, Accounts};
 use crate::bridge::{BridgeMsg, Owner, Submission};
 pub use crate::config::GatewayConfig;
-use crate::config::Request;
+use crate::config::{origin_matches_host, Request};
 pub use crate::limits::ClientIp;
-use crate::limits::IpLimits;
+use crate::limits::{IpLimits, RateLimiter};
 use crate::md::MarketData;
 use crate::protocol::{
     AccountResponse, AmendBody, AmendReq, ErrorCode, ErrorMsg, ExecReport, LatencyLab, NewOrderMsg,
@@ -68,6 +68,7 @@ pub struct AppState {
     md: Arc<MarketData>,
     stats: Arc<Stats>,
     ip_limits: Arc<IpLimits>,
+    origin_reject_logs: Arc<Mutex<RateLimiter>>,
     rest_sessions: Arc<RestSessions>,
     accounts: Arc<Accounts>,
     /// Set when shutdown starts: no new sockets.
@@ -172,11 +173,8 @@ impl Gateway {
         let stats = Arc::new(Stats::new());
         let (bridge_tx, bridge) = bridge::start(&config, md.clone(), stats.clone())?;
         let state = AppState {
-            ip_limits: Arc::new(IpLimits::new(
-                config.ip_rate_per_sec,
-                config.ip_rate_burst,
-                config.max_connections_per_ip,
-            )),
+            ip_limits: Arc::new(IpLimits::new(&config)),
+            origin_reject_logs: Arc::new(Mutex::new(RateLimiter::new(1, 5))),
             rest_sessions: Arc::new(RestSessions::new(
                 config.rest_session_idle,
                 config.max_rest_sessions,
@@ -323,18 +321,36 @@ async fn enforce_origin(State(state): State<AppState>, req: HttpRequest, next: N
     if let Some(origin) = origins.next() {
         let allowed = origins.next().is_none()
             && origin.to_str().is_ok_and(|origin| {
-                (origin.starts_with("http://") || origin.starts_with("https://"))
+                ((origin.starts_with("http://") || origin.starts_with("https://"))
                     && state
                         .config
                         .allowed_origins
                         .iter()
-                        .any(|allowed| allowed == origin)
+                        .any(|allowed| allowed == origin))
+                    || (matches!(req.uri().path(), "/ws" | "/ws/bin")
+                        && websocket_origin_matches_host(origin, req.headers()))
             });
         if !allowed {
+            if tracing::enabled!(tracing::Level::INFO)
+                && state
+                    .origin_reject_logs
+                    .try_lock()
+                    .is_ok_and(|mut bucket| bucket.allow())
+            {
+                tracing::info!(?origin, "rejected browser origin");
+            }
             return (StatusCode::FORBIDDEN, "origin is not allowed").into_response();
         }
     }
     next.run(req).await
+}
+
+fn websocket_origin_matches_host(origin: &str, headers: &HeaderMap) -> bool {
+    let mut hosts = headers.get_all(header::HOST).into_iter();
+    let Some(host) = hosts.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    hosts.next().is_none() && origin_matches_host(origin, host)
 }
 
 /// A trace span per HTTP request (route template, not the raw path).

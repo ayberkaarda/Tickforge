@@ -3,6 +3,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+use axum::http::uri::Authority;
 use axum::http::Uri;
 use engine::journal::JournalConfig;
 use engine::{EngineConfig, OrderKind, Price, Qty};
@@ -41,6 +42,8 @@ pub struct GatewayConfig {
     pub max_connections: usize,
     /// Most concurrent WebSocket connections from one IP address.
     pub max_connections_per_ip: usize,
+    /// Most open TCP connections across all IPs, including upgraded sockets.
+    pub max_tcp_connections: usize,
     /// Most open TCP connections from one IP, including upgraded sockets.
     pub max_tcp_connections_per_ip: usize,
     /// Longest time to receive a complete HTTP/1 request header.
@@ -48,25 +51,36 @@ pub struct GatewayConfig {
     /// Longest time to read the full body of a REST request that uses one.
     pub http_body_timeout: Duration,
     /// Exact browser origins allowed on WebSocket and state-changing REST routes.
+    /// WebSocket upgrades also allow origins that match the request hostname.
     pub allowed_origins: Vec<String>,
     /// Most concurrent market-data subscriptions (one per socket).
     pub max_md_subscribers: usize,
-    /// Most concurrent market-data subscriptions from one IP address.
+    /// Configured per-IP ceiling, further capped at one sixty-fourth of
+    /// the global cap (rounded down, with a minimum of one).
     pub max_md_subscribers_per_ip: usize,
     /// Application limit on one client message (WS text/binary or REST body).
     /// Larger messages get an error reply; the connection stays open.
     pub max_message_bytes: usize,
-    /// Protocol limit on one WebSocket message. Larger ones close the socket.
+    /// Protocol limit on an inbound WebSocket frame or reassembled message.
+    /// Larger frames or messages close the socket.
     pub ws_hard_limit_bytes: usize,
-    /// Sustained WebSocket text and binary messages per second per connection.
+    /// Sustained WebSocket messages, including Ping and Pong, per second per connection.
     pub rate_per_sec: u32,
     /// Burst size of the per-connection token bucket.
     pub rate_burst: u32,
-    /// Sustained requests per second per client IP, shared by WebSocket text
-    /// and binary messages and rate-limited HTTP routes.
+    /// Sustained requests per second per client IP, shared by WebSocket
+    /// messages (including Ping and Pong) and rate-limited HTTP routes.
     pub ip_rate_per_sec: u32,
     /// Burst size of the per-IP token bucket.
     pub ip_rate_burst: u32,
+    /// Sustained WebSocket payload bytes per second per connection.
+    pub ws_bytes_per_sec: u32,
+    /// Byte burst per WebSocket connection.
+    pub ws_byte_burst: u32,
+    /// Sustained WebSocket payload bytes per second across sockets from one IP.
+    pub ip_ws_bytes_per_sec: u32,
+    /// WebSocket byte burst shared by sockets from one IP.
+    pub ip_ws_byte_burst: u32,
     /// Snapshots (subscribe or `snapshot` request) per second per connection.
     /// Requests beyond it are coalesced and served when the bucket refills.
     pub snapshot_rate_per_sec: u32,
@@ -134,6 +148,7 @@ impl Default for GatewayConfig {
             md_buffer: 1 << 16,
             max_connections: 1024,
             max_connections_per_ip: 64,
+            max_tcp_connections: 4096,
             max_tcp_connections_per_ip: 128,
             http_header_timeout: Duration::from_secs(5),
             http_body_timeout: Duration::from_secs(5),
@@ -142,13 +157,17 @@ impl Default for GatewayConfig {
                 .map(|host| format_origin("http", host, Some(DEFAULT_WEB_PORT)))
                 .collect(),
             max_md_subscribers: 256,
-            max_md_subscribers_per_ip: 16,
+            max_md_subscribers_per_ip: 4,
             max_message_bytes: 4096,
-            ws_hard_limit_bytes: 1 << 20,
+            ws_hard_limit_bytes: 16 << 10,
             rate_per_sec: 5_000,
             rate_burst: 10_000,
             ip_rate_per_sec: 20_000,
             ip_rate_burst: 40_000,
+            ws_bytes_per_sec: 1 << 20,
+            ws_byte_burst: 2 << 20,
+            ip_ws_bytes_per_sec: 4 << 20,
+            ip_ws_byte_burst: 8 << 20,
             snapshot_rate_per_sec: 10,
             snapshot_burst: 20,
             snapshot_max_depth: 1000,
@@ -226,18 +245,91 @@ fn format_origin(scheme: &str, host: &str, port: Option<u16>) -> String {
     }
 }
 
+fn authority_host(authority: &Authority) -> Option<&str> {
+    if authority.as_str().contains('@') {
+        return None;
+    }
+    let host = authority.host();
+    let valid = !host.is_empty()
+        && !host.contains('*')
+        && (authority.as_str() == host || authority.port_u16().is_some());
+    valid.then_some(host)
+}
+
 fn origin_host(uri: &Uri) -> Option<(String, Option<u16>)> {
     let authority = uri.authority()?;
-    let host = authority.host();
-    let port = authority.port_u16();
-    let valid = !authority.as_str().contains('@')
-        && !host.is_empty()
-        && !host.contains('*')
-        && (authority.as_str() == host || port.is_some());
-    valid.then(|| (host.to_ascii_lowercase(), port))
+    Some((
+        authority_host(authority)?.to_ascii_lowercase(),
+        authority.port_u16(),
+    ))
+}
+
+/// A serialized HTTP(S) origin and a Host header with the same hostname.
+pub(crate) fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let Some(origin) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if origin.contains(['/', '?', '#']) || host.contains(['/', '?', '#']) {
+        return false;
+    }
+    let (Ok(origin), Ok(host)) = (origin.parse::<Authority>(), host.parse::<Authority>()) else {
+        return false;
+    };
+    match (authority_host(&origin), authority_host(&host)) {
+        (Some(origin), Some(host)) => origin.eq_ignore_ascii_case(host),
+        _ => false,
+    }
 }
 
 impl GatewayConfig {
+    pub(crate) fn md_subscriber_ip_cap(&self) -> usize {
+        self.max_md_subscribers_per_ip
+            .min((self.max_md_subscribers / 64).max(1))
+    }
+
+    /// Overrides the global TCP cap and WebSocket byte budgets from the environment.
+    /// Empty values keep the current settings. Other invalid values are logged.
+    pub fn apply_transport_env(&mut self, get: impl Fn(&str) -> Option<String>) {
+        fn set<T: std::str::FromStr>(
+            get: &impl Fn(&str) -> Option<String>,
+            key: &str,
+            into: &mut T,
+        ) {
+            let Some(raw) = get(key) else { return };
+            match raw.trim() {
+                "" => {}
+                value => match value.parse() {
+                    Ok(n) => *into = n,
+                    Err(_) => tracing::warn!(key, value, "invalid value, keeping the default"),
+                },
+            }
+        }
+        set(
+            &get,
+            "TICKFORGE_MAX_TCP_CONNECTIONS",
+            &mut self.max_tcp_connections,
+        );
+        set(
+            &get,
+            "TICKFORGE_WS_BYTES_PER_SEC",
+            &mut self.ws_bytes_per_sec,
+        );
+        set(&get, "TICKFORGE_WS_BYTE_BURST", &mut self.ws_byte_burst);
+        set(
+            &get,
+            "TICKFORGE_IP_WS_BYTES_PER_SEC",
+            &mut self.ip_ws_bytes_per_sec,
+        );
+        set(
+            &get,
+            "TICKFORGE_IP_WS_BYTE_BURST",
+            &mut self.ip_ws_byte_burst,
+        );
+    }
+
     /// Adds browser origins from `TICKFORGE_ALLOWED_ORIGINS` (comma-separated
     /// HTTP(S) origins) and the host in `TICKFORGE_PUBLIC_WS`. A configured
     /// `TICKFORGE_WEB_PORT` or concrete `TICKFORGE_PUBLISH_IP` also adds
