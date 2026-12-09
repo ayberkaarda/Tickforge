@@ -633,13 +633,20 @@ mod tests {
         assert_eq!(c.risk.reference_collar_bps, 2_000);
         c.apply_risk_env(|k| (k == key).then(|| " 1500 ".to_owned()));
         assert_eq!(c.risk.reference_collar_bps, 1_500);
-        for invalid in ["0", "-1", "", "garbage"] {
+        c.apply_risk_env(|k| (k == key).then(|| "10000".to_owned()));
+        assert_eq!(c.risk.reference_collar_bps, 10_000);
+        c.risk.reference_collar_bps = 1_500;
+        for invalid in ["0", "-1", "10001", "", "garbage"] {
             c.apply_risk_env(|k| (k == key).then(|| invalid.to_owned()));
             assert_eq!(c.risk.reference_collar_bps, 1_500);
         }
-        c.risk.reference_collar_bps = 0;
-        let error = c.risk.validate().expect_err("zero collar");
-        assert!(error.contains("reference_collar_bps"));
+        for invalid in [0, 10_001] {
+            c.risk.reference_collar_bps = invalid;
+            let error = c.risk.validate().expect_err("collar out of range");
+            assert!(error.contains("reference_collar_bps"));
+        }
+        c.risk.reference_collar_bps = 10_000;
+        assert!(c.risk.validate().is_ok());
     }
 
     #[tokio::test]
