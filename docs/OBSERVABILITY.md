@@ -34,7 +34,11 @@ docker compose -f deploy/docker-compose.yml --profile demo --profile observabili
 
 Every port is published on `127.0.0.1` only. To expose them deliberately (for
 example to another machine on a trusted network) set `TICKFORGE_PUBLISH_IP`
-(e.g. `0.0.0.0`). Prometheus runs without `--web.enable-lifecycle`, so its
+(e.g. `0.0.0.0`). The OTLP receiver is the exception: it accepts writes without
+authentication, so anyone who reaches it can feed the dashboards made-up metrics
+and traces. It stays on loopback whatever `TICKFORGE_PUBLISH_IP` says and moves
+only with its own `TICKFORGE_OTLP_PUBLISH_IP`; publish it only to a network
+whose every host you trust. Prometheus runs without `--web.enable-lifecycle`, so its
 `/-/quit` and `/-/reload` endpoints are off.
 
 Grafana is a viewer, not an admin console: anonymous users get the Viewer role,
@@ -48,7 +52,9 @@ Every published port can be moved with an environment variable
 (`TICKFORGE_GRAFANA_PORT`, `TICKFORGE_PROMETHEUS_PORT`, `TICKFORGE_OTLP_PORT`,
 and `TICKFORGE_GATEWAY_PORT` / `TICKFORGE_WEB_PORT` for the app), and image tags
 with `TICKFORGE_TAG`, so a second copy of the stack can run next to another
-project with `-p <name>`.
+project with `-p <name>`. The web terminal's browser WebSockets (and the page
+CSP) follow `TICKFORGE_GATEWAY_PORT`, so the second copy's terminal talks to its
+own gateway; `TICKFORGE_PUBLIC_WS` sets a full gateway URL instead.
 
 Each service has a healthcheck and starts only after what it depends on is
 healthy: Tempo, then the collector, then Prometheus, then Grafana. The collector
