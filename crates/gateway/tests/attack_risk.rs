@@ -373,14 +373,37 @@ async fn engine_rejected_and_stale_amends_release_their_hold() {
     let mut maker = srv.ws("/ws").await;
     let mut a = srv.ws("/ws").await;
     let id = ack(&mut a, limit(1, "buy", 100, 1)).await;
-    // Maker fills it; a's amend races the fill and lands on a dead order.
+    // The maker's fill and a's amend (to 10) come from two sockets, so either
+    // may reach the bridge first:
+    // - fill first: the amend is rejected (by the engine if the bridge sent it
+    //   before seeing the fill, locally otherwise) and must release its hold;
+    // - amend first: it applies (open 10), then the fill takes 1, leaving 9
+    //   resting, which the test cancels.
     maker.send_json(limit(1, "sell", 100, 1)).await;
     a.send_json(json!({"type": "amend", "order_id": id, "qty": 10}))
         .await;
-    drain(&mut a, Duration::from_millis(300)).await;
-    drain(&mut maker, Duration::from_millis(50)).await;
-    // Position is long 1 at most; the rest must be free.
+    // Wait for both outcomes on a's socket: its fill and the amend's answer.
+    let (mut filled, mut amended, mut refused) = (false, false, false);
+    let mut seen = Vec::new();
+    while !(filled && (amended || refused)) {
+        let r = report(&mut a).await;
+        assert_eq!(r.order_id, Some(id), "{seen:?} then {r:?}");
+        match r.kind {
+            ReportKind::Fill | ReportKind::PartialFill => filled = true,
+            ReportKind::Amended => amended = true,
+            ReportKind::Rejected => refused = true,
+            _ => panic!("{seen:?} then {r:?}"),
+        }
+        seen.push(r);
+    }
+    if amended {
+        a.send_json(json!({"type": "cancel", "order_id": id})).await;
+        let r = report(&mut a).await;
+        assert_eq!(r.kind, ReportKind::Cancelled, "{seen:?} then {r:?}");
+    }
+    // Long 1, nothing open and nothing held: exactly 9 more lots fit.
     ack(&mut a, limit(2, "buy", 50, 9)).await;
+    reject(&mut a, limit(3, "buy", 50, 1), Reason::PositionLimit).await;
     srv.stop().await;
 }
 
