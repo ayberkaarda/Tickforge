@@ -254,8 +254,17 @@ async fn latency_lab_reports_buckets_ladder_and_rings() {
             .await;
         assert_eq!(status, StatusCode::OK);
     }
-    let (status, lab) = srv.rest("GET", "/latency", None).await;
-    assert_eq!(status, StatusCode::OK);
+    // A reply can reach the client before the bridge records its latency
+    // sample (samples are flushed once per bridge pass), so wait briefly.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let lab = loop {
+        let (status, lab) = srv.rest("GET", "/latency", None).await;
+        assert_eq!(status, StatusCode::OK);
+        if lab["cumulative"]["count"] == 20 || std::time::Instant::now() > deadline {
+            break lab;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
     assert_eq!(lab["buckets_per_octave"], 5);
     let cumulative = &lab["cumulative"];
     assert_eq!(cumulative["count"], 20);
