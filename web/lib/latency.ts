@@ -56,17 +56,19 @@ export class LabPoller {
 
   /**
    * Takes one response: keeps it and, when the window turned over, the one it replaced. The
-   * gateway numbers its windows: the previous window is kept only when the new one is the
-   * very next, and dropped when windows went by unseen or the gateway restarted. A gateway
-   * that sends no number is followed by content, as before.
+   * gateway numbers its windows within one process start: the previous window is kept only
+   * when the new one is the very next of the same process, and dropped when windows went by
+   * unseen or the gateway restarted. A gateway that numbers nothing gets no comparison: two
+   * windows cannot be told to be neighbours from their content.
    */
   accept(lab: LatencyLab, now = Date.now()): void {
     const last = this.latest;
-    if (last && last.window_index !== undefined && lab.window_index !== undefined) {
-      if (lab.window_index === last.window_index + 1) this.previous = last.window;
-      else if (lab.window_index !== last.window_index) this.previous = null;
-    } else if (last && !sameHistogram(last.window, lab.window)) {
+    if (!last || !sameRun(last, lab)) {
+      this.previous = null;
+    } else if (lab.window_index === last.window_index! + 1) {
       this.previous = last.window;
+    } else if (lab.window_index !== last.window_index) {
+      this.previous = null;
     }
     this.latest = lab;
     this.ok = true;
@@ -93,11 +95,11 @@ export class LabPoller {
   }
 }
 
-/** Whether two window snapshots are the same completed window (it turns over every window_s). */
-export function sameHistogram(a: LatencyHistogram, b: LatencyHistogram): boolean {
-  if (a.count !== b.count || a.min_us !== b.min_us || a.mean_us !== b.mean_us) return false;
-  if (a.buckets.length !== b.buckets.length) return false;
-  return a.buckets.every((x, i) => x.index === b.buckets[i].index && x.count === b.buckets[i].count);
+/** Whether two responses number their windows within the same gateway process. */
+function sameRun(a: LatencyLab, b: LatencyLab): boolean {
+  if (a.window_index === undefined || b.window_index === undefined) return false;
+  if (!a.started_ms || !b.started_ms) return false;
+  return a.started_ms === b.started_ms;
 }
 
 // ---- log2 µs axis ----------------------------------------------------------------

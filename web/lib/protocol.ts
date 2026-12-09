@@ -166,6 +166,8 @@ export interface LatencyLab {
    * step means windows were skipped. Absent from older gateways.
    */
   window_index?: number;
+  /** When the gateway process started (ms since the Unix epoch); window numbers compare only within one. */
+  started_ms?: number;
   /** Every command since the gateway started. */
   cumulative: LatencyHistogram;
   /** One point per second, oldest first, at most 120. */
