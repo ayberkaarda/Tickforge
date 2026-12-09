@@ -632,7 +632,8 @@ impl Bridge {
     }
 
     fn insert_order(&mut self, id: u64, info: OrderInfo) {
-        self.risk.opened(info.owner.account, info.side, info.leaves);
+        self.risk
+            .opened(info.owner.account, info.side, info.price, info.leaves);
         self.by_owner.entry(info.owner.id).or_default().insert(id);
         self.orders.insert(id, info);
     }
@@ -646,7 +647,7 @@ impl Bridge {
             }
         }
         self.risk
-            .released(info.owner.account, info.side, info.leaves);
+            .released(info.owner.account, info.side, info.price, info.leaves);
         Some(info)
     }
 
@@ -755,7 +756,8 @@ impl Bridge {
                 } else if account.is_none() {
                     Err(Reason::ShuttingDown)
                 } else {
-                    self.risk.check_new(flight.owner.account, side, kind, qty.0)
+                    self.risk
+                        .check_new(flight.owner.account, side, (kind, stp), qty.0)
                 };
                 let (Ok(()), Some(account)) = (checked, account) else {
                     let reason = checked.err().unwrap_or(Reason::ShuttingDown);
@@ -1046,7 +1048,8 @@ impl Bridge {
                         continue;
                     };
                     info.leaves -= qty.0;
-                    self.risk.filled(info.owner.account, info.side, qty.0);
+                    self.risk
+                        .filled(info.owner.account, info.side, info.price, qty.0);
                     let kind = if info.leaves > 0 {
                         ReportKind::PartialFill
                     } else {
@@ -1091,8 +1094,12 @@ impl Bridge {
             }
             Event::Amended { id, price, qty, .. } => {
                 if let Some(info) = self.orders.get_mut(&id.0) {
-                    self.risk
-                        .resized(info.owner.account, info.side, qty.0 - info.leaves);
+                    self.risk.resized(
+                        info.owner.account,
+                        info.side,
+                        (info.price, info.leaves),
+                        (Some(price.0), qty.0),
+                    );
                     info.price = Some(price.0);
                     info.leaves = qty.0;
                     let report = base(ReportKind::Amended, id.0, info);
@@ -1290,5 +1297,44 @@ mod tests {
                 v.open_sell
             );
         }
+    }
+
+    /// With `cancel_oldest`, the engine cancels the sender's own resting
+    /// orders and keeps sweeping, so the estimate must skip them.
+    #[test]
+    fn market_estimate_skips_own_orders_that_stp_cancels() {
+        let mut b = bridge(RiskConfig {
+            max_notional: 320,
+            ..RiskConfig::disabled()
+        });
+        let (d, mut a, e) = (Client::new(1), Client::new(2), Client::new(3));
+        b.put(&d, limit(1, Side::Sell, 105, 1));
+        b.put(&a, limit(1, Side::Sell, 106, 1));
+        b.put(&a, limit(2, Side::Sell, 106, 1));
+        b.put(&e, limit(1, Side::Sell, 110, 1));
+        b.put(&e, limit(2, Side::Sell, 110, 1));
+        b.settle();
+        // Counting its own 106s: 105 + 2 x 106 = 317. What it trades:
+        // 105 + 2 x 110 = 325.
+        b.put(
+            &a,
+            Request::New {
+                client_order_id: 3,
+                side: Side::Buy,
+                kind: OrderKind::Market,
+                qty: Qty(3),
+                stp: StpMode::CancelOldest,
+            },
+        );
+        b.settle();
+        let first = a
+            .reports()
+            .into_iter()
+            .find(|r| r.client_order_id == 3)
+            .map(|r| (r.kind, r.reason));
+        assert_eq!(
+            first,
+            Some((ReportKind::Rejected, Some(Reason::MaxNotional)))
+        );
     }
 }

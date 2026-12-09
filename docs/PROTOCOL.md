@@ -187,7 +187,9 @@ below.
 **Market orders.** A market order has no price, so the gateway estimates its
 sweep on the book as of the last engine event it has processed: it walks the
 opposite side until the order's quantity is covered (quantity beyond the
-visible book is priced at the last visible level). The order is rejected with
+visible book is priced at the last visible level). With `cancel_oldest`
+self-trade prevention the walk skips the account's own resting orders, which
+the engine cancels instead of trading with. The order is rejected with
 `price_band` if that walk would reach a level outside the band, and with
 `max_notional` if the estimated cost (sum of level price x quantity taken)
 exceeds the limit. Without a reference price the band is anchored at the best

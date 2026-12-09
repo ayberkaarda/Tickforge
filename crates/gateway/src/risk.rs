@@ -41,9 +41,9 @@
 //! passes until the exposure is back within the limit. Cancel never adds
 //! exposure and is never checked.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use engine::{OrderKind, Side};
+use engine::{OrderKind, Side, StpMode};
 
 use crate::md::L2Book;
 use crate::protocol::Reason;
@@ -155,11 +155,15 @@ const fn idx(side: Side) -> usize {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Account {
     position: i64,
     open: [i64; 2],
     held: [i64; 2],
+    /// Open quantity of live limit orders per side and price: liquidity a
+    /// market order of the account would not trade with under
+    /// `cancel_oldest` self-trade prevention.
+    resting: [BTreeMap<i64, i64>; 2],
     /// The owner is gone; drop the account once nothing is open or held.
     closed: bool,
 }
@@ -176,6 +180,19 @@ impl Account {
 
     fn idle(&self) -> bool {
         self.open == [0, 0] && self.held == [0, 0]
+    }
+
+    /// `qty` more (or fewer) lots of an order on `side` at `price` are open.
+    fn open_at(&mut self, side: Side, price: Option<i64>, qty: i64) {
+        self.open[idx(side)] += qty;
+        if let Some(price) = price {
+            let level = &mut self.resting[idx(side)];
+            let left = level.entry(price).or_default();
+            *left += qty;
+            if *left <= 0 {
+                level.remove(&price);
+            }
+        }
     }
 }
 
@@ -223,10 +240,16 @@ impl Risk {
     }
 
     /// Estimated sweep of a market order of `qty` on `side`: (cost in ticks x
-    /// lots, worst price reached, best opposite price). Quantity beyond the
-    /// visible book is priced at the worst visible level. `None` when the
-    /// opposite side is empty.
-    fn sweep(&self, side: Side, qty: i64) -> Option<(i128, i64, i64)> {
+    /// lots, worst price reached, best opposite price). Quantity in `skip`
+    /// (per price) is left out of the book. Quantity beyond the visible book
+    /// is priced at the worst visible level. `None` when the opposite side is
+    /// empty.
+    fn sweep(
+        &self,
+        side: Side,
+        qty: i64,
+        skip: Option<&BTreeMap<i64, i64>>,
+    ) -> Option<(i128, i64, i64)> {
         let levels: Box<dyn Iterator<Item = (&i64, &i64)>> = match side {
             Side::Buy => Box::new(self.book.asks.iter()),
             Side::Sell => Box::new(self.book.bids.iter().rev()),
@@ -234,6 +257,11 @@ impl Risk {
         let (mut best, mut worst) = (None, 0);
         let (mut left, mut cost) = (i128::from(qty), 0i128);
         for (&price, &level_qty) in levels {
+            let skipped = skip.and_then(|s| s.get(&price)).copied().unwrap_or(0);
+            let level_qty = level_qty - skipped;
+            if level_qty <= 0 {
+                continue;
+            }
             best.get_or_insert(price);
             worst = price;
             let take = left.min(i128::from(level_qty));
@@ -268,7 +296,7 @@ impl Risk {
         &self,
         owner: u64,
         side: Side,
-        kind: OrderKind,
+        (kind, stp): (OrderKind, StpMode),
         qty: i64,
     ) -> Result<(), Reason> {
         let c = &self.config;
@@ -282,7 +310,10 @@ impl Risk {
                 }
                 i128::from(qty) * i128::from(price.0)
             }
-            OrderKind::Market => match self.sweep(side, qty) {
+            // With `cancel_oldest`, the engine cancels the account's own
+            // resting orders in the way and keeps sweeping past them (other
+            // modes stop the sweep there, short of the estimate).
+            OrderKind::Market => match self.sweep(side, qty, self.own(owner, side, stp)) {
                 // Without a last trade or a two-sided book, the band is
                 // anchored at the best opposite price. The levels reached lie
                 // between `best` and `worst`, so checking both checks them all.
@@ -342,6 +373,16 @@ impl Risk {
         self.check_position(account, side, extra)
     }
 
+    /// The account's own resting liquidity that a market order on `side`
+    /// with `stp` would cancel rather than trade with.
+    fn own(&self, owner: u64, side: Side, stp: StpMode) -> Option<&BTreeMap<i64, i64>> {
+        if stp != StpMode::CancelOldest {
+            return None;
+        }
+        let a = self.accounts.get(&owner)?;
+        Some(&a.resting[idx(side.opposite())])
+    }
+
     fn account(&mut self, owner: u64) -> &mut Account {
         self.accounts.entry(owner).or_default()
     }
@@ -357,30 +398,40 @@ impl Risk {
         }
     }
 
-    /// An order of `qty` was sent.
-    pub(crate) fn opened(&mut self, owner: u64, side: Side, qty: i64) {
-        self.account(owner).open[idx(side)] += qty;
+    /// An order of `qty` (limit `price`, `None` for market) was sent.
+    pub(crate) fn opened(&mut self, owner: u64, side: Side, price: Option<i64>, qty: i64) {
+        self.account(owner).open_at(side, price, qty);
     }
 
-    /// The open quantity of a live order changed by `delta` (amend applied).
-    pub(crate) fn resized(&mut self, owner: u64, side: Side, delta: i64) {
-        self.account(owner).open[idx(side)] += delta;
-    }
-
-    /// `qty` of an order on `side` traded.
-    pub(crate) fn filled(&mut self, owner: u64, side: Side, qty: i64) {
+    /// An amend applied: a live order's (price, open quantity) went from
+    /// `old` to `new`.
+    pub(crate) fn resized(
+        &mut self,
+        owner: u64,
+        side: Side,
+        old: (Option<i64>, i64),
+        new: (Option<i64>, i64),
+    ) {
         let a = self.account(owner);
-        a.open[idx(side)] -= qty;
+        a.open_at(side, old.0, -old.1);
+        a.open_at(side, new.0, new.1);
+    }
+
+    /// `qty` of an order on `side` at `price` traded.
+    pub(crate) fn filled(&mut self, owner: u64, side: Side, price: Option<i64>, qty: i64) {
+        let a = self.account(owner);
+        a.open_at(side, price, -qty);
         a.position += match side {
             Side::Buy => qty,
             Side::Sell => -qty,
         };
     }
 
-    /// An order left with `leaves` still open (cancelled, rejected, unsent).
-    pub(crate) fn released(&mut self, owner: u64, side: Side, leaves: i64) {
+    /// An order at `price` left with `leaves` still open (cancelled,
+    /// rejected, unsent).
+    pub(crate) fn released(&mut self, owner: u64, side: Side, price: Option<i64>, leaves: i64) {
         if let Some(a) = self.accounts.get_mut(&owner) {
-            a.open[idx(side)] -= leaves;
+            a.open_at(side, price, -leaves);
         }
         self.tidy(owner);
     }
@@ -451,7 +502,10 @@ mod tests {
         let mut r = Risk::new(cfg());
         assert_eq!(r.reference(), None);
         // No reference: any limit price passes the band.
-        assert_eq!(r.check_new(1, Side::Buy, limit(1), 1), Ok(()));
+        assert_eq!(
+            r.check_new(1, Side::Buy, (limit(1), StpMode::None), 1),
+            Ok(())
+        );
         // A trade within one account never sets the reference.
         r.on_trade(1, true);
         assert_eq!(r.reference(), None);
@@ -462,22 +516,28 @@ mod tests {
         r.on_level(Side::Sell, 103, 5);
         assert_eq!(r.reference(), Some(100), "two-sided book: mid");
         // 10% of 100 = 10 ticks.
-        assert_eq!(r.check_new(1, Side::Buy, limit(110), 1), Ok(()));
         assert_eq!(
-            r.check_new(1, Side::Buy, limit(111), 1),
+            r.check_new(1, Side::Buy, (limit(110), StpMode::None), 1),
+            Ok(())
+        );
+        assert_eq!(
+            r.check_new(1, Side::Buy, (limit(111), StpMode::None), 1),
             Err(Reason::PriceBand)
         );
         assert_eq!(
-            r.check_new(1, Side::Sell, limit(89), 1),
+            r.check_new(1, Side::Sell, (limit(89), StpMode::None), 1),
             Err(Reason::PriceBand)
         );
         // Tick floor: 10% of 10 is 1, the floor is 2.
         r.on_level(Side::Sell, 103, 0);
         r.on_trade(10, false);
         assert_eq!(r.reference(), Some(10));
-        assert_eq!(r.check_new(1, Side::Buy, limit(12), 1), Ok(()));
         assert_eq!(
-            r.check_new(1, Side::Buy, limit(13), 1),
+            r.check_new(1, Side::Buy, (limit(12), StpMode::None), 1),
+            Ok(())
+        );
+        assert_eq!(
+            r.check_new(1, Side::Buy, (limit(13), StpMode::None), 1),
             Err(Reason::PriceBand)
         );
     }
@@ -509,8 +569,8 @@ mod tests {
         let mut r = Risk::new(cfg());
         r.on_level(Side::Buy, 95, 1);
         r.on_level(Side::Sell, 105, 1); // reference 100, band 90..=110
-        r.opened(1, Side::Buy, 150); // at the position limit
-                                     // Reduction at the same price: only position is checked.
+        r.opened(1, Side::Buy, None, 150); // at the position limit
+                                           // Reduction at the same price: only position is checked.
         assert_eq!(
             r.check_amend(1, Side::Buy, (Some(80), 100), None, 50),
             Ok(())
@@ -546,7 +606,7 @@ mod tests {
             r.check_amend(1, Side::Buy, (Some(100), 10), None, 11),
             Err(Reason::PositionLimit)
         );
-        r.released(1, Side::Buy, 140); // open 10, room 140
+        r.released(1, Side::Buy, None, 140); // open 10, room 140
         assert_eq!(
             r.check_amend(1, Side::Buy, (Some(100), 10), None, 100),
             Ok(())
@@ -571,13 +631,19 @@ mod tests {
         r.on_level(Side::Sell, 100, 5);
         r.on_level(Side::Sell, 105, 5);
         r.on_level(Side::Sell, 120, 5);
-        assert_eq!(r.check_new(1, Side::Buy, OrderKind::Market, 10), Ok(()));
         assert_eq!(
-            r.check_new(1, Side::Buy, OrderKind::Market, 11),
+            r.check_new(1, Side::Buy, (OrderKind::Market, StpMode::None), 10),
+            Ok(())
+        );
+        assert_eq!(
+            r.check_new(1, Side::Buy, (OrderKind::Market, StpMode::None), 11),
             Err(Reason::PriceBand)
         );
         // Nothing to hit on the bid side: passes (the engine cancels it).
-        assert_eq!(r.check_new(1, Side::Sell, OrderKind::Market, 99), Ok(()));
+        assert_eq!(
+            r.check_new(1, Side::Sell, (OrderKind::Market, StpMode::None), 99),
+            Ok(())
+        );
         // Notional of a sweep: 5*100 + 5*105 = 1025 for 10 lots.
         let tight = RiskConfig {
             max_notional: 1_024,
@@ -587,10 +653,13 @@ mod tests {
         t.on_level(Side::Sell, 100, 5);
         t.on_level(Side::Sell, 105, 5);
         assert_eq!(
-            t.check_new(1, Side::Buy, OrderKind::Market, 10),
+            t.check_new(1, Side::Buy, (OrderKind::Market, StpMode::None), 10),
             Err(Reason::MaxNotional)
         );
-        assert_eq!(t.check_new(1, Side::Buy, OrderKind::Market, 9), Ok(()));
+        assert_eq!(
+            t.check_new(1, Side::Buy, (OrderKind::Market, StpMode::None), 9),
+            Ok(())
+        );
     }
 
     #[test]
@@ -600,11 +669,11 @@ mod tests {
         r.on_level(Side::Sell, 85, 1);
         r.on_level(Side::Sell, 100, 1);
         assert_eq!(
-            r.check_new(1, Side::Buy, OrderKind::Market, 1),
+            r.check_new(1, Side::Buy, (OrderKind::Market, StpMode::None), 1),
             Err(Reason::PriceBand)
         );
         assert_eq!(
-            r.check_new(1, Side::Buy, OrderKind::Market, 2),
+            r.check_new(1, Side::Buy, (OrderKind::Market, StpMode::None), 2),
             Err(Reason::PriceBand)
         );
     }
@@ -613,14 +682,17 @@ mod tests {
     fn size_and_notional_limits() {
         let r = Risk::new(cfg());
         assert_eq!(
-            r.check_new(1, Side::Buy, limit(10), 101),
+            r.check_new(1, Side::Buy, (limit(10), StpMode::None), 101),
             Err(Reason::MaxOrderSize)
         );
         assert_eq!(
-            r.check_new(1, Side::Buy, limit(501), 100),
+            r.check_new(1, Side::Buy, (limit(501), StpMode::None), 100),
             Err(Reason::MaxNotional)
         );
-        assert_eq!(r.check_new(1, Side::Buy, limit(500), 100), Ok(()));
+        assert_eq!(
+            r.check_new(1, Side::Buy, (limit(500), StpMode::None), 100),
+            Ok(())
+        );
         assert_eq!(
             r.check_amend(1, Side::Buy, (Some(500), 100), None, 101),
             Err(Reason::MaxOrderSize)
@@ -639,16 +711,22 @@ mod tests {
             price_band_ticks: 0,
             ..cfg()
         });
-        r.opened(1, Side::Buy, 100);
+        r.opened(1, Side::Buy, None, 100);
         assert_eq!(
-            r.check_new(1, Side::Buy, limit(10), 51),
+            r.check_new(1, Side::Buy, (limit(10), StpMode::None), 51),
             Err(Reason::PositionLimit)
         );
-        assert_eq!(r.check_new(1, Side::Buy, limit(10), 50), Ok(()));
+        assert_eq!(
+            r.check_new(1, Side::Buy, (limit(10), StpMode::None), 50),
+            Ok(())
+        );
         // The sell side is independent.
-        assert_eq!(r.check_new(1, Side::Sell, limit(10), 100), Ok(()));
+        assert_eq!(
+            r.check_new(1, Side::Sell, (limit(10), StpMode::None), 100),
+            Ok(())
+        );
         // A fill moves open quantity into the position: long exposure unchanged.
-        r.filled(1, Side::Buy, 60);
+        r.filled(1, Side::Buy, None, 60);
         assert_eq!(
             r.view(1),
             Some(AccountView {
@@ -658,34 +736,49 @@ mod tests {
             })
         );
         assert_eq!(
-            r.check_new(1, Side::Buy, limit(10), 51),
+            r.check_new(1, Side::Buy, (limit(10), StpMode::None), 51),
             Err(Reason::PositionLimit)
         );
         // Selling down a long position is room on the short side.
-        assert_eq!(r.check_new(1, Side::Sell, limit(10), 100), Ok(()));
-        r.released(1, Side::Buy, 40);
-        assert_eq!(r.check_new(1, Side::Buy, limit(10), 90), Ok(()));
+        assert_eq!(
+            r.check_new(1, Side::Sell, (limit(10), StpMode::None), 100),
+            Ok(())
+        );
+        r.released(1, Side::Buy, None, 40);
+        assert_eq!(
+            r.check_new(1, Side::Buy, (limit(10), StpMode::None), 90),
+            Ok(())
+        );
         // An amend in flight to 81 lots holds 80.
         r.hold(1, Side::Buy, 81);
         assert_eq!(
-            r.check_new(1, Side::Buy, limit(10), 11),
+            r.check_new(1, Side::Buy, (limit(10), StpMode::None), 11),
             Err(Reason::PositionLimit)
         );
-        assert_eq!(r.check_new(1, Side::Buy, limit(10), 10), Ok(()));
+        assert_eq!(
+            r.check_new(1, Side::Buy, (limit(10), StpMode::None), 10),
+            Ok(())
+        );
         r.unhold(1, Side::Buy, 81);
-        assert_eq!(r.check_new(1, Side::Buy, limit(10), 90), Ok(()));
+        assert_eq!(
+            r.check_new(1, Side::Buy, (limit(10), StpMode::None), 90),
+            Ok(())
+        );
         // Other accounts are unaffected.
-        assert_eq!(r.check_new(2, Side::Buy, limit(10), 100), Ok(()));
+        assert_eq!(
+            r.check_new(2, Side::Buy, (limit(10), StpMode::None), 100),
+            Ok(())
+        );
     }
 
     #[test]
     fn closed_accounts_are_dropped_once_idle() {
         let mut r = Risk::new(cfg());
-        r.opened(1, Side::Sell, 5);
+        r.opened(1, Side::Sell, None, 5);
         r.close(1);
         assert!(r.view(1).is_some(), "an order is still open");
-        r.filled(1, Side::Sell, 2);
-        r.released(1, Side::Sell, 3);
+        r.filled(1, Side::Sell, None, 2);
+        r.released(1, Side::Sell, None, 3);
         assert_eq!(r.view(1), None);
     }
 
@@ -693,9 +786,14 @@ mod tests {
     fn disabled_config_passes_everything() {
         let mut r = Risk::new(RiskConfig::disabled());
         r.on_trade(100, false);
-        r.opened(1, Side::Buy, i64::MAX / 2);
+        r.opened(1, Side::Buy, None, i64::MAX / 2);
         assert_eq!(
-            r.check_new(1, Side::Buy, limit(1_000_000_000), 1_000_000),
+            r.check_new(
+                1,
+                Side::Buy,
+                (limit(1_000_000_000), StpMode::None),
+                1_000_000
+            ),
             Ok(())
         );
     }
