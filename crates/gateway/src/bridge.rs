@@ -368,7 +368,7 @@ struct Bridge {
     amending: HashMap<u64, VecDeque<Submission>>,
     /// Waiting amends whose turn has come, handled before the inbox.
     ready: VecDeque<Submission>,
-    /// Amends waiting in `amending`, per owner and in all.
+    /// Amends waiting in `amending` or `ready`, per owner and in all.
     waiting_by_owner: HashMap<u64, usize>,
     waiting: usize,
     /// Cap on `waiting` (`command_queue`).
@@ -648,6 +648,14 @@ impl Bridge {
                 break;
             };
             taken += 1;
+            // Waiting until now (in `amending`, then `ready`).
+            self.waiting -= 1;
+            if let Some(n) = self.waiting_by_owner.get_mut(&sub.owner.id) {
+                *n -= 1;
+                if *n == 0 {
+                    self.waiting_by_owner.remove(&sub.owner.id);
+                }
+            }
             if self.stopping {
                 if let Request::Amend { order_id, .. } = sub.request {
                     self.release(order_id);
@@ -777,16 +785,7 @@ impl Bridge {
     /// next one waiting for it gets its turn.
     fn release(&mut self, id: u64) {
         match self.amending.get_mut(&id).and_then(VecDeque::pop_front) {
-            Some(next) => {
-                self.waiting -= 1;
-                if let Some(n) = self.waiting_by_owner.get_mut(&next.owner.id) {
-                    *n -= 1;
-                    if *n == 0 {
-                        self.waiting_by_owner.remove(&next.owner.id);
-                    }
-                }
-                self.ready.push_back(next);
-            }
+            Some(next) => self.ready.push_back(next),
             None => {
                 self.amending.remove(&id);
             }
@@ -1315,6 +1314,25 @@ mod tests {
             }));
         }
 
+        /// Completes every command sent, without handling released amends.
+        fn complete(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                self.retry_backlog();
+                self.drain();
+                if self.in_flight.is_empty() && self.backlog.is_empty() {
+                    return;
+                }
+                if self.backlog.is_empty() && self.sender().queued() == 0 && self.drain() == 0 {
+                    while let Some(done) = self.in_flight.pop_front() {
+                        self.finish(done);
+                    }
+                }
+                assert!(Instant::now() < deadline, "the engine did not answer");
+                thread::yield_now();
+            }
+        }
+
         /// Runs until every command sent has completed.
         fn settle(&mut self) {
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -1582,5 +1600,23 @@ mod tests {
         b.put(&a, amend(id, None, 5));
         b.settle();
         assert_eq!(rejects(&mut a), vec![(0, Some(Reason::ShuttingDown))]);
+    }
+
+    /// Released amends not yet sent still count against the waiting caps.
+    #[test]
+    fn released_amends_count_against_the_waiting_caps_until_sent() {
+        let mut b = bridge_with(GatewayConfig {
+            command_queue: 4,
+            risk: RiskConfig::disabled(),
+            ..GatewayConfig::default()
+        });
+        let mut a = Client::new(1);
+        let ids = place(&mut b, &mut a, 4);
+        queue_amends(&mut b, &a, &ids, 1); // 4 in flight, 4 waiting
+        b.complete(); // the 4 waiting are released, none sent yet
+        assert_eq!(b.ready.len(), 4);
+        b.put(&a, amend(ids[0], None, 10));
+        assert_eq!(rejects(&mut a), vec![(1, Some(Reason::Overloaded))]);
+        b.settle();
     }
 }
