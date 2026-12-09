@@ -360,6 +360,8 @@ struct Bridge {
     amending: HashMap<u64, VecDeque<Submission>>,
     /// Waiting amends whose turn has come, handled before the inbox.
     ready: VecDeque<Submission>,
+    /// `Shutdown` received: nothing new is sent; waiting amends are rejected.
+    stopping: bool,
     /// Commands not yet accepted by a full inbound ring, in order. Input is
     /// not read while this is non-empty.
     backlog: VecDeque<(Command, InFlight)>,
@@ -453,6 +455,7 @@ impl Bridge {
             in_flight: VecDeque::new(),
             amending: HashMap::new(),
             ready: VecDeque::new(),
+            stopping: false,
             backlog: VecDeque::new(),
             scratch: Vec::with_capacity(BATCH),
             md_buf: Vec::with_capacity(BATCH),
@@ -466,7 +469,6 @@ impl Bridge {
 
     fn run(mut self) {
         let mut idle = Idle(0);
-        let mut stopping = false;
         let mut last_work = Instant::now();
         // End of the previous pass when it ended by polling (not parking).
         let mut polled_since: Option<Instant> = None;
@@ -478,20 +480,14 @@ impl Bridge {
             }
             let mut progressed = self.retry_backlog();
 
-            while self.backlog.is_empty() {
-                let Some(sub) = self.ready.pop_front() else {
-                    break;
-                };
-                self.submit(sub, true);
-                progressed = true;
-            }
+            progressed |= self.take_ready();
 
-            if !stopping {
+            if !self.stopping {
                 let mut taken = 0;
                 while self.backlog.is_empty() && taken < BATCH {
                     match self.inbox.try_recv() {
                         Ok(BridgeMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
-                            stopping = true;
+                            self.stopping = true;
                             break;
                         }
                         Ok(msg) => self.handle(msg),
@@ -528,7 +524,7 @@ impl Bridge {
             }
             let hot = last_work.elapsed() < self.busy_poll;
             if self.in_flight.is_empty() && self.backlog.is_empty() && self.ready.is_empty() {
-                if stopping {
+                if self.stopping {
                     break;
                 }
                 if hot {
@@ -541,7 +537,7 @@ impl Bridge {
                 // send a command, so block on the inbox.
                 polled_since = None;
                 match self.inbox.blocking_recv() {
-                    Some(BridgeMsg::Shutdown) | None => stopping = true,
+                    Some(BridgeMsg::Shutdown) | None => self.stopping = true,
                     Some(msg) => self.handle(msg),
                 }
                 idle = Idle(0);
@@ -559,8 +555,7 @@ impl Bridge {
         self.inbox.close();
         while let Ok(msg) = self.inbox.try_recv() {
             if let BridgeMsg::Submit(sub) = msg {
-                let report = Self::local_reject(&sub.request, Reason::ShuttingDown);
-                reply_now(&self.stats, &sub.owner, sub.reply, report);
+                self.refuse(sub, Reason::ShuttingDown);
             }
         }
         if let Some(sender) = self.sender.take() {
@@ -578,8 +573,7 @@ impl Bridge {
         }
         let waiting = self.amending.drain().flat_map(|(_, q)| q);
         for sub in self.ready.drain(..).chain(waiting).collect::<Vec<_>>() {
-            let report = Self::local_reject(&sub.request, Reason::ShuttingDown);
-            reply_now(&self.stats, &sub.owner, sub.reply, report);
+            self.refuse(sub, Reason::ShuttingDown);
         }
         self.flush_samples();
         if let Some(engine) = self.engine.take() {
@@ -603,15 +597,46 @@ impl Bridge {
         }
     }
 
-    fn local_reject(request: &Request, reason: Reason) -> ExecReport {
+    /// A reject of `request` made by the bridge itself, with the order's
+    /// client id when the order is known.
+    fn local_reject(&self, request: &Request, reason: Reason) -> ExecReport {
         match *request {
             Request::New {
                 client_order_id, ..
             } => ExecReport::rejected(None, client_order_id, reason),
             Request::Cancel { order_id } | Request::Amend { order_id, .. } => {
-                ExecReport::rejected(Some(order_id), 0, reason)
+                let client_order_id = self.orders.get(&order_id).map_or(0, |o| o.client_order_id);
+                ExecReport::rejected(Some(order_id), client_order_id, reason)
             }
         }
+    }
+
+    /// Rejects a request the bridge will not handle.
+    fn refuse(&self, sub: Submission, reason: Reason) {
+        let report = self.local_reject(&sub.request, reason);
+        reply_now(&self.stats, &sub.owner, sub.reply, report);
+    }
+
+    /// Handles the waiting amends whose turn has come (sends them, or once
+    /// stopping rejects them: nothing new reaches the engine after
+    /// `Shutdown`). Returns whether there were any.
+    fn take_ready(&mut self) -> bool {
+        let mut taken = false;
+        while self.backlog.is_empty() {
+            let Some(sub) = self.ready.pop_front() else {
+                break;
+            };
+            taken = true;
+            if self.stopping {
+                if let Request::Amend { order_id, .. } = sub.request {
+                    self.release(order_id);
+                }
+                self.refuse(sub, Reason::ShuttingDown);
+            } else {
+                self.submit(sub, true);
+            }
+        }
+        taken
     }
 
     /// True once the journal writer has failed; logs the error once.
@@ -638,7 +663,7 @@ impl Bridge {
             BridgeMsg::Submit(sub) => self.submit(sub, false),
             BridgeMsg::OwnerClosed(owner) => self.cancel_all(owner),
             BridgeMsg::AccountClosed(account) => self.risk.close(account),
-            BridgeMsg::Shutdown => {}
+            BridgeMsg::Shutdown => self.stopping = true,
         }
     }
 
@@ -702,7 +727,7 @@ impl Bridge {
                 .is_some_and(|info| info.owner.id == sub.owner.id);
             if let Some(waiting) = self.amending.get_mut(&id).filter(|_| owned) {
                 if waiting.len() >= MAX_WAITING_AMENDS {
-                    let report = Self::local_reject(&sub.request, Reason::Overloaded);
+                    let report = self.local_reject(&sub.request, Reason::Overloaded);
                     reply_now(&self.stats, &sub.owner, sub.reply, report);
                 } else {
                     waiting.push_back(sub);
@@ -747,7 +772,7 @@ impl Bridge {
         if !matches!(request, Request::Cancel { .. })
             && (owner.ended.is_cancelled() || self.journal_failed())
         {
-            let report = Self::local_reject(&request, Reason::ShuttingDown);
+            let report = self.local_reject(&request, Reason::ShuttingDown);
             reply_now(&self.stats, &owner, reply, report);
             return false;
         }
@@ -1255,12 +1280,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 self.retry_backlog();
-                while self.backlog.is_empty() {
-                    let Some(sub) = self.ready.pop_front() else {
-                        break;
-                    };
-                    self.submit(sub, true);
-                }
+                self.take_ready();
                 self.drain();
                 if self.in_flight.is_empty() && self.backlog.is_empty() && self.ready.is_empty() {
                     return;
@@ -1412,5 +1432,34 @@ mod tests {
             first,
             Some((ReportKind::Rejected, Some(Reason::MaxNotional)))
         );
+    }
+
+    fn rejects(client: &mut Client) -> Vec<(u64, Option<Reason>)> {
+        client
+            .reports()
+            .iter()
+            .filter(|r| r.kind == ReportKind::Rejected)
+            .map(|r| (r.client_order_id, r.reason))
+            .collect()
+    }
+
+    /// An amend still waiting when the bridge is told to stop is rejected,
+    /// never sent: here it would have traded.
+    #[test]
+    fn waiting_amends_are_never_sent_after_shutdown() {
+        let mut b = bridge(RiskConfig::disabled());
+        let (mut a, mut bid) = (Client::new(1), Client::new(2));
+        b.put(&a, limit(1, Side::Sell, 50, 10));
+        b.put(&bid, limit(1, Side::Buy, 40, 1));
+        b.settle();
+        let id = a.acked();
+        bid.reports();
+        b.put(&a, amend(id, Some(60), 10));
+        b.put(&a, amend(id, Some(40), 10)); // waits; would cross the bid
+        b.handle(BridgeMsg::Shutdown);
+        b.settle();
+        assert_eq!(rejects(&mut a), vec![(1, Some(Reason::ShuttingDown))]);
+        let fills = bid.reports().into_iter().filter(|r| r.last_qty > 0).count();
+        assert_eq!(fills, 0, "a waiting amend traded after shutdown");
     }
 }
