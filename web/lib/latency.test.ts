@@ -253,6 +253,26 @@ describe("lab poller", () => {
     expect(p.state).toBe("live");
   });
 
+  it("moves on to an identical window once a whole window has passed", () => {
+    const p = new LabPoller();
+    const full = hist([bucket(50, 5)]);
+    // One poll a second; the gateway turns its window over every 10 s.
+    let t = 0;
+    for (; t < 10_000; t += 1000) p.accept(lab({ window: full }), t);
+    for (; t < 20_000; t += 1000) p.accept(lab({ window: { ...empty } }), t);
+    expect(p.previous).toBe(full);
+    // A second idle window has the same (empty) content as the first one.
+    for (; t < 31_000; t += 1000) p.accept(lab({ window: { ...empty } }), t);
+    expect(p.previous?.count).toBe(0);
+  });
+
+  it("does not move on while the same window is polled again", () => {
+    const p = new LabPoller();
+    const a = hist([bucket(50, 3)]);
+    for (let t = 0; t <= 10_000; t += 1000) p.accept(lab({ window: a }), t);
+    expect(p.previous).toBeNull();
+  });
+
   it("goes offline on a failed request and reports through onChange", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 502 })));
     const p = new LabPoller("/x", 60_000);
