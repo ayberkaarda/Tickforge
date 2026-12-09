@@ -220,11 +220,16 @@ order's open quantity to the new `qty` whenever it applies the amend, possibly
 after fills the gateway has not seen yet, so while such an amend is in flight
 it counts `qty - 1` lots on top of the order's current open quantity (the
 worst case) and is accepted only if that fits. An amend that **lowers** (or
-keeps) the quantity is never refused for position and reserves nothing; if it
-moves the price, the new price is checked against the band and the notional.
-Because it is not reserved, a lowering amend that races fills can take the
-exposure past the limit by at most the lots filled in that window (fewer than
-the new `qty`); this is the price of always letting an account cut size.
+keeps) the quantity is refused for position only while the exposure on its
+side is already past the limit (a cancel is always accepted); if it moves the
+price, the new price is checked against the band and the notional. It too
+counts `qty - 1` lots until the engine has answered it. So a lowering amend
+that races fills can take the exposure past the limit by at most the lots
+filled in that window (fewer than the new `qty`); this is the price of always
+letting an account at its limit cut size. The overrun does not add up: the
+amend's hold, and then any overrun, count in the exposure, so once it is past
+the limit no further amend on that side is accepted until the exposure is back
+within the limit.
 
 Amends of one order are checked one at a time. An amend that arrives while an
 earlier amend of the same order is still in flight waits until the engine has

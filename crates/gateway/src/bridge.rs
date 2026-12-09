@@ -824,11 +824,10 @@ impl Bridge {
                             reply_now(&self.stats, &flight.owner, flight.reply, report);
                             return false;
                         }
-                        Ok(true) => {
+                        Ok(()) => {
                             self.risk.hold(account, side, qty.0);
                             flight.hold = Some((side, qty.0));
                         }
-                        Ok(false) => {}
                     }
                     flight.kind = CommandKind::Amend;
                 }
@@ -1261,5 +1260,35 @@ mod tests {
             .map(|r| r.reason)
             .collect();
         assert_eq!(rejects, vec![Some(Reason::MaxNotional)]);
+    }
+
+    /// Each round, a fill and an amend that the bridge thinks keeps the
+    /// quantity reach the engine together: the engine resets the open
+    /// quantity after the fill. One such window may pass the limit; repeating
+    /// it must not take the account any further.
+    #[test]
+    fn amends_racing_fills_cannot_accumulate_exposure() {
+        let mut b = bridge(RiskConfig {
+            max_position: 10,
+            ..RiskConfig::disabled()
+        });
+        let mut seller = Client::new(1);
+        b.put(&seller, limit(1, Side::Sell, 100, 10));
+        b.settle();
+        let id = seller.acked();
+        for round in 0..3 {
+            let buyer = Client::new(10 + round);
+            b.put(&buyer, limit(1, Side::Buy, 100, 9));
+            b.put(&seller, amend(id, None, 10));
+            b.settle();
+            let v = b.risk.view(1).unwrap_or_default();
+            let short = v.open_sell - v.position;
+            assert!(
+                short <= 10 + 9,
+                "round {round}: short exposure {short} (position {}, open {}), limit 10",
+                v.position,
+                v.open_sell
+            );
+        }
     }
 }

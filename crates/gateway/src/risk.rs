@@ -28,14 +28,18 @@
 //! engine applies it, possibly after fills the bridge has not seen yet. If `f`
 //! lots of the order's `leaves` fill first (`f < leaves`, or the order is gone
 //! and the amend fails), the order then accounts for `f + q <= leaves - 1 + q`
-//! lots of exposure. So until an amend that raises the quantity completes,
-//! `q - 1` is held on top of the order's current open quantity: the tight
-//! worst case. An amend that lowers the quantity is never refused for position
-//! and holds nothing, so that an account at its limit can always cut size;
-//! the price of that is a bounded window: if fills land in the engine before it
-//! applies, the order's open quantity is reset to `q`, which can take the
-//! exposure past the limit by at most the lots filled in that window (less
-//! than `q`). Cancel never adds exposure and is never checked.
+//! lots of exposure. So until any amend completes, `q - 1` is held on top of
+//! the order's current open quantity: the tight worst case. An amend that
+//! raises the quantity must fit with that hold. One that lowers (or keeps) it
+//! is refused for position only while the exposure is already past the limit,
+//! so that an account at its limit can always cut size; the price of that is
+//! one bounded window: if fills land in the engine before it applies, the
+//! order's open quantity is reset to `q`, which can take the exposure past the
+//! limit by at most the lots filled in that window (less than `q`). The hold
+//! keeps the overrun from adding up: it counts until the amend completes and
+//! the overrun stays in the exposure after, so no other amend of the account
+//! passes until the exposure is back within the limit. Cancel never adds
+//! exposure and is never checked.
 
 use std::collections::HashMap;
 
@@ -300,14 +304,14 @@ impl Risk {
     }
 
     /// Checks an amend of an order on `side`, currently `leaves` open at
-    /// `price`, to `new_qty` and, if given, `new_price`. Returns whether the
-    /// amend raises the quantity (and so must be held, see [`Self::hold`]).
+    /// `price`, to `new_qty` and, if given, `new_price`. An amend that passes
+    /// is held until it completes, whatever it does (see [`Self::hold`]).
     ///
     /// - Raising the quantity (at any price): size, band and notional at the
     ///   resulting price, and position counting `new_qty - 1` on top of what
     ///   is open (see the module docs).
-    /// - Otherwise only a new price is checked (band, notional); a reduction
-    ///   is never refused for position and holds nothing.
+    /// - Otherwise a new price is checked (band, notional), and the amend is
+    ///   refused for position only if the exposure is already past the limit.
     pub(crate) fn check_amend(
         &self,
         account: u64,
@@ -315,7 +319,7 @@ impl Risk {
         (price, leaves): (Option<i64>, i64),
         new_price: Option<i64>,
         new_qty: i64,
-    ) -> Result<bool, Reason> {
+    ) -> Result<(), Reason> {
         let c = &self.config;
         let raise = new_qty > leaves;
         if raise && over(i128::from(new_qty), c.max_order_size) {
@@ -334,10 +338,8 @@ impl Risk {
                 return Err(Reason::MaxNotional);
             }
         }
-        if raise {
-            self.check_position(account, side, amend_hold(new_qty))?;
-        }
-        Ok(raise)
+        let extra = if raise { amend_hold(new_qty) } else { 0 };
+        self.check_position(account, side, extra)
     }
 
     fn account(&mut self, owner: u64) -> &mut Account {
@@ -503,15 +505,15 @@ mod tests {
     }
 
     #[test]
-    fn amends_check_raises_fully_and_reductions_only_for_a_new_price() {
+    fn amends_check_raises_fully_and_reductions_for_a_new_price_or_past_the_limit() {
         let mut r = Risk::new(cfg());
         r.on_level(Side::Buy, 95, 1);
         r.on_level(Side::Sell, 105, 1); // reference 100, band 90..=110
         r.opened(1, Side::Buy, 150); // at the position limit
-                                     // Reduction at the same price: nothing checked, nothing held.
+                                     // Reduction at the same price: only position is checked.
         assert_eq!(
             r.check_amend(1, Side::Buy, (Some(80), 100), None, 50),
-            Ok(false)
+            Ok(())
         );
         // Reduction to a new price: band and notional only.
         assert_eq!(
@@ -520,8 +522,16 @@ mod tests {
         );
         assert_eq!(
             r.check_amend(1, Side::Buy, (Some(95), 100), Some(96), 50),
-            Ok(false)
+            Ok(())
         );
+        // Past the limit (a reduction raced fills, or one is in flight): no
+        // amend at all until the exposure is back within it.
+        r.hold(1, Side::Buy, 2);
+        assert_eq!(
+            r.check_amend(1, Side::Buy, (Some(95), 100), None, 50),
+            Err(Reason::PositionLimit)
+        );
+        r.unhold(1, Side::Buy, 2);
         // Raise at the same, now out-of-band, price: band applies.
         assert_eq!(
             r.check_amend(1, Side::Buy, (Some(80), 10), None, 11),
@@ -539,7 +549,7 @@ mod tests {
         r.released(1, Side::Buy, 140); // open 10, room 140
         assert_eq!(
             r.check_amend(1, Side::Buy, (Some(100), 10), None, 100),
-            Ok(true)
+            Ok(())
         );
         // Raise past the notional (600 x 90 > 50,000) at the same price.
         let wide = Risk::new(RiskConfig {
