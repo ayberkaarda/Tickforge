@@ -175,14 +175,16 @@ protocol cap `max_order_qty`, 1,000,000) is checked earlier and is not a risk
 limit.
 
 **Price band.** The reference price is the mid of the best bid and best ask
-(rounded down) when the book is two-sided; otherwise the price of the last
-trade between two **different** accounts. Trades where maker and taker share an
-account never move the reference, so an account cannot walk the band by
-trading with itself. With a one-sided or empty book and no such trade there is
-no reference and no band. The band's half-width is the larger of
-`price_band_bps` of the reference and `price_band_ticks`; a limit price
-further than that from the reference, on either side, is rejected. Amends: see
-below.
+(rounded down) when the book is two-sided. With a one-sided or empty book,
+the gateway uses the most recent eligible trade until it expires. A trade is
+eligible if it is between different accounts and its price is within the band
+of the two-sided book as the gateway sees it at the trade event. The trade
+expires `TICKFORGE_RISK_REFERENCE_TRADE_TTL_S` seconds after the gateway observes
+it (default `60`, `0` disables the trade fallback). Without either reference,
+the gateway skips the band check for limit prices. The band's half-width is
+the larger of `price_band_bps` of the reference and `price_band_ticks`. The
+gateway rejects limit prices further than that from the reference on either
+side. See below for how the band applies to amends.
 
 **Market orders.** A market order has no price, so the gateway estimates its
 sweep on the book as of the last engine event it has processed: it walks the
