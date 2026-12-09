@@ -6,13 +6,16 @@ const req = (host?: string) => ({ headers: new Headers(host === undefined ? {} :
 
 describe("page CSP connect-src", () => {
   // The defaults must not depend on the environment the tests run in.
-  const saved = process.env.GATEWAY_WS_PORT;
+  const keys = ["GATEWAY_WS_URL", "GATEWAY_WS_PORT"] as const;
+  const saved = keys.map((k) => process.env[k]);
   beforeEach(() => {
-    delete process.env.GATEWAY_WS_PORT;
+    for (const k of keys) delete process.env[k];
   });
   afterEach(() => {
-    if (saved === undefined) delete process.env.GATEWAY_WS_PORT;
-    else process.env.GATEWAY_WS_PORT = saved;
+    keys.forEach((k, i) => {
+      if (saved[i] === undefined) delete process.env[k];
+      else process.env[k] = saved[i];
+    });
   });
 
   it("allows the gateway on port 8080 of the host the browser used, not the bind address", () => {
