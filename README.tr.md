@@ -128,7 +128,7 @@ docker compose -f deploy/docker-compose.yml --profile demo --profile observabili
 | Prometheus | 9090 | observability | `TICKFORGE_PROMETHEUS_PORT` |
 | OTLP/HTTP (collector) | 4318 | observability | `TICKFORGE_OTLP_PORT` |
 
-Botların yayımlanan portu yoktur. Metrikler, izler, günlükler ve ayarları [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) dosyasında anlatılır.
+Portlar `127.0.0.1` üzerinde yayımlanır; `TICKFORGE_PUBLISH_IP` onları dışarı açar, ancak kimlik doğrulaması olmayan OTLP alıcısı yalnızca `TICKFORGE_OTLP_PUBLISH_IP` ile taşınır. Terminalin tarayıcı WebSocket bağlantıları `TICKFORGE_GATEWAY_PORT` değerini izler. Botların yayımlanan portu yoktur. Metrikler, izler, günlükler ve ayarları [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) dosyasında anlatılır.
 
 Yerel ağdan erişim için `TICKFORGE_PUBLISH_IP=0.0.0.0` ayarlayın. Yerel ağ adı
 kullanıyorsanız terminalin tam Origin değerini açıkça belirtin. Örneğin,

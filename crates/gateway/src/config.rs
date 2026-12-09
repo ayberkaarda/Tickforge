@@ -214,7 +214,7 @@ pub(crate) enum Request {
 }
 
 /// Environment variables read by [`GatewayConfig::apply_risk_env`].
-pub const RISK_ENV: [&str; 8] = [
+pub const RISK_ENV: [&str; 10] = [
     "TICKFORGE_RISK_MAX_ORDER_SIZE",
     "TICKFORGE_RISK_MAX_NOTIONAL",
     "TICKFORGE_RISK_PRICE_BAND_BPS",
@@ -223,6 +223,8 @@ pub const RISK_ENV: [&str; 8] = [
     "TICKFORGE_STP_DEFAULT",
     "TICKFORGE_MAX_ACCOUNTS_PER_IP",
     "TICKFORGE_ACCOUNT_IDLE_S",
+    "TICKFORGE_RISK_REFERENCE_TRADE_TTL_S",
+    "TICKFORGE_RISK_REFERENCE_PRICE",
 ];
 
 fn parse_stp(v: &str) -> Option<StpMode> {
@@ -398,9 +400,10 @@ impl GatewayConfig {
     /// Overrides the risk limits, the default STP mode and the account
     /// settings from `get` (the
     /// process environment in the binary): see [`RISK_ENV`]. Numbers are
-    /// non-negative integers, `0` disables a limit; the STP mode is `none`,
-    /// `cancel_newest`, `cancel_oldest` or `cancel_both`. Invalid values keep
-    /// the current setting and are logged.
+    /// non-negative integers (`0` disables a limit). An opening reference
+    /// price must be positive. The STP mode is `none`, `cancel_newest`,
+    /// `cancel_oldest` or `cancel_both`. Invalid values are logged and keep
+    /// the current setting.
     pub fn apply_risk_env(&mut self, get: impl Fn(&str) -> Option<String>) {
         fn num<T: std::str::FromStr + Default + PartialOrd>(
             key: &str,
@@ -423,6 +426,14 @@ impl GatewayConfig {
         let mut idle = self.account_idle.as_secs();
         num(RISK_ENV[7], &get, &mut idle);
         self.account_idle = Duration::from_secs(idle);
+        num(RISK_ENV[8], &get, &mut r.reference_trade_ttl_s);
+        let key = RISK_ENV[9];
+        if let Some(raw) = get(key) {
+            match raw.trim().parse::<i64>() {
+                Ok(price) if price > 0 => r.reference_price = Some(price),
+                _ => tracing::warn!(key, value = %raw, "invalid value, keeping the default"),
+            }
+        }
         if let Some(raw) = get(RISK_ENV[5]) {
             match parse_stp(raw.trim()) {
                 Some(m) => self.default_stp = m,
@@ -555,6 +566,7 @@ mod tests {
                     "TICKFORGE_RISK_MAX_NOTIONAL" => "-1",
                     "TICKFORGE_RISK_PRICE_BAND_BPS" => " 0 ",
                     "TICKFORGE_RISK_PRICE_BAND_TICKS" => "x",
+                    "TICKFORGE_RISK_REFERENCE_TRADE_TTL_S" => "15",
                     "TICKFORGE_RISK_MAX_POSITION" => "0",
                     "TICKFORGE_STP_DEFAULT" => "cancel_oldest",
                     _ => return None,
@@ -568,10 +580,27 @@ mod tests {
         assert_eq!(c.risk.max_notional, d.max_notional);
         assert_eq!(c.risk.price_band_bps, 0);
         assert_eq!(c.risk.price_band_ticks, d.price_band_ticks);
+        assert_eq!(c.risk.reference_trade_ttl_s, 15);
         assert_eq!(c.risk.max_position, 0);
         assert_eq!(c.default_stp, StpMode::CancelOldest);
         c.apply_risk_env(|k| (k == RISK_ENV[5]).then(|| "bogus".to_owned()));
         assert_eq!(c.default_stp, StpMode::CancelOldest);
+    }
+
+    #[test]
+    fn risk_reference_price_env_accepts_only_positive_ticks() {
+        let mut c = GatewayConfig::default();
+        assert_eq!(c.risk.reference_price, None);
+        c.apply_risk_env(|k| (k == "TICKFORGE_RISK_REFERENCE_PRICE").then(|| " 10000 ".to_owned()));
+        assert_eq!(c.risk.reference_price, Some(10_000));
+        for invalid in ["0", "-1", "garbage"] {
+            c.apply_risk_env(|k| {
+                (k == "TICKFORGE_RISK_REFERENCE_PRICE").then(|| invalid.to_owned())
+            });
+            assert_eq!(c.risk.reference_price, Some(10_000));
+        }
+        c.risk.reference_price = Some(0);
+        assert!(c.risk.validate().is_err());
     }
 
     #[test]

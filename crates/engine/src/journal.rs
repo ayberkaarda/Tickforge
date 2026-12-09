@@ -21,7 +21,8 @@
 //!
 //! A journal directory holds segments `seg-<first seq>.tfj` and snapshots
 //! `snap-<seq>.tfs` (sequence numbers zero-padded to 20 digits, so names sort
-//! by number). All integers are little-endian.
+//! by number), the order-id reservation `order-ids.tfr` (see [`IDS_FILE`])
+//! and the empty lock file `journal.lock`. All integers are little-endian.
 //!
 //! * Segment: header `TFJRNv1\0`, `first_seq:u64`, `max_qty:i64`,
 //!   `max_price:i64`; then records `len:u32 seq:u64 command[len] check:u64`,
@@ -29,7 +30,9 @@
 //!   `len`, `seq` and `command`. Sequence numbers within a segment are
 //!   contiguous from `first_seq`.
 //! * Snapshot: `TFSNPv1\0`, `seq:u64`, `max_qty:i64`, `max_price:i64`,
-//!   `max_order_id:u64` (highest id of any new order so far), `count:u64`,
+//!   `max_order_id:u64` (highest order id that may have been handed out: the
+//!   highest id of any new order so far, or the ids reserved at the start of
+//!   the run, whichever is higher), `count:u64`,
 //!   then `count` orders `id:u64 side:u8 price:i64 qty:i64 account:u32 stp:u8` in [`Book::resting_orders`] order, then `check:u64`
 //!   over every byte before it. A snapshot is written to a `.tmp` file, synced
 //!   and renamed, so it is either complete or absent.
@@ -48,16 +51,49 @@
 //! and whether the writer failed; a failed writer keeps draining the ring so
 //! the engine never stalls, so its owner must stop taking orders.
 //!
-//! Directory entries (a snapshot's rename, a new segment) are synced on Unix
-//! only; elsewhere they are left to the file system.
+//! Directory entries (a snapshot's rename, a new segment, the reservation
+//! file's rename) are synced on Unix only; elsewhere they are left to the
+//! file system.
+//!
+//! A directory has one owner at a time: [`open`] takes an exclusive lock on
+//! `journal.lock` before it recovers and the writer holds it until it
+//! finishes; [`recover`] holds it while it works. A second owner, in this
+//! process or another, gets `ResourceBusy` instead of overwriting the first
+//! one's files. The operating system releases the lock when a process dies.
+//! The lock belongs to the open file, not its name: deleting or renaming
+//! `journal.lock` while a writer runs defeats it, and versions without the
+//! lock do not check it.
+//!
+//! # Order ids
+//!
+//! A crash can lose acknowledged new orders, so the highest journaled id can
+//! be below ids clients have seen. [`open`] therefore reserves ids above the
+//! recovered high-water mark (the larger of the journal, the newest usable
+//! snapshot and the reservation file): as many as the larger of this run's
+//! and the previous run's [`JournalConfig::max_lost_on_crash`]. It writes the
+//! raised mark to the reservation file and the start snapshot, both synced,
+//! before it returns, and fails if the id space is exhausted. An allocator
+//! that continues above the reported `max_order_id` never reissues an id,
+//! even after crashes in a row that journal nothing, as long as either file
+//! survives and the crash loses no more than that bound (a process crash;
+//! power loss can also lose written but unsynced batches). A journal last
+//! written by a version without the reservation file cannot know what that
+//! version skipped in memory; its first restart is only as safe as before.
 //!
 //! # Recovery
 //!
 //! [`recover`] loads the newest snapshot whose checksum holds (falling back to
 //! older ones), then replays every journaled command after it, in sequence.
-//! A torn record at the end of the newest segment (a crash mid-write: less
-//! than one record of bytes, or zeros) is cut off; damage anywhere else, a gap in the sequence or a journal written with
-//! different [`Limits`] is an error, never silently skipped.
+//! A torn record at the end of the newest segment (a crash mid-write) is cut
+//! off: the frame after the last good record runs past the end of the file,
+//! or it is zeros, or it is a complete bad frame followed by nothing but
+//! zeros, and no intact record starts anywhere after it (a damaged length
+//! field can make a frame seem to run over the next record). Damage anywhere else,
+//! a gap in the sequence or a journal written with different [`Limits`] is
+//! an error, never silently skipped. Older snapshots than the one loaded only
+//! have their checksum checked: damaged ones are deleted, unreadable ones or
+//! ones written under other limits are left alone and never counted as
+//! backups. A journal [`recover`] may not write is recovered without repairs.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
@@ -84,9 +120,16 @@ const SEGMENT_HEADER_LEN: usize = 32;
 /// Longest command encoding (tag 3 limit order is 31 bytes); anything longer
 /// in a record length is damage.
 const MAX_COMMAND_LEN: usize = 64;
-/// Longest possible record: `len:u32 seq:u64`, the command, `check:u64`.
-const MAX_RECORD_LEN: usize = 4 + 8 + MAX_COMMAND_LEN + 8;
 const SNAPSHOT_ORDER_LEN: usize = 8 + 1 + 8 + 8 + 4 + 1;
+/// Magic bytes and format version of the order-id reservation file.
+pub const IDS_MAGIC: [u8; 8] = *b"TFIDSv1\0";
+/// The order-id reservation file written by every start ([`open`]):
+/// `TFIDSv1\0`, `reserved:u64` (the run hands out ids above it), `bound:u64`
+/// (that run's [`JournalConfig::max_lost_on_crash`]), `check:u64` over the
+/// bytes before.
+pub const IDS_FILE: &str = "order-ids.tfr";
+/// File in the journal directory that its owner holds an exclusive lock on.
+pub const LOCK_FILE: &str = "journal.lock";
 
 /// Journal settings.
 #[derive(Debug, Clone)]
@@ -137,11 +180,22 @@ pub struct RecoveryReport {
     pub snapshot_seq: u64,
     /// Orders in that snapshot.
     pub snapshot_orders: usize,
-    /// Highest id of any new order ever journaled (live or not), 0 if none:
-    /// an order-id allocator continues above it.
+    /// Highest order id that may have been handed out, 0 if none: the
+    /// highest id of any new order ever journaled (live or not), or the
+    /// reservation the last start recorded, whichever is higher. An order-id
+    /// allocator continues above it. [`open`] raises it past every id the
+    /// previous run may have issued and records that before it returns.
     pub max_order_id: u64,
-    /// Snapshots skipped because they were damaged.
+    /// Damaged snapshots found (and deleted): newer ones the replay had to
+    /// reach past, and older ones that could not have served as a backup.
     pub bad_snapshots: usize,
+    /// Older snapshots left alone and not counted as backups: unreadable, or
+    /// written under other [`Limits`]. Recovery did not need them.
+    pub unusable_snapshots: usize,
+    /// The directory held a journal but no usable order-id reservation file
+    /// (missing, damaged or unreadable): [`open`] then assumes the previous
+    /// run's loss bound was the larger of its own and the default one.
+    pub reservation_file_unusable: bool,
     /// Commands replayed after the snapshot.
     pub replayed: u64,
     /// Sequence number of the last command applied: the engine continues at
@@ -183,6 +237,8 @@ fn parse_name(name: &str, prefix: &str, suffix: &str) -> Option<u64> {
 struct Listing {
     segments: Vec<u64>,
     snapshots: Vec<u64>,
+    /// Unfinished snapshot temp files (`snap-<seq>.tfs.tmp`) from a crash.
+    temps: Vec<PathBuf>,
 }
 
 fn list(dir: &Path) -> io::Result<Listing> {
@@ -195,14 +251,44 @@ fn list(dir: &Path) -> io::Result<Listing> {
             listing.segments.push(seq);
         } else if let Some(seq) = parse_name(name, "snap-", ".tfs") {
             listing.snapshots.push(seq);
-        } else if name.starts_with("snap-") && name.ends_with(".tmp") {
+        } else if name
+            .strip_suffix(".tmp")
+            .and_then(|n| parse_name(n, "snap-", ".tfs"))
+            .is_some()
+        {
             // An unfinished snapshot from a crash; never renamed, never valid.
-            fs::remove_file(entry.path())?;
+            listing.temps.push(entry.path());
         }
     }
     listing.segments.sort_unstable();
     listing.snapshots.sort_unstable();
     Ok(listing)
+}
+
+/// Takes the journal directory's exclusive lock, held until the returned
+/// file is dropped (or the process exits, however it exits).
+///
+/// # Errors
+/// `ResourceBusy` if another writer or recovery, in this process or any
+/// other, holds it.
+fn lock_dir(dir: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "journal directory {} is in use by another journal writer or recovery",
+                dir.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 /// Makes a rename or a new file durable (Unix); a no-op elsewhere, where a
@@ -388,6 +474,64 @@ fn decode_snapshot(bytes: &[u8]) -> Option<Snapshot> {
     })
 }
 
+/// The last start's reservation and loss bound, `None` if there is no valid
+/// reservation file.
+///
+/// The file is read with a bounded read; an over-long, damaged or unreadable
+/// file counts as missing (the snapshots and segments still recover, and
+/// [`open`] then assumes the larger default loss bound).
+fn read_ids(dir: &Path) -> Option<(u64, u64)> {
+    let mut bytes = Vec::with_capacity(33);
+    File::open(dir.join(IDS_FILE))
+        .and_then(|file| file.take(33).read_to_end(&mut bytes))
+        .ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut check = Fnv1a::new();
+    check.write(&bytes[..24]);
+    if check.finish().to_le_bytes() != bytes[24..] || bytes[..8] != IDS_MAGIC {
+        return None;
+    }
+    let mut r = Reader::new(&bytes[8..24]);
+    r.u64().zip(r.u64())
+}
+
+/// Writes the reservation file atomically, like a snapshot.
+fn write_ids(dir: &Path, reserved: u64, bound: u64) -> io::Result<()> {
+    let mut bytes = IDS_MAGIC.to_vec();
+    bytes.extend_from_slice(&reserved.to_le_bytes());
+    bytes.extend_from_slice(&bound.to_le_bytes());
+    let mut check = Fnv1a::new();
+    check.write(&bytes);
+    bytes.extend_from_slice(&check.finish().to_le_bytes());
+    let tmp = dir.join(format!("{IDS_FILE}.tmp"));
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, dir.join(IDS_FILE))?;
+    sync_dir(dir)
+}
+
+/// Sequence number and limits of a snapshot whose checksum holds, without
+/// decoding its orders.
+fn snapshot_header(bytes: &[u8]) -> Option<(u64, Limits)> {
+    let body_len = bytes.len().checked_sub(8)?;
+    let (body, tail) = bytes.split_at(body_len);
+    let mut check = Fnv1a::new();
+    check.write(body);
+    if check.finish().to_le_bytes() != tail {
+        return None;
+    }
+    let mut r = Reader::new(body);
+    if r.take(8)? != SNAPSHOT_MAGIC {
+        return None;
+    }
+    Some((r.u64()?, r.limits()?))
+}
+
 /// Writes a snapshot atomically: temp file, sync, rename, sync the directory.
 fn write_snapshot(
     dir: &Path,
@@ -437,8 +581,10 @@ struct SegmentScan {
     good_len: u64,
     /// The file was longer than `good_len`.
     damaged: bool,
-    /// The bytes after `good_len` look like an interrupted append: shorter
-    /// than one record, or all zeros (a file extended but never written).
+    /// The bytes after `good_len` look like an interrupted append: a record
+    /// cut short by the end of the file, or a bad record with nothing but
+    /// zeros (a file extended but never written) after it. A bad record with
+    /// any other data after it is damage, never a torn write.
     torn_tail: bool,
 }
 
@@ -477,14 +623,18 @@ where
 
     let mut expected = first_seq;
     let mut good = r.pos;
+    let mut torn_tail = true;
     loop {
         if r.pos == bytes.len() {
             break;
         }
-        let Some(record) = read_record(&mut r) else {
-            break;
+        let (seq, cmd) = match read_record(&mut r) {
+            RecordRead::Record(seq, cmd) => (seq, cmd),
+            stop => {
+                torn_tail = looks_torn(&bytes, good, &stop);
+                break;
+            }
         };
-        let (seq, cmd) = record;
         if seq != expected {
             return Err(invalid(format!(
                 "{name}: record for command {seq} where {expected} was expected"
@@ -494,33 +644,84 @@ where
         expected += 1;
         good = r.pos;
     }
-    let rest = &bytes[good..];
     Ok(SegmentScan {
         good_len: good as u64,
-        damaged: !rest.is_empty(),
-        torn_tail: rest.len() < MAX_RECORD_LEN || rest.iter().all(|&b| b == 0),
+        damaged: good < bytes.len(),
+        torn_tail,
     })
 }
 
-/// One record, or `None` if it is incomplete or fails its checksum.
-fn read_record(r: &mut Reader<'_>) -> Option<(u64, Command)> {
-    let start = r.pos;
-    let len = r.u32()? as usize;
-    if len == 0 || len > MAX_COMMAND_LEN {
-        return None;
+/// Whether the bytes from `good` (where reading stopped with `stop`) are the
+/// trace of an interrupted append rather than damage. A torn append leaves
+/// a final frame cut short by the end of the file, or zeros (a file
+/// extended but never written): so a frame whose length runs past the end
+/// of the file, zeros, or a complete bad frame followed by nothing but
+/// zeros. A complete bad frame with any non-zero byte after it is damage.
+/// Even then, any intact record found anywhere after `good` (a damaged
+/// length field can make a frame seem to swallow it, whatever its sequence
+/// number) is evidence of data, not of a torn write.
+fn looks_torn(bytes: &[u8], good: usize, stop: &RecordRead) -> bool {
+    let rest = &bytes[good..];
+    let tail_ok = match *stop {
+        RecordRead::Incomplete => true,
+        RecordRead::Bad { end: Some(end) } => bytes[end..].iter().all(|&b| b == 0),
+        _ => rest.iter().all(|&b| b == 0),
+    };
+    if !tail_ok {
+        return false;
     }
-    let seq = r.u64()?;
-    let payload = r.take(len)?;
+    // Bounded: no record starts past the last non-zero byte, and before it
+    // there is at most one frame (an incomplete one, or a complete one
+    // followed by zeros), so fewer than one record's worth of positions.
+    let Some(last) = rest.iter().rposition(|&b| b != 0) else {
+        return true;
+    };
+    !(good + 1..=good + last).any(|pos| {
+        let mut r = Reader { bytes, pos };
+        matches!(read_record(&mut r), RecordRead::Record(..))
+    })
+}
+
+/// What [`read_record`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum RecordRead {
+    Record(u64, Command),
+    /// The file ends inside the record: an append cut short.
+    Incomplete,
+    /// A record that cannot be one: a length out of range (`end` is `None`,
+    /// the record's extent is unknown), or a complete record that fails its
+    /// checksum or does not decode (`end` is where it ends).
+    Bad {
+        end: Option<usize>,
+    },
+}
+
+/// Reads one record.
+fn read_record(r: &mut Reader<'_>) -> RecordRead {
+    let start = r.pos;
+    let Some(len) = r.u32() else {
+        return RecordRead::Incomplete;
+    };
+    let len = len as usize;
+    if len == 0 || len > MAX_COMMAND_LEN {
+        return RecordRead::Bad { end: None };
+    }
+    let (Some(seq), Some(payload)) = (r.u64(), r.take(len)) else {
+        return RecordRead::Incomplete;
+    };
     let end = r.pos;
-    let check = r.u64()?;
+    let Some(check) = r.u64() else {
+        return RecordRead::Incomplete;
+    };
+    let bad = RecordRead::Bad { end: Some(r.pos) };
     let mut h = Fnv1a::new();
     h.write(&r.bytes[start..end]);
     if h.finish() != check {
-        return None;
+        return bad;
     }
     match decode_command(payload) {
-        Ok((cmd, used)) if used == len => Some((seq, cmd)),
-        _ => None,
+        Ok((cmd, used)) if used == len => RecordRead::Record(seq, cmd),
+        _ => bad,
     }
 }
 
@@ -531,29 +732,116 @@ fn read_record(r: &mut Reader<'_>) -> Option<(u64, Command)> {
 /// directory gives a fresh engine). `limits` must be the limits the journal
 /// was written with.
 ///
-/// Repairs as it goes: unfinished snapshot temp files are deleted and a torn
-/// record at the end of the newest segment is cut off.
+/// Once every check has passed it repairs: unfinished snapshot temp files
+/// and damaged snapshots are deleted and a torn record at the end of the
+/// newest segment is cut off. It holds the directory's lock while it works,
+/// so it cannot run beside a journal writer.
+///
+/// A journal it may not write (a read-only archive: the lock file cannot be
+/// created or opened for writing) is recovered without repairs: nothing on
+/// disk changes, and the torn bytes it reports are only skipped. It then
+/// takes a shared lock if the lock file exists, so it still refuses to read
+/// beside a running writer.
 ///
 /// # Errors
-/// I/O errors, and `InvalidData` for damage that cannot be a torn final
-/// write: a bad record before the newest segment's end, a sequence gap, a
-/// limits mismatch, or segments that do not reach back to the snapshot.
+/// I/O errors, `ResourceBusy` if a journal writer or another recovery holds
+/// the directory, and `InvalidData` for damage that cannot be a torn final
+/// write: a bad record with more data after it, a bad record before the
+/// newest segment's end, a sequence gap, a limits mismatch, or segments that
+/// do not reach back to the snapshot.
 pub fn recover<B: Book>(dir: &Path, limits: Limits) -> io::Result<Recovery<B>> {
-    let mut report = RecoveryReport::default();
     if !dir.exists() {
         return Ok(Recovery {
             engine: Engine::new(B::with_limits(limits)),
-            report,
+            report: RecoveryReport::default(),
         });
     }
+    let (_lock, repair) = match lock_dir(dir) {
+        Ok(lock) => (Some(lock), true),
+        Err(e) if read_only(&e) => (lock_shared(dir)?, false),
+        Err(e) => return Err(e),
+    };
+    recover_locked(dir, limits, repair).map(|recovered| recovered.recovery)
+}
+
+fn read_only(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// A shared lock on an existing lock file, opened for reading only; `None`
+/// if there is no lock file.
+fn lock_shared(dir: &Path) -> io::Result<Option<File>> {
+    let file = match File::open(dir.join(LOCK_FILE)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "journal directory {} is in use by a journal writer",
+                dir.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// What [`recover_locked`] found besides the recovery itself.
+struct Recovered<B> {
+    recovery: Recovery<B>,
+    /// The directory held any journal at all.
+    had_journal: bool,
+    /// Snapshots that can serve as backups (checksum and limits hold),
+    /// sorted; retention counts only these.
+    snapshots: Vec<u64>,
+    /// The loss bound the last start recorded, if it recorded one.
+    previous_bound: Option<u64>,
+}
+
+/// [`recover`] for a caller that holds the directory's lock. Changes nothing
+/// on disk unless `repair`.
+fn recover_locked<B: Book>(dir: &Path, limits: Limits, repair: bool) -> io::Result<Recovered<B>> {
+    let mut report = RecoveryReport::default();
     let listing = list(dir)?;
+    let ids = read_ids(dir);
+    let had_journal = !listing.segments.is_empty()
+        || !listing.snapshots.is_empty()
+        || ids.is_some()
+        || dir.join(IDS_FILE).exists();
+    report.reservation_file_unusable = had_journal && ids.is_none();
 
     let mut base: Option<(u64, B)> = None;
     let mut bad = Vec::new();
+    let mut usable = Vec::new();
     for &seq in listing.snapshots.iter().rev() {
-        let bytes = fs::read(dir.join(snapshot_name(seq)))?;
-        match decode_snapshot(&bytes) {
-            Some(snap) if snap.seq == seq => {
+        let path = dir.join(snapshot_name(seq));
+        if base.is_some() {
+            // Older snapshots are not needed, but retention counts them as
+            // backups: a damaged one is removed, one that cannot be read or
+            // was written under other limits is left alone and not counted.
+            // Only the checksum is verified, no book is built.
+            match fs::read(&path) {
+                Err(_) => report.unusable_snapshots += 1,
+                Ok(bytes) => match snapshot_header(&bytes) {
+                    Some((s, found)) if s == seq && found == limits => usable.push(seq),
+                    Some((s, _)) if s == seq => report.unusable_snapshots += 1,
+                    _ => {
+                        report.bad_snapshots += 1;
+                        bad.push(seq);
+                    }
+                },
+            }
+            continue;
+        }
+        let bytes = fs::read(&path)?;
+        match decode_snapshot(&bytes).filter(|snap| snap.seq == seq) {
+            Some(snap) => {
                 check_limits(snap.limits, limits, &format!("snapshot {seq}"))?;
                 let book = B::from_resting(limits, &snap.orders).map_err(|e| {
                     invalid(format!(
@@ -565,7 +853,7 @@ pub fn recover<B: Book>(dir: &Path, limits: Limits) -> io::Result<Recovery<B>> {
                 report.snapshot_orders = snap.orders.len();
                 report.max_order_id = snap.max_order_id;
                 base = Some((seq, book));
-                break;
+                usable.push(seq);
             }
             _ => {
                 report.bad_snapshots += 1;
@@ -635,9 +923,27 @@ pub fn recover<B: Book>(dir: &Path, limits: Limits) -> io::Result<Recovery<B>> {
             )));
         }
     }
+    if let Some((path, good_len)) = &torn {
+        report.truncated_bytes = fs::metadata(path)?.len() - good_len;
+    }
+    report.last_seq = engine.last_seq();
+    // The reservation file keeps the last reservation even if the snapshot
+    // that recorded it is lost.
+    if let Some((reserved, _)) = ids {
+        report.max_order_id = report.max_order_id.max(reserved);
+    }
+    usable.reverse();
+    let recovered = Recovered {
+        recovery: Recovery { engine, report },
+        had_journal,
+        snapshots: usable,
+        previous_bound: ids.map(|(_, bound)| bound),
+    };
+    if !repair {
+        return Ok(recovered);
+    }
     if let Some((path, good_len)) = torn {
         let file = OpenOptions::new().write(true).open(&path)?;
-        report.truncated_bytes = file.metadata()?.len() - good_len;
         file.set_len(good_len)?;
         file.sync_all()?;
     } else if let Some(&newest) = listing.segments.last() {
@@ -650,14 +956,15 @@ pub fn recover<B: Book>(dir: &Path, limits: Limits) -> io::Result<Recovery<B>> {
             .sync_all()?;
     }
     // Damaged snapshots have served their purpose (the replay reached past
-    // them); left in place they would count against `keep_snapshots`.
-    for &seq in &listing.snapshots {
-        if seq != report.snapshot_seq && bad.contains(&seq) {
-            fs::remove_file(dir.join(snapshot_name(seq)))?;
-        }
+    // the newer ones; the older ones are older than the base); left in place
+    // they would count against `keep_snapshots`.
+    for &seq in &bad {
+        fs::remove_file(dir.join(snapshot_name(seq)))?;
     }
-    report.last_seq = engine.last_seq();
-    Ok(Recovery { engine, report })
+    for temp in &listing.temps {
+        fs::remove_file(temp)?;
+    }
+    Ok(recovered)
 }
 
 // ---------------------------------------------------------------------------
@@ -739,6 +1046,14 @@ impl Drop for PanicGuard {
 #[derive(Debug, Default)]
 struct WriterWake {
     sleeping: AtomicBool,
+    /// Set when the tap is dropped: no command will follow.
+    closed: AtomicBool,
+    /// Times the writer parked, for tests.
+    #[cfg(test)]
+    parks: AtomicU64,
+    /// Timeout of the writer's latest park in milliseconds, for tests.
+    #[cfg(test)]
+    last_park_ms: AtomicU64,
 }
 
 /// The [`CommandTap`] that feeds the journal writer. Pass it to
@@ -788,6 +1103,15 @@ impl CommandTap for JournalTap {
     }
 }
 
+impl Drop for JournalTap {
+    /// Tells the writer that no command will follow and wakes it, so it
+    /// finishes now instead of when its next fsync falls due.
+    fn drop(&mut self) {
+        self.wake.closed.store(true, Ordering::SeqCst);
+        self.writer.unpark();
+    }
+}
+
 /// Handle to the journal writer thread.
 #[derive(Debug)]
 pub struct JournalWriter {
@@ -821,18 +1145,64 @@ impl JournalWriter {
 /// Use as `spawn_engine(engine_config, recovery.engine, tap)`; the engine and
 /// the tap must not be separated, or the journal will miss commands.
 ///
+/// The writer holds the directory's exclusive lock (the file [`LOCK_FILE`])
+/// from before recovery until it finishes, so a second writer or a
+/// [`recover`] on the same directory, in any process, fails instead of
+/// overwriting this one's files.
+///
+/// Order ids: unless the directory held no journal, the returned
+/// `report.max_order_id` is the recovered one plus
+/// [`JournalConfig::max_lost_on_crash`], the most ids the previous run can
+/// have handed out without journaling them. The start snapshot records it
+/// (synced) before this returns, so an allocator that continues above it
+/// never reissues an id, however many runs crash in a row.
+///
 /// # Errors
-/// Anything [`recover`] refuses, and I/O errors creating the directory, the
-/// first snapshot or the first segment.
+/// Anything [`recover`] refuses (`ResourceBusy` if the directory is in use),
+/// and I/O errors creating the directory, the first snapshot or the first
+/// segment.
 pub fn open<B: Book>(
     config: &JournalConfig,
     limits: Limits,
 ) -> io::Result<(Recovery<B>, JournalTap, JournalWriter)> {
     fs::create_dir_all(&config.dir)?;
-    let recovery = recover::<B>(&config.dir, limits)?;
+    let lock = lock_dir(&config.dir)?;
+    let Recovered {
+        mut recovery,
+        had_journal,
+        snapshots,
+        previous_bound,
+    } = recover_locked::<B>(&config.dir, limits, true)?;
+    let bound = config.max_lost_on_crash();
+    if had_journal {
+        // The previous run may have used a larger ring than this one; if its
+        // bound is unknown, assume at least the default ring.
+        let previous =
+            previous_bound.unwrap_or_else(|| JournalConfig::new(&config.dir).max_lost_on_crash());
+        let skip = previous.max(bound);
+        let report = &mut recovery.report;
+        report.max_order_id = report
+            .max_order_id
+            .checked_add(skip)
+            // The allocator hands out an id only while the one after it is
+            // representable, so the first id must be below u64::MAX.
+            .filter(|&id| id < u64::MAX - 1)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "order ids are exhausted: the journal has handed out ids up to {}, \
+                     and a restart must skip {skip} more",
+                    report.max_order_id
+                ))
+            })?;
+    }
+    // Durable before any id above the previous reservation is handed out;
+    // the start snapshot records it too.
+    write_ids(&config.dir, recovery.report.max_order_id, bound)?;
     let (tap, writer) = start(
         config,
         limits,
+        lock,
+        snapshots,
         recovery.engine.last_seq(),
         recovery.report.max_order_id,
         &recovery.engine.book().resting_orders(),
@@ -842,10 +1212,13 @@ pub fn open<B: Book>(
 
 /// Starts a writer for a book whose state after command `last_seq` is
 /// `orders`. Writes a snapshot of that state, then opens a new segment at
-/// `last_seq + 1`.
+/// `last_seq + 1`. The writer keeps `lock` until it finishes; `snapshots` are
+/// the existing ones retention may count as backups.
 fn start(
     config: &JournalConfig,
     limits: Limits,
+    lock: File,
+    snapshots: Vec<u64>,
     last_seq: u64,
     max_order_id: u64,
     orders: &[RestingOrder],
@@ -865,7 +1238,7 @@ fn start(
         snapshot_every: config.snapshot_every.max(1),
         keep_snapshots: config.keep_snapshots.max(1),
         segments: listing.segments,
-        snapshots: listing.snapshots,
+        snapshots,
         file: None,
         buf: Vec::with_capacity(1 << 16),
         shadow,
@@ -875,6 +1248,7 @@ fn start(
         unsynced: false,
         last_sync: Instant::now(),
         status: Arc::clone(&status),
+        _lock: lock,
     };
     // Every start begins at a fresh snapshot (replacing a damaged one of the
     // same number, if any) and a fresh segment, so nothing is ever appended
@@ -918,10 +1292,14 @@ struct Writer {
     unsynced: bool,
     last_sync: Instant,
     status: Arc<JournalStatus>,
+    /// The directory's exclusive lock, released when the writer finishes.
+    _lock: File,
 }
 
 /// Commands drained from the ring per write.
 const DRAIN: usize = 4096;
+/// Longest park of an idle writer with no fsync due.
+const IDLE_PARK: Duration = Duration::from_millis(100);
 
 impl Writer {
     fn run(mut self, mut ring: Consumer<(u64, Command)>, wake: &WriterWake) -> io::Result<()> {
@@ -942,18 +1320,28 @@ impl Writer {
             if drained > 0 {
                 continue;
             }
-            if ring.is_abandoned() && ring.is_empty() {
+            // `closed` is read before the ring, so every command pushed
+            // before the tap went away is seen here.
+            let closed = wake.closed.load(Ordering::SeqCst) || ring.is_abandoned();
+            if closed && ring.is_empty() {
                 break;
             }
             // Sleep until the next batch end or the next due fsync.
             wake.sleeping.store(true, Ordering::SeqCst);
             fence(Ordering::SeqCst);
-            if ring.is_empty() && !ring.is_abandoned() {
-                let timeout = if self.unsynced {
+            if ring.is_empty() && !ring.is_abandoned() && !wake.closed.load(Ordering::SeqCst) {
+                #[cfg(test)]
+                wake.parks.fetch_add(1, Ordering::Relaxed);
+                // A failed writer never syncs again: a sync it still owes
+                // must not keep it from parking.
+                let timeout = if self.unsynced && failed.is_none() {
                     self.fsync_interval.saturating_sub(self.last_sync.elapsed())
                 } else {
-                    Duration::from_millis(100)
+                    IDLE_PARK
                 };
+                #[cfg(test)]
+                wake.last_park_ms
+                    .store(timeout.as_millis() as u64, Ordering::SeqCst);
                 thread::park_timeout(timeout);
             }
             wake.sleeping.store(false, Ordering::Relaxed);
@@ -961,8 +1349,12 @@ impl Writer {
         if let Some(e) = failed {
             return Err(e);
         }
-        // Clean shutdown: everything synced, and a snapshot so the next start
-        // replays nothing.
+        self.finish().inspect_err(|e| self.status.fail(e))
+    }
+
+    /// Clean shutdown: everything synced, and a snapshot so the next start
+    /// replays nothing.
+    fn finish(&mut self) -> io::Result<()> {
         self.flush()?;
         self.sync()?;
         if self.since_snapshot > 0 {
@@ -1053,9 +1445,35 @@ impl Writer {
         Ok(())
     }
 
+    /// Snapshot `seq` is on disk with its checksum, number and limits intact.
+    fn snapshot_intact(&self, seq: u64) -> io::Result<bool> {
+        match fs::read(self.dir.join(snapshot_name(seq))) {
+            Ok(bytes) => Ok(snapshot_header(&bytes) == Some((seq, self.limits))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Deletes snapshots beyond `keep_snapshots` and segments every record of
     /// which is covered by the oldest kept snapshot.
     fn retain(&mut self) -> io::Result<()> {
+        // Every kept snapshot but the newest (just written) is about to be
+        // the backup that older files are deleted for: check it is still
+        // intact on disk, and keep an older one instead if it is not.
+        let mut i = self.snapshots.len().saturating_sub(self.keep_snapshots);
+        while i + 1 < self.snapshots.len() {
+            let seq = self.snapshots[i];
+            if self.snapshot_intact(seq)? {
+                i += 1;
+                continue;
+            }
+            match fs::remove_file(self.dir.join(snapshot_name(seq))) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            self.snapshots.remove(i);
+            i = self.snapshots.len().saturating_sub(self.keep_snapshots);
+        }
         let excess = self.snapshots.len().saturating_sub(self.keep_snapshots);
         for seq in self.snapshots.drain(..excess) {
             fs::remove_file(self.dir.join(snapshot_name(seq)))?;
@@ -1095,23 +1513,27 @@ mod tests {
         }
     }
 
+    fn read(r: &mut Reader<'_>) -> Option<(u64, Command)> {
+        match read_record(r) {
+            RecordRead::Record(seq, cmd) => Some((seq, cmd)),
+            _ => None,
+        }
+    }
+
     #[test]
     fn records_round_trip_and_reject_damage() {
         let mut buf = Vec::new();
         encode_record(7, &limit(1, Side::Buy, 100, 5), &mut buf);
         encode_record(8, &Command::Cancel { id: OrderId(1) }, &mut buf);
         let mut r = Reader::new(&buf);
-        assert_eq!(read_record(&mut r), Some((7, limit(1, Side::Buy, 100, 5))));
-        assert_eq!(
-            read_record(&mut r),
-            Some((8, Command::Cancel { id: OrderId(1) }))
-        );
+        assert_eq!(read(&mut r), Some((7, limit(1, Side::Buy, 100, 5))));
+        assert_eq!(read(&mut r), Some((8, Command::Cancel { id: OrderId(1) })));
         assert_eq!(r.pos, buf.len());
 
         for cut in 0..buf.len() {
             let mut r = Reader::new(&buf[..cut]);
-            let first = read_record(&mut r);
-            let second = read_record(&mut r);
+            let first = read(&mut r);
+            let second = read(&mut r);
             assert!(second.is_none(), "cut at {cut} read a whole second record");
             assert!(first.is_none() || r.pos <= cut);
         }
@@ -1119,8 +1541,8 @@ mod tests {
             let mut bad = buf.clone();
             bad[i] ^= 0x40;
             let mut r = Reader::new(&bad);
-            let a = read_record(&mut r);
-            let b = read_record(&mut r);
+            let a = read(&mut r);
+            let b = read(&mut r);
             assert!(
                 a.is_none() || b.is_none(),
                 "flip at byte {i} went unnoticed"
@@ -1169,6 +1591,97 @@ mod tests {
             );
         }
         assert_eq!(decode_snapshot(&bytes[..bytes.len() - 1]), None);
+    }
+
+    #[test]
+    fn a_failed_writer_parks_when_idle() {
+        let dir =
+            std::env::temp_dir().join(format!("tickforge-journal-spin-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("read-only");
+        fs::write(&path, b"").unwrap();
+        // Writes to a read-only handle fail on every platform.
+        let file = File::open(&path).unwrap();
+        let status = Arc::new(JournalStatus::default());
+        let writer = Writer {
+            dir: dir.clone(),
+            limits: Limits::default(),
+            // An earlier batch is written and its sync falls due at once.
+            fsync_interval: Duration::from_millis(1),
+            snapshot_every: u64::MAX,
+            keep_snapshots: 1,
+            segments: Vec::new(),
+            snapshots: Vec::new(),
+            _lock: file.try_clone().unwrap(),
+            file: Some(file),
+            buf: Vec::new(),
+            shadow: OrderBook::with_limits(Limits::default()),
+            last_seq: 0,
+            max_order_id: 0,
+            since_snapshot: 0,
+            unsynced: true,
+            last_sync: Instant::now(),
+            status: Arc::clone(&status),
+        };
+        let (mut tx, rx) = channel::<(u64, Command)>(16);
+        let wake = Arc::new(WriterWake::default());
+        let thread_wake = Arc::clone(&wake);
+        let handle = thread::spawn(move || writer.run(rx, &thread_wake));
+        // The next batch fails to write: the writer is failed with a sync
+        // still pending that it will never do.
+        tx.try_push((1, limit(1, Side::Buy, 100, 5))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !status.failed() {
+            assert!(Instant::now() < deadline, "writer did not fail");
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(50));
+        let before = wake.parks.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(500));
+        let parks = wake.parks.load(Ordering::Relaxed) - before;
+        drop(tx);
+        handle.thread().unpark();
+        assert!(handle.join().unwrap().is_err());
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            parks <= 20,
+            "an idle failed writer woke {parks} times in 500 ms"
+        );
+    }
+
+    #[test]
+    fn dropping_the_tap_wakes_a_parked_writer() {
+        let dir =
+            std::env::temp_dir().join(format!("tickforge-journal-dropwake-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let config = JournalConfig {
+            fsync_interval: Duration::from_secs(30),
+            ring_capacity: 16,
+            ..JournalConfig::new(&dir)
+        };
+        let (_recovery, mut tap, writer) =
+            open::<OrderBook>(&config, Limits::default()).expect("open");
+        let status = writer.status();
+        tap.record(1, &limit(1, Side::Buy, 100, 5));
+        tap.batch_end();
+        // Wait until the writer has written the command and is parked until
+        // its sync falls due, 30 s away.
+        let wake = Arc::clone(&tap.wake);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status.written_seq() < 1 || wake.last_park_ms.load(Ordering::SeqCst) < 1_000 {
+            assert!(Instant::now() < deadline, "writer did not park");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let start = Instant::now();
+        drop(tap);
+        writer.join().expect("journal writer");
+        let waited = start.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            waited < Duration::from_secs(5),
+            "shutdown waited {waited:?}"
+        );
+        assert_eq!(status.durable_seq(), 1);
     }
 
     #[test]

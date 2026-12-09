@@ -205,6 +205,87 @@ async fn price_band_follows_mid_then_last_trade_and_guards_market_sweeps() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_quotes_use_configured_reference() {
+    for configured in [false, true] {
+        let mut c = GatewayConfig::default();
+        c.apply_risk_env(|key| {
+            (configured && key == "TICKFORGE_RISK_REFERENCE_PRICE").then(|| "10000".to_owned())
+        });
+        let srv = start(c).await;
+        let mut maker = srv.ws("/ws").await;
+        let mut other = srv.ws("/ws").await;
+
+        if configured {
+            rejected(
+                &mut maker,
+                limit(1, "sell", 1_000_001, 1),
+                Reason::PriceBand,
+            )
+            .await;
+            rest_on(&mut maker, limit(2, "sell", 10_001, 1)).await;
+            rejected(&mut maker, limit(3, "buy", 999_999, 1), Reason::PriceBand).await;
+            rest_on(&mut other, limit(4, "buy", 9_999, 1)).await;
+        } else {
+            rest_on(&mut maker, limit(1, "sell", 1_000_001, 1)).await;
+            rest_on(&mut maker, limit(2, "buy", 999_999, 1)).await;
+            rejected(&mut other, limit(3, "buy", 9_999, 1), Reason::PriceBand).await;
+        }
+        srv.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_trade_falls_back_to_configured_reference() {
+    for configured in [false, true] {
+        let mut c = config(RiskConfig {
+            reference_trade_ttl_s: 1,
+            ..RiskConfig::default()
+        });
+        c.apply_risk_env(|key| {
+            (configured && key == "TICKFORGE_RISK_REFERENCE_PRICE").then(|| "10000".to_owned())
+        });
+        let srv = start(c).await;
+        let mut maker = srv.ws("/ws").await;
+        let mut taker = srv.ws("/ws").await;
+
+        let bid = rest_on(&mut maker, limit(1, "buy", 10_499, 1)).await;
+        rest_on(&mut maker, limit(2, "sell", 10_500, 1)).await;
+        taker.send_json(market(3, "buy", 1)).await;
+        assert_eq!(report(&mut taker).await.kind, ReportKind::Ack);
+        let fill = report(&mut taker).await;
+        assert_eq!((fill.kind, fill.price), (ReportKind::Fill, Some(10_500)));
+        assert_eq!(report(&mut maker).await.kind, ReportKind::Fill);
+        cancel(&mut maker, bid).await;
+        // The gateway records the trade before it sends the fill reports.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+        let far_ask = limit(4, "sell", 1_000_000, 1);
+        if configured {
+            rejected(&mut maker, far_ask, Reason::PriceBand).await;
+        } else {
+            rest_on(&mut maker, far_ask).await;
+        }
+        taker.send_json(market(5, "buy", 1)).await;
+        assert_eq!(report(&mut taker).await.kind, ReportKind::Ack);
+        let outcome = report(&mut taker).await;
+        if configured {
+            assert_eq!(
+                (outcome.kind, outcome.reason),
+                (ReportKind::Cancelled, Some(Reason::NoLiquidity))
+            );
+            // 11,000 is 500 ticks above the trade and 1,000 above the opening reference.
+            rejected(&mut taker, limit(6, "buy", 11_000, 1), Reason::PriceBand).await;
+        } else {
+            assert_eq!(
+                (outcome.kind, outcome.price),
+                (ReportKind::Fill, Some(1_000_000))
+            );
+        }
+        srv.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn position_limit_counts_fills_and_open_orders_and_resets_on_cancel() {
     let srv = start(config(RiskConfig {
         max_position: 10,

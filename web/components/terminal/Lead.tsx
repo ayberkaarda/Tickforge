@@ -15,6 +15,7 @@ export function Lead({ rt, now }: { rt: Runtime; now: number }) {
   const lat = liveLatency(stats.latest);
   const s = story({
     state: feed.state,
+    rejected: feed.rejected,
     ready: book.ready,
     bids,
     asks,

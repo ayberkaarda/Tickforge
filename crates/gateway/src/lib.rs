@@ -85,6 +85,13 @@ impl AppState {
         self.owners.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// A fresh id for an account. `None` once ids no longer fit the engine's
+    /// 32-bit account ids (self-trade prevention tells accounts apart by
+    /// them): no further account can be opened until the gateway restarts.
+    fn next_account_id(&self) -> Option<u64> {
+        Some(self.next_session_id()).filter(|&id| id <= u64::from(u32::MAX))
+    }
+
     /// The account a new session from `ip` trades on: the named account of
     /// `key`, or a fresh ephemeral one.
     fn session_account(
@@ -100,10 +107,10 @@ impl AppState {
                     "unknown or expired account key; POST /accounts first",
                 )
             }),
-            None => self
-                .accounts
-                .ephemeral(self.next_session_id(), ip)
-                .ok_or_else(account_limit),
+            None => {
+                let id = self.next_account_id().ok_or_else(account_ids_exhausted)?;
+                self.accounts.ephemeral(id, ip).ok_or_else(account_limit)
+            }
         }
     }
 
@@ -197,6 +204,7 @@ impl Gateway {
         let stop = state.stopping.clone();
         tokio::spawn(async move { sampler.sample_rate(Duration::from_secs(1), stop).await });
         tokio::spawn(reap(state.clone()));
+        tokio::spawn(close_sessions(state.clone()));
         let period = state.config.latency_log_period;
         if !period.is_zero() {
             let stats = state.stats.clone();
@@ -241,6 +249,23 @@ impl Gateway {
     }
 }
 
+/// Tells the bridge about every ended REST session, one at a time and in
+/// order. A session is forgotten only once its close is delivered, so a
+/// `DELETE /session` dropped mid-way, or a bridge queue that stays full,
+/// loses no close and piles up nothing beyond the session cap.
+async fn close_sessions(state: AppState) {
+    loop {
+        while let Some((token, ended)) = state.rest_sessions.next_closing() {
+            state.session_ended(ended, true).await;
+            state.rest_sessions.closed(&token);
+        }
+        tokio::select! {
+            () = state.stopping.cancelled() => return,
+            () = state.rest_sessions.closing() => {}
+        }
+    }
+}
+
 /// Expires idle REST sessions (cancelling their orders) and forgets idle IPs.
 async fn reap(state: AppState) {
     let period = (state.rest_sessions.idle().min(state.accounts.idle()) / 4)
@@ -251,9 +276,7 @@ async fn reap(state: AppState) {
             () = state.stopping.cancelled() => return,
             _ = ticker.tick() => {}
         }
-        for ended in state.rest_sessions.expire() {
-            state.session_ended(ended, true).await;
-        }
+        state.rest_sessions.expire();
         for account in state.accounts.expire() {
             let _ = state.bridge.send(BridgeMsg::AccountClosed(account)).await;
         }
@@ -410,10 +433,11 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Owner, Response
         .and_then(|v| v.strip_prefix("Bearer "))
         .and_then(|token| state.rest_sessions.touch(token.trim()));
     owner
-        .map(|(id, account)| Owner {
+        .map(|(id, account, ended)| Owner {
             id,
             account,
             session: None,
+            ended,
         })
         .ok_or_else(|| {
             error_response(
@@ -432,6 +456,14 @@ fn account_limit() -> Response {
     )
 }
 
+fn account_ids_exhausted() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::AccountLimit,
+        "account ids exhausted; no new account until the gateway restarts",
+    )
+}
+
 fn shutting_down() -> Response {
     error_response(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -444,7 +476,10 @@ async fn create_account(State(state): State<AppState>, ClientIp(ip): ClientIp) -
     if state.stopping.is_cancelled() {
         return shutting_down();
     }
-    match state.accounts.create(state.next_session_id(), ip) {
+    let Some(id) = state.next_account_id() else {
+        return account_ids_exhausted();
+    };
+    match state.accounts.create(id, ip) {
         Ok(account_key) => (
             StatusCode::CREATED,
             Json(AccountResponse {
@@ -539,21 +574,20 @@ async fn create_session(
 }
 
 async fn end_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let owner = headers
+    let ended = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .and_then(|token| state.rest_sessions.remove(token.trim()));
-    match owner {
-        Some(ended) => {
-            state.session_ended(ended, true).await;
-            StatusCode::NO_CONTENT.into_response()
-        }
-        None => error_response(
+        .is_some_and(|token| state.rest_sessions.end(token.trim()));
+    // The session's orders are cancelled by `close_sessions`.
+    if ended {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        error_response(
             StatusCode::UNAUTHORIZED,
             ErrorCode::Unauthorized,
             "unknown session token",
-        ),
+        )
     }
 }
 
@@ -712,6 +746,7 @@ async fn get_stats(State(state): State<AppState>) -> Json<StatsResponse> {
             .filter(|r| !r.is_cancel())
             .map(|r| (r.as_str().to_owned(), state.stats.rejects(r)))
             .collect(),
+        journal_written_seq: state.stats.journal_written_seq(),
     })
 }
 
@@ -781,4 +816,148 @@ fn upgrade_socket(
         .max_message_size(hard)
         .max_frame_size(hard)
         .on_upgrade(move |socket| ws::serve_socket(socket, state, enc, ip, slot, account))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::{OrderKind, Price, Qty, Side, StpMode};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    /// A REST order authenticated just before its session ended reaches the
+    /// bridge after `OwnerClosed`: it must not be left resting without an
+    /// owner that could cancel it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn order_of_an_ended_rest_session_never_rests() {
+        let gateway = Gateway::start(GatewayConfig::default()).unwrap();
+        let state = gateway.state().clone();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let account = state.accounts.ephemeral(state.next_session_id(), ip);
+        let token = state
+            .rest_sessions
+            .create(state.next_session_id(), ip, account.unwrap())
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        // `POST /orders` authenticated, then `DELETE /session` ran to the end
+        // before the order was queued for the bridge.
+        let owner = authenticate(&state, &headers).unwrap();
+        let ended = end_session(State(state.clone()), headers).await;
+        assert_eq!(ended.status(), StatusCode::NO_CONTENT);
+        let request = Request::New {
+            client_order_id: 1,
+            side: Side::Buy,
+            kind: OrderKind::Limit { price: Price(50) },
+            qty: Qty(1),
+            stp: StpMode::None,
+        };
+        let reject = ExecReport::rejected(None, 1, Reason::InvalidQty);
+        let _ = rest_round_trip(&state, owner, Ok(request), reject).await;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let resting = loop {
+            let snap = state.market_data().snapshot(usize::MAX);
+            let resting: i64 = snap.bids.iter().map(|l| l.qty).sum();
+            if resting > 0 || Instant::now() > deadline {
+                break resting;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(resting, 0, "an order without a live owner rests");
+        gateway.shutdown().await;
+    }
+
+    /// Accounts past `u32::MAX` could not trade (engine account ids are
+    /// 32-bit): they are not created at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_account_is_created_past_the_engine_id_range() {
+        let gateway = Gateway::start(GatewayConfig::default()).unwrap();
+        let state = gateway.state().clone();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        state.owners.store(u64::from(u32::MAX), Ordering::Relaxed);
+        let named = create_account(State(state.clone()), ClientIp(ip)).await;
+        assert_eq!(named.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let session = create_session(State(state.clone()), ClientIp(ip), Bytes::new()).await;
+        assert_eq!(session.status(), StatusCode::SERVICE_UNAVAILABLE);
+        gateway.shutdown().await;
+    }
+
+    /// `DELETE /session` dropped while it waits for room in the bridge's
+    /// queue: the owner's orders must still be cancelled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_session_delete_still_closes_the_owner() {
+        let gateway = Gateway::start(GatewayConfig::default()).unwrap();
+        let mut state = gateway.state().clone();
+        let (tx, mut rx) = mpsc::channel(1);
+        state.bridge = tx;
+        state.bridge.try_send(BridgeMsg::AccountClosed(0)).unwrap(); // full
+        state.rest_sessions = Arc::new(RestSessions::new(Duration::from_secs(60), 8, 8));
+        tokio::spawn(close_sessions(state.clone()));
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let account = state.accounts.ephemeral(state.next_session_id(), ip);
+        let owner = state.next_session_id();
+        let token = state
+            .rest_sessions
+            .create(owner, ip, account.unwrap())
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let delete = end_session(State(state.clone()), headers);
+        let _ = tokio::time::timeout(Duration::from_millis(50), delete).await;
+        let mut closed = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !closed && Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+                Ok(Some(BridgeMsg::OwnerClosed(id))) => closed = id == owner,
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => break,
+            }
+        }
+        assert!(closed, "OwnerClosed was lost with the request");
+        gateway.shutdown().await;
+    }
+
+    /// While the bridge cannot take their close notices, ended REST sessions
+    /// keep counting against the session cap: nothing piles up without bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn undelivered_session_closes_stay_within_the_session_cap() {
+        let gateway = Gateway::start(GatewayConfig::default()).unwrap();
+        let mut state = gateway.state().clone();
+        let (tx, _rx) = mpsc::channel(1);
+        state.bridge = tx;
+        state.bridge.try_send(BridgeMsg::AccountClosed(0)).unwrap(); // full
+        state.rest_sessions = Arc::new(RestSessions::new(Duration::from_secs(60), 2, 64));
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut created = 0;
+        for _ in 0..3 {
+            let Ok(account) = state
+                .accounts
+                .ephemeral(state.next_session_id(), ip)
+                .ok_or(())
+            else {
+                break;
+            };
+            let Ok(token) = state
+                .rest_sessions
+                .create(state.next_session_id(), ip, account)
+            else {
+                break;
+            };
+            created += 1;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            let delete = end_session(State(state.clone()), headers);
+            let _ = tokio::time::timeout(Duration::from_millis(20), delete).await;
+        }
+        assert_eq!(created, 2, "sessions opened while closes were stuck");
+        gateway.shutdown().await;
+    }
 }

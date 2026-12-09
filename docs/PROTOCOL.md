@@ -87,7 +87,14 @@ count against, the session's account.
   `503 account_limit`. The default leaves room for one ephemeral account per
   socket of a full per-IP socket budget (64) plus REST sessions and named
   accounts. REST sessions are capped per IP as well
-  (`max_rest_sessions_per_ip`, 64; `503 connection_limit`).
+  (`max_rest_sessions_per_ip`, 64; `503 connection_limit`). A deleted or
+  expired session is refused at once but keeps its place under both caps
+  until the gateway has queued the cancel of its orders (normally at once).
+- Accounts and sessions draw their ids from one counter, and an account id
+  must fit the engine's 32-bit account id (self-trade prevention tells
+  accounts apart by it). After about four billion ids, `POST /accounts` and
+  unbound sessions get `503 account_limit` ("account ids exhausted") until
+  the gateway restarts; existing accounts keep trading.
 
 Self-service accounts cannot stop one person from opening up to the cap (and
 more from several addresses), each with its own limits: the cap bounds how far
@@ -199,28 +206,31 @@ band, notional, position; the first failure is reported. `qty_too_large` (the
 protocol cap `max_order_qty`, 1,000,000) is checked earlier and is not a risk
 limit.
 
-**Price band.** The reference price is the mid of the best bid and best ask
-(rounded down) when the book is two-sided; otherwise the price of the last
-trade between two **different** accounts. Trades where maker and taker share an
-account never move the reference, so an account cannot walk the band by
-trading with itself. With a one-sided or empty book and no such trade there is
-no reference and no band. The band's half-width is the larger of
-`price_band_bps` of the reference and `price_band_ticks`; a limit price
-further than that from the reference, on either side, is rejected. Amends: see
-below.
+**Price band.** The gateway first uses the two-sided book's mid (rounded down),
+then the most recent eligible trade, then `TICKFORGE_RISK_REFERENCE_PRICE`
+(positive ticks, unset by default). A trade qualifies when it is between
+different accounts and inside the two-sided band observed at the trade event.
+It expires after
+`TICKFORGE_RISK_REFERENCE_TRADE_TTL_S` seconds (default `60`, `0` disables the
+trade fallback). The band extends by the larger of `price_band_bps` of the
+reference and `price_band_ticks` in either direction, including for the first
+quote on either side. With no reference, limit prices skip the band and the
+market band uses the best opposite price in the estimated sweep. A market
+order on a one-sided book can therefore fill at an extreme price before the
+first eligible trade or after the trade fallback expires.
 
 **Market orders.** A market order has no price, so the gateway estimates its
 sweep on the book as of the last engine event it has processed: it walks the
 opposite side until the order's quantity is covered (quantity beyond the
-visible book is priced at the last visible level). The order is rejected with
+visible book is priced at the last visible level). With `cancel_oldest`
+self-trade prevention the walk skips the account's own resting orders, which
+the engine cancels instead of trading with. The order is rejected with
 `price_band` if that walk would reach a level outside the band, and with
 `max_notional` if the estimated cost (sum of level price x quantity taken)
-exceeds the limit. Without a reference price the band is anchored at the best
-opposite price; with an empty opposite side there is nothing to check (the
-engine cancels the order `no_liquidity`). The estimate does not see commands
-still queued in the engine ahead of the order, so for market orders the band is
-a guard on the visible book rather than a hard price limit; limit orders are
-checked exactly.
+exceeds the limit. With an empty opposite side the engine cancels the order
+`no_liquidity`. The estimate does not see commands still queued in the engine
+ahead of the order, so for market orders the band is a guard on the visible
+book rather than a hard price limit; limit orders are checked exactly.
 
 **Position.** Per account the gateway tracks the net position from fills
 only, and the open quantity of every live order per side, counted from the
@@ -245,11 +255,26 @@ order's open quantity to the new `qty` whenever it applies the amend, possibly
 after fills the gateway has not seen yet, so while such an amend is in flight
 it counts `qty - 1` lots on top of the order's current open quantity (the
 worst case) and is accepted only if that fits. An amend that **lowers** (or
-keeps) the quantity is never refused for position and reserves nothing; if it
-moves the price, the new price is checked against the band and the notional.
-Because it is not reserved, a lowering amend that races fills can take the
-exposure past the limit by at most the lots filled in that window (fewer than
-the new `qty`); this is the price of always letting an account cut size.
+keeps) the quantity is refused for position only while the exposure on its
+side is already past the limit (a cancel is always accepted); if it moves the
+price, the new price is checked against the band and the notional. It too
+counts `qty - 1` lots until the engine has answered it. So a lowering amend
+that races fills can take the exposure past the limit by at most the lots
+filled in that window (fewer than the new `qty`); this is the price of always
+letting an account at its limit cut size. The overrun does not add up: the
+amend's hold, and then any overrun, count in the exposure, so once it is past
+the limit no further amend on that side is accepted until the exposure is back
+within the limit.
+
+Amends of one order are checked one at a time. An amend that arrives while an
+earlier amend of the same order is still in flight waits until the engine has
+answered that one, and is then checked against the price and quantity it left
+(the engine applies an amend without `price` at the order's current price).
+Cancels and new orders do not wait, so a cancel sent after an amend can reach
+the engine first. At most 64 amends can wait per order, 256 per owner over all
+its orders and `command_queue` in the whole gateway; beyond that an amend is
+rejected `overloaded`. Amends still waiting at shutdown are rejected
+`shutting_down`, never sent.
 
 An ephemeral account's state goes away with its session once its last order
 has left the book; a named account keeps its position across reconnects and
@@ -578,7 +603,11 @@ connections (ADR 0005). What a client sees:
   gone). The book starts empty.
 - `engine_seq` continues above the last journaled command, and new
   `order_id`s are above every id issued before, so ids are never reused
-  across restarts. After a crash (not a clean stop) the last few acknowledged
+  across restarts, even after several crashes in a row (each start reserves
+  and records a block of ids, so ids jump by several thousand per restart).
+  The guarantee covers process crashes; after power loss, or on the first
+  restart after upgrading from a version without the reservation, it is
+  best effort. After a crash (not a clean stop) the last few acknowledged
   commands may be missing from the journal; their `engine_seq` values are
   then issued again. The market-data feed `seq` starts again at 0: take a fresh
   snapshot after reconnecting, as after any gap.
@@ -586,6 +615,9 @@ connections (ADR 0005). What a client sees:
   is written. A process crash can lose the commands the journal writer had
   not yet written (usually none); power loss can also lose the last few
   milliseconds (`TICKFORGE_JOURNAL_FSYNC_MS`, default 5).
+- One gateway owns a journal directory at a time: a second gateway started
+  on the same directory exits at start-up with an error saying the directory
+  is in use.
 - If the journal cannot be written (disk full, I/O error), new orders and
   amends are rejected with `shutting_down` until the gateway is restarted;
   cancels still work.
@@ -619,6 +651,10 @@ connections (ADR 0005). What a client sees:
   window had no commands. `latency` stays cumulative since start, so one slow
   minute keeps showing in its p99.9 and max; use `latency_window` for a live view.
 - `orders_per_sec` is commands sent to the engine per second over the last 1 s.
+- `journal_written_seq` (only with a journal) is the last engine command the
+  input journal has handed to the operating system: a crash of the process
+  does not lose it (ADR 0005). It trails `engine_seq` by the commands still in
+  the journal ring.
 - `rejects` counts rejected requests since start per reject reason (every
   reason is listed, zeros included): gateway validation, rate limits, order
   cap, pre-trade risk and engine rejects.
@@ -638,6 +674,11 @@ terminal's Latency page.
 - `window` (the last completed `window_s` = 10 s) and `cumulative` (since
   start) are histograms: `count`, `min_us`, `mean_us`, `buckets` and
   `ladder`.
+- `window_index` numbers `window` since the gateway started (0 until the
+  first window completes). The next window has the next number; a jump of
+  more than 1 means windows went by unreported. Numbers compare only within
+  one `started_ms` (when the gateway process started, ms since the Unix
+  epoch); a new value means the gateway restarted.
 - `buckets` lists only non-empty buckets. They are log2 spaced,
   `buckets_per_octave` (5) per doubling: bucket `index` holds latencies from
   `lo_us = 2^(index/5)` ns to `hi_us = 2^((index+1)/5)` ns.

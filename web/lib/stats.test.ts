@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { StatsResponse } from "./protocol";
-import { compact, gaugeScale, latencyAxis, latencyShape, liveLatency } from "./stats";
+import { StatsPoller, compact, gaugeScale, latencyAxis, latencyShape, liveLatency } from "./stats";
 
 describe("stats helpers", () => {
   it("scales the gauge to the peak with headroom", () => {
@@ -55,5 +55,35 @@ describe("live latency", () => {
   it("is null before any command completed", () => {
     expect(liveLatency(null)).toBeNull();
     expect(liveLatency({ ...base, latency: { ...all, count: 0 } })).toBeNull();
+  });
+});
+
+describe("stats poller", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("keeps one polling loop after a stop and start while a request is in flight", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init: RequestInit) => {
+        calls++;
+        return new Promise<Response>((resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+          setTimeout(() => resolve(new Response(JSON.stringify({ orders_per_sec: 1 }), { status: 200 })), 50);
+        });
+      }),
+    );
+    const p = new StatsPoller("/x", 1000);
+    p.start();
+    p.stop();
+    p.start(); // mount, unmount, mount on the same object (React Strict Mode in development)
+    await vi.advanceTimersByTimeAsync(10_050);
+    p.stop();
+    expect(calls).toBeLessThanOrEqual(11);
+    expect(p.ok).toBe(true);
   });
 });

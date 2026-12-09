@@ -121,6 +121,7 @@ export class OrderSession {
       }
     }
     this.orders.clear();
+    this.forgetEngineSeqs();
     this.setState("idle");
   }
 
@@ -129,7 +130,7 @@ export class OrderSession {
     return () => this.listeners.delete(fn);
   }
 
-  /** True when an engine command with this sequence number was one of ours. */
+  /** True when an engine command with this sequence number was one we sent. */
   isOwnEngineSeq(seq: number): boolean {
     return this.ownEngineSeqs.has(seq);
   }
@@ -285,6 +286,7 @@ export class OrderSession {
       }
       this.pendingNew.clear();
       this.pendingOrderOps.clear();
+      this.forgetEngineSeqs();
       this.scheduleReconnect();
     };
   }
@@ -302,16 +304,22 @@ export class OrderSession {
 
   private onReport(r: ExecReport): void {
     const now = this.now();
-    if (r.engine_seq) this.rememberEngineSeq(r.engine_seq);
     let rtt: number | null = null;
+    // Whether this report answers a request of this session, so its engine_seq is a
+    // command we sent. Other reports carry someone else's command: a fill of a resting
+    // order, or a self-trade cancel caused by another session of the same account.
+    let answered = false;
     const pend = this.pendingNew.get(r.client_order_id);
     if (pend && (r.kind === "ack" || r.kind === "rejected") && (r.order_id === null || !this.orders.has(r.order_id))) {
       rtt = this.clock() - pend.sentAt;
       this.pendingNew.delete(r.client_order_id);
+      answered = true;
     } else if (r.order_id !== null && this.pendingOrderOps.has(r.order_id) && (r.kind === "cancelled" || r.kind === "amended" || r.kind === "rejected")) {
       rtt = this.clock() - this.pendingOrderOps.get(r.order_id)!;
       this.pendingOrderOps.delete(r.order_id);
+      answered = r.kind !== "cancelled" || r.reason === "user_requested";
     }
+    if (answered && r.engine_seq) this.rememberEngineSeq(r.engine_seq);
 
     const id = r.order_id;
     switch (r.kind) {
@@ -389,6 +397,12 @@ export class OrderSession {
   private push(e: Omit<Execution, "id">): void {
     this.executions.unshift({ id: this.nextExecId++, ...e });
     if (this.executions.length > 24) this.executions.length = 24;
+  }
+
+  /** A new connection may meet a restarted gateway that issues the same sequence numbers again. */
+  private forgetEngineSeqs(): void {
+    this.ownEngineSeqs.clear();
+    this.ownEngineSeqOrder.length = 0;
   }
 
   private rememberEngineSeq(seq: number): void {
