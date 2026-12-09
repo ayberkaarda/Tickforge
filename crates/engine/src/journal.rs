@@ -842,6 +842,11 @@ impl Drop for PanicGuard {
 #[derive(Debug, Default)]
 struct WriterWake {
     sleeping: AtomicBool,
+    /// Set when the tap is dropped: no command will follow.
+    closed: AtomicBool,
+    /// Times the writer parked, for tests.
+    #[cfg(test)]
+    parks: AtomicU64,
 }
 
 /// The [`CommandTap`] that feeds the journal writer. Pass it to
@@ -888,6 +893,15 @@ impl CommandTap for JournalTap {
         if self.wake.sleeping.load(Ordering::SeqCst) {
             self.writer.unpark();
         }
+    }
+}
+
+impl Drop for JournalTap {
+    /// Tells the writer that no command will follow and wakes it, so it
+    /// finishes now instead of when its next fsync falls due.
+    fn drop(&mut self) {
+        self.wake.closed.store(true, Ordering::SeqCst);
+        self.writer.unpark();
     }
 }
 
@@ -1050,6 +1064,8 @@ struct Writer {
 
 /// Commands drained from the ring per write.
 const DRAIN: usize = 4096;
+/// Longest park of an idle writer with no fsync due.
+const IDLE_PARK: Duration = Duration::from_millis(100);
 
 impl Writer {
     fn run(mut self, mut ring: Consumer<(u64, Command)>, wake: &WriterWake) -> io::Result<()> {
@@ -1070,17 +1086,24 @@ impl Writer {
             if drained > 0 {
                 continue;
             }
-            if ring.is_abandoned() && ring.is_empty() {
+            // `closed` is read before the ring, so every command pushed
+            // before the tap went away is seen here.
+            let closed = wake.closed.load(Ordering::SeqCst) || ring.is_abandoned();
+            if closed && ring.is_empty() {
                 break;
             }
             // Sleep until the next batch end or the next due fsync.
             wake.sleeping.store(true, Ordering::SeqCst);
             fence(Ordering::SeqCst);
-            if ring.is_empty() && !ring.is_abandoned() {
-                let timeout = if self.unsynced {
+            if ring.is_empty() && !ring.is_abandoned() && !wake.closed.load(Ordering::SeqCst) {
+                #[cfg(test)]
+                wake.parks.fetch_add(1, Ordering::Relaxed);
+                // A failed writer never syncs again: a sync it still owes
+                // must not keep it from parking.
+                let timeout = if self.unsynced && failed.is_none() {
                     self.fsync_interval.saturating_sub(self.last_sync.elapsed())
                 } else {
-                    Duration::from_millis(100)
+                    IDLE_PARK
                 };
                 thread::park_timeout(timeout);
             }
@@ -1089,8 +1112,12 @@ impl Writer {
         if let Some(e) = failed {
             return Err(e);
         }
-        // Clean shutdown: everything synced, and a snapshot so the next start
-        // replays nothing.
+        self.finish().inspect_err(|e| self.status.fail(e))
+    }
+
+    /// Clean shutdown: everything synced, and a snapshot so the next start
+    /// replays nothing.
+    fn finish(&mut self) -> io::Result<()> {
         self.flush()?;
         self.sync()?;
         if self.since_snapshot > 0 {
@@ -1223,6 +1250,13 @@ mod tests {
         }
     }
 
+    fn read(r: &mut Reader<'_>) -> Option<(u64, Command)> {
+        match read_record(r) {
+            RecordRead::Record(seq, cmd) => Some((seq, cmd)),
+            _ => None,
+        }
+    }
+
     #[test]
     fn records_round_trip_and_reject_damage() {
         let mut buf = Vec::new();
@@ -1296,11 +1330,60 @@ mod tests {
         assert_eq!(decode_snapshot(&bytes[..bytes.len() - 1]), None);
     }
 
-    fn read(r: &mut Reader<'_>) -> Option<(u64, Command)> {
-        match read_record(r) {
-            RecordRead::Record(seq, cmd) => Some((seq, cmd)),
-            _ => None,
+    #[test]
+    fn a_failed_writer_parks_when_idle() {
+        let dir =
+            std::env::temp_dir().join(format!("tickforge-journal-spin-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("read-only");
+        fs::write(&path, b"").unwrap();
+        // Writes to a read-only handle fail on every platform.
+        let file = File::open(&path).unwrap();
+        let status = Arc::new(JournalStatus::default());
+        let writer = Writer {
+            dir: dir.clone(),
+            limits: Limits::default(),
+            // An earlier batch is written and its sync falls due at once.
+            fsync_interval: Duration::from_millis(1),
+            snapshot_every: u64::MAX,
+            keep_snapshots: 1,
+            segments: Vec::new(),
+            snapshots: Vec::new(),
+            _lock: file.try_clone().unwrap(),
+            file: Some(file),
+            buf: Vec::new(),
+            shadow: OrderBook::with_limits(Limits::default()),
+            last_seq: 0,
+            max_order_id: 0,
+            since_snapshot: 0,
+            unsynced: true,
+            last_sync: Instant::now(),
+            status: Arc::clone(&status),
+        };
+        let (mut tx, rx) = channel::<(u64, Command)>(16);
+        let wake = Arc::new(WriterWake::default());
+        let thread_wake = Arc::clone(&wake);
+        let handle = thread::spawn(move || writer.run(rx, &thread_wake));
+        // The next batch fails to write: the writer is failed with a sync
+        // still pending that it will never do.
+        tx.try_push((1, limit(1, Side::Buy, 100, 5))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !status.failed() {
+            assert!(Instant::now() < deadline, "writer did not fail");
+            thread::sleep(Duration::from_millis(1));
         }
+        thread::sleep(Duration::from_millis(50));
+        let before = wake.parks.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(500));
+        let parks = wake.parks.load(Ordering::Relaxed) - before;
+        drop(tx);
+        handle.thread().unpark();
+        assert!(handle.join().unwrap().is_err());
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            parks <= 20,
+            "an idle failed writer woke {parks} times in 500 ms"
+        );
     }
 
     #[test]
