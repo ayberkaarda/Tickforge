@@ -613,15 +613,19 @@ impl Bridge {
         }
     }
 
-    /// A reject of `request` made by the bridge itself, with the order's
-    /// client id when the order is known.
-    fn local_reject(&self, request: &Request, reason: Reason) -> ExecReport {
+    /// A reject of `request` from `owner` made by the bridge itself, with
+    /// the order's client id when the order is known and `owner`'s.
+    fn local_reject(&self, request: &Request, owner: u64, reason: Reason) -> ExecReport {
         match *request {
             Request::New {
                 client_order_id, ..
             } => ExecReport::rejected(None, client_order_id, reason),
             Request::Cancel { order_id } | Request::Amend { order_id, .. } => {
-                let client_order_id = self.orders.get(&order_id).map_or(0, |o| o.client_order_id);
+                let client_order_id = self
+                    .orders
+                    .get(&order_id)
+                    .filter(|o| o.owner.id == owner)
+                    .map_or(0, |o| o.client_order_id);
                 ExecReport::rejected(Some(order_id), client_order_id, reason)
             }
         }
@@ -629,7 +633,7 @@ impl Bridge {
 
     /// Rejects a request the bridge will not handle.
     fn refuse(&self, sub: Submission, reason: Reason) {
-        let report = self.local_reject(&sub.request, reason);
+        let report = self.local_reject(&sub.request, sub.owner.id, reason);
         reply_now(&self.stats, &sub.owner, sub.reply, report);
     }
 
@@ -808,7 +812,7 @@ impl Bridge {
         if !matches!(request, Request::Cancel { .. })
             && (owner.ended.is_cancelled() || self.journal_failed())
         {
-            let report = self.local_reject(&request, Reason::ShuttingDown);
+            let report = self.local_reject(&request, owner.id, Reason::ShuttingDown);
             reply_now(&self.stats, &owner, reply, report);
             return false;
         }
@@ -1564,5 +1568,19 @@ mod tests {
         let overloaded = rejects(&mut c).len() + rejects(&mut d).len();
         assert_eq!(overloaded, 2 * 64 - 100);
         b.settle();
+    }
+
+    /// A reject never hands one owner another owner's client order id.
+    #[test]
+    fn a_local_reject_does_not_reveal_another_owners_ids() {
+        let mut b = bridge(RiskConfig::disabled());
+        let (mut a, mut other) = (Client::new(1), Client::new(2));
+        b.put(&other, limit(7, Side::Sell, 100, 10));
+        b.settle();
+        let id = other.acked();
+        a.owner.ended.cancel();
+        b.put(&a, amend(id, None, 5));
+        b.settle();
+        assert_eq!(rejects(&mut a), vec![(0, Some(Reason::ShuttingDown))]);
     }
 }
