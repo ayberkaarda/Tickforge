@@ -21,7 +21,8 @@
 //!
 //! A journal directory holds segments `seg-<first seq>.tfj` and snapshots
 //! `snap-<seq>.tfs` (sequence numbers zero-padded to 20 digits, so names sort
-//! by number). All integers are little-endian.
+//! by number), plus the empty lock file `journal.lock`. All integers are
+//! little-endian.
 //!
 //! * Segment: header `TFJRNv1\0`, `first_seq:u64`, `max_qty:i64`,
 //!   `max_price:i64`; then records `len:u32 seq:u64 command[len] check:u64`,
@@ -29,7 +30,9 @@
 //!   `len`, `seq` and `command`. Sequence numbers within a segment are
 //!   contiguous from `first_seq`.
 //! * Snapshot: `TFSNPv1\0`, `seq:u64`, `max_qty:i64`, `max_price:i64`,
-//!   `max_order_id:u64` (highest id of any new order so far), `count:u64`,
+//!   `max_order_id:u64` (highest order id that may have been handed out: the
+//!   highest id of any new order so far, or the ids reserved at the start of
+//!   the run, whichever is higher), `count:u64`,
 //!   then `count` orders `id:u64 side:u8 price:i64 qty:i64 account:u32 stp:u8` in [`Book::resting_orders`] order, then `check:u64`
 //!   over every byte before it. A snapshot is written to a `.tmp` file, synced
 //!   and renamed, so it is either complete or absent.
@@ -50,6 +53,22 @@
 //!
 //! Directory entries (a snapshot's rename, a new segment) are synced on Unix
 //! only; elsewhere they are left to the file system.
+//!
+//! A directory has one owner at a time: [`open`] takes an exclusive lock on
+//! `journal.lock` before it recovers and the writer holds it until it
+//! finishes; [`recover`] holds it while it works. A second owner, in this
+//! process or another, gets `ResourceBusy` instead of overwriting the first
+//! one's files. The operating system releases the lock when a process dies.
+//!
+//! # Order ids
+//!
+//! A crash can lose acknowledged new orders, so the highest journaled id can
+//! be below ids clients have seen. [`open`] therefore reserves
+//! [`JournalConfig::max_lost_on_crash`] ids above the recovered high-water
+//! mark and writes the raised mark into the start snapshot, synced, before
+//! it returns. An allocator that continues above the reported
+//! `max_order_id` never reissues an id, even after crashes in a row that
+//! journal nothing.
 //!
 //! # Recovery
 //!
@@ -87,6 +106,8 @@ const SEGMENT_HEADER_LEN: usize = 32;
 /// in a record length is damage.
 const MAX_COMMAND_LEN: usize = 64;
 const SNAPSHOT_ORDER_LEN: usize = 8 + 1 + 8 + 8 + 4 + 1;
+/// File in the journal directory that its owner holds an exclusive lock on.
+pub const LOCK_FILE: &str = "journal.lock";
 
 /// Journal settings.
 #[derive(Debug, Clone)]
@@ -137,8 +158,11 @@ pub struct RecoveryReport {
     pub snapshot_seq: u64,
     /// Orders in that snapshot.
     pub snapshot_orders: usize,
-    /// Highest id of any new order ever journaled (live or not), 0 if none:
-    /// an order-id allocator continues above it.
+    /// Highest order id that may have been handed out, 0 if none: the
+    /// highest id of any new order ever journaled (live or not), or the
+    /// reservation the last start recorded, whichever is higher. An order-id
+    /// allocator continues above it. [`open`] raises it past every id the
+    /// previous run may have issued and records that before it returns.
     pub max_order_id: u64,
     /// Snapshots skipped because they were damaged.
     pub bad_snapshots: usize,
@@ -203,6 +227,32 @@ fn list(dir: &Path) -> io::Result<Listing> {
     listing.segments.sort_unstable();
     listing.snapshots.sort_unstable();
     Ok(listing)
+}
+
+/// Takes the journal directory's exclusive lock, held until the returned
+/// file is dropped (or the process exits, however it exits).
+///
+/// # Errors
+/// `ResourceBusy` if another writer or recovery, in this process or any
+/// other, holds it.
+fn lock_dir(dir: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "journal directory {} is in use by another journal writer or recovery",
+                dir.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 /// Makes a rename or a new file durable (Unix); a no-op elsewhere, where a
@@ -559,22 +609,34 @@ fn read_record(r: &mut Reader<'_>) -> RecordRead {
 /// directory gives a fresh engine). `limits` must be the limits the journal
 /// was written with.
 ///
-/// Repairs as it goes: unfinished snapshot temp files are deleted and a torn
-/// record at the end of the newest segment is cut off.
+/// Once every check has passed it repairs: unfinished snapshot temp files
+/// and damaged snapshots are deleted and a torn record at the end of the
+/// newest segment is cut off. It holds the directory's lock while it works,
+/// so it cannot run beside a journal writer.
 ///
 /// # Errors
-/// I/O errors, and `InvalidData` for damage that cannot be a torn final
-/// write: a bad record before the newest segment's end, a sequence gap, a
-/// limits mismatch, or segments that do not reach back to the snapshot.
+/// I/O errors, `ResourceBusy` if a journal writer or another recovery holds
+/// the directory, and `InvalidData` for damage that cannot be a torn final
+/// write: a bad record with more data after it, a bad record before the
+/// newest segment's end, a sequence gap, a limits mismatch, or segments that
+/// do not reach back to the snapshot.
 pub fn recover<B: Book>(dir: &Path, limits: Limits) -> io::Result<Recovery<B>> {
-    let mut report = RecoveryReport::default();
     if !dir.exists() {
         return Ok(Recovery {
             engine: Engine::new(B::with_limits(limits)),
-            report,
+            report: RecoveryReport::default(),
         });
     }
+    let _lock = lock_dir(dir)?;
+    recover_locked(dir, limits).map(|(recovery, _)| recovery)
+}
+
+/// [`recover`] for a caller that holds the directory's lock. Also says
+/// whether the directory held any journal at all.
+fn recover_locked<B: Book>(dir: &Path, limits: Limits) -> io::Result<(Recovery<B>, bool)> {
+    let mut report = RecoveryReport::default();
     let listing = list(dir)?;
+    let had_journal = !listing.segments.is_empty() || !listing.snapshots.is_empty();
 
     let mut base: Option<(u64, B)> = None;
     let mut bad = Vec::new();
@@ -685,7 +747,7 @@ pub fn recover<B: Book>(dir: &Path, limits: Limits) -> io::Result<Recovery<B>> {
         }
     }
     report.last_seq = engine.last_seq();
-    Ok(Recovery { engine, report })
+    Ok((Recovery { engine, report }, had_journal))
 }
 
 // ---------------------------------------------------------------------------
@@ -849,18 +911,39 @@ impl JournalWriter {
 /// Use as `spawn_engine(engine_config, recovery.engine, tap)`; the engine and
 /// the tap must not be separated, or the journal will miss commands.
 ///
+/// The writer holds the directory's exclusive lock (the file [`LOCK_FILE`])
+/// from before recovery until it finishes, so a second writer or a
+/// [`recover`] on the same directory, in any process, fails instead of
+/// overwriting this one's files.
+///
+/// Order ids: unless the directory held no journal, the returned
+/// `report.max_order_id` is the recovered one plus
+/// [`JournalConfig::max_lost_on_crash`], the most ids the previous run can
+/// have handed out without journaling them. The start snapshot records it
+/// (synced) before this returns, so an allocator that continues above it
+/// never reissues an id, however many runs crash in a row.
+///
 /// # Errors
-/// Anything [`recover`] refuses, and I/O errors creating the directory, the
-/// first snapshot or the first segment.
+/// Anything [`recover`] refuses (`ResourceBusy` if the directory is in use),
+/// and I/O errors creating the directory, the first snapshot or the first
+/// segment.
 pub fn open<B: Book>(
     config: &JournalConfig,
     limits: Limits,
 ) -> io::Result<(Recovery<B>, JournalTap, JournalWriter)> {
     fs::create_dir_all(&config.dir)?;
-    let recovery = recover::<B>(&config.dir, limits)?;
+    let lock = lock_dir(&config.dir)?;
+    let (mut recovery, had_journal) = recover_locked::<B>(&config.dir, limits)?;
+    if had_journal {
+        let report = &mut recovery.report;
+        report.max_order_id = report
+            .max_order_id
+            .saturating_add(config.max_lost_on_crash());
+    }
     let (tap, writer) = start(
         config,
         limits,
+        lock,
         recovery.engine.last_seq(),
         recovery.report.max_order_id,
         &recovery.engine.book().resting_orders(),
@@ -870,10 +953,11 @@ pub fn open<B: Book>(
 
 /// Starts a writer for a book whose state after command `last_seq` is
 /// `orders`. Writes a snapshot of that state, then opens a new segment at
-/// `last_seq + 1`.
+/// `last_seq + 1`. The writer keeps `lock` until it finishes.
 fn start(
     config: &JournalConfig,
     limits: Limits,
+    lock: File,
     last_seq: u64,
     max_order_id: u64,
     orders: &[RestingOrder],
@@ -903,6 +987,7 @@ fn start(
         unsynced: false,
         last_sync: Instant::now(),
         status: Arc::clone(&status),
+        _lock: lock,
     };
     // Every start begins at a fresh snapshot (replacing a damaged one of the
     // same number, if any) and a fresh segment, so nothing is ever appended
@@ -946,6 +1031,8 @@ struct Writer {
     unsynced: bool,
     last_sync: Instant,
     status: Arc<JournalStatus>,
+    /// The directory's exclusive lock, released when the writer finishes.
+    _lock: File,
 }
 
 /// Commands drained from the ring per write.

@@ -195,7 +195,9 @@ fn restart_in_pieces_matches_an_uninterrupted_run() {
             _ => None,
         })
         .max();
-    assert_eq!(Some(recovery.report.max_order_id), max_id);
+    // Above every journaled id, and above the ids each restart reserved.
+    assert!(Some(recovery.report.max_order_id) >= max_id);
+    assert!(recovery.report.max_order_id >= 4 * cfg.max_lost_on_crash());
     assert_eq!(
         recovery.engine.book().resting_orders(),
         reference_state(&commands, 12_000)
@@ -540,4 +542,47 @@ fn a_bad_complete_record_with_a_good_one_after_it_is_refused() {
         r.report.truncated_bytes,
         (bounds[k + 2] - bounds[k + 1]) as u64
     );
+}
+
+#[test]
+fn a_journal_directory_has_one_owner_at_a_time() {
+    let dir = temp_dir("lock");
+    let cfg = config(&dir, 1_000_000);
+    let (_recovery, tap, writer) =
+        journal::open::<DenseBook>(&cfg, Limits::default()).expect("first open");
+    let err = journal::open::<DenseBook>(&cfg, Limits::default()).expect_err("second open");
+    assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
+    let err = journal::recover::<DenseBook>(&dir, Limits::default()).expect_err("recover");
+    assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
+    drop(tap);
+    writer.join().expect("journal writer");
+    // Released once the writer has finished.
+    let (_recovery, tap, writer) =
+        journal::open::<DenseBook>(&cfg, Limits::default()).expect("open after the writer");
+    drop(tap);
+    writer.join().expect("journal writer");
+}
+
+#[test]
+fn every_start_reserves_order_ids_durably() {
+    let dir = temp_dir("ids");
+    let cfg = config(&dir, 1_000_000);
+    let lost = cfg.max_lost_on_crash();
+    // Each run journals nothing, as if it crashed before its first write;
+    // each may still have handed out ids up to `lost` above the last floor.
+    let mut floors = Vec::new();
+    for _ in 0..3 {
+        let (recovery, tap, writer) =
+            journal::open::<DenseBook>(&cfg, Limits::default()).expect("open");
+        floors.push(recovery.report.max_order_id);
+        drop(tap);
+        writer.join().expect("journal writer");
+    }
+    // A fresh directory reserves nothing; after that every start skips past
+    // every id the previous run may have issued.
+    assert_eq!(floors, [0, lost, 2 * lost]);
+
+    // The reservation survives into the journal's own snapshots.
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("recover");
+    assert_eq!(r.report.max_order_id, 2 * lost);
 }
