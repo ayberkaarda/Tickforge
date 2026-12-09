@@ -872,3 +872,57 @@ fn retention_rechecks_the_snapshot_it_keeps_as_the_backup() {
         reference_state(&commands, 300)
     );
 }
+
+#[test]
+fn a_bad_complete_record_with_any_data_after_it_is_refused() {
+    let dir = temp_dir("badshort");
+    let commands = stream(3_000);
+    run_journaled(&config(&dir, 1_000_000), &commands);
+    fs::remove_file(files(&dir, "snap-").last().unwrap()).unwrap();
+    let segment = files(&dir, "seg-").last().unwrap().clone();
+    let full = fs::read(&segment).unwrap();
+    let bounds = record_bounds(&full);
+    let cancel = |k: usize| bounds[k + 1] - bounds[k] == 29;
+
+    // A complete cancel failing its checksum, then the first 20 bytes of the
+    // next record: shorter than one record, but data after a bad frame.
+    // The second cancel, so an earlier one exists for the case below.
+    let k = (0..bounds.len() - 2)
+        .filter(|&k| cancel(k))
+        .nth(1)
+        .expect("two cancels");
+    let mut file = full[..bounds[k + 1] + 20].to_vec();
+    file[bounds[k] + 14] ^= 0x40;
+    fs::write(&segment, &file).unwrap();
+    let err = journal::recover::<DenseBook>(&dir, Limits::default())
+        .expect_err("data after a bad complete record");
+    assert!(
+        err.to_string().contains("not an interrupted write"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(&segment).unwrap(),
+        file,
+        "a refused recovery repaired"
+    );
+
+    // A cancel whose length now runs past the end of the file, over an
+    // intact copy of an earlier record (a lower sequence number): evidence
+    // of data, not a torn write.
+    let j = (0..k).find(|&j| cancel(j)).expect("an earlier cancel");
+    let mut file = full[..bounds[k + 1]].to_vec();
+    file[bounds[k]] ^= 0x20;
+    file.extend_from_slice(&full[bounds[j]..bounds[j + 1]]);
+    fs::write(&segment, &file).unwrap();
+    let err = journal::recover::<DenseBook>(&dir, Limits::default())
+        .expect_err("an intact earlier record after the damage");
+    assert!(
+        err.to_string().contains("not an interrupted write"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(&segment).unwrap(),
+        file,
+        "a refused recovery repaired"
+    );
+}

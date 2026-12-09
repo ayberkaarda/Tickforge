@@ -120,8 +120,6 @@ const SEGMENT_HEADER_LEN: usize = 32;
 /// Longest command encoding (tag 3 limit order is 31 bytes); anything longer
 /// in a record length is damage.
 const MAX_COMMAND_LEN: usize = 64;
-/// Longest possible record: `len:u32 seq:u64`, the command, `check:u64`.
-const MAX_RECORD_LEN: usize = 4 + 8 + MAX_COMMAND_LEN + 8;
 const SNAPSHOT_ORDER_LEN: usize = 8 + 1 + 8 + 8 + 4 + 1;
 /// Magic bytes and format version of the order-id reservation file.
 pub const IDS_MAGIC: [u8; 8] = *b"TFIDSv1\0";
@@ -626,7 +624,7 @@ where
         let (seq, cmd) = match read_record(&mut r) {
             RecordRead::Record(seq, cmd) => (seq, cmd),
             stop => {
-                torn_tail = looks_torn(&bytes, good, &stop, expected);
+                torn_tail = looks_torn(&bytes, good, &stop);
                 break;
             }
         };
@@ -647,29 +645,33 @@ where
 }
 
 /// Whether the bytes from `good` (where reading stopped with `stop`) are the
-/// trace of an interrupted append rather than damage. They are only if no
-/// intact record for command `expected` or later starts anywhere after
-/// `good` (a damaged length field can make a frame seem to swallow the next
-/// record), and they are short (less than one record) or the frame is
-/// followed by nothing but zeros (a file extended but never written).
-fn looks_torn(bytes: &[u8], good: usize, stop: &RecordRead, expected: u64) -> bool {
+/// trace of an interrupted append rather than damage. A torn append leaves
+/// a final frame cut short by the end of the file, or zeros (a file
+/// extended but never written): so a frame whose length runs past the end
+/// of the file, zeros, or a complete bad frame followed by nothing but
+/// zeros. A complete bad frame with any non-zero byte after it is damage.
+/// Even then, any intact record found anywhere after `good` (a damaged
+/// length field can make a frame seem to swallow it, whatever its sequence
+/// number) is evidence of data, not of a torn write.
+fn looks_torn(bytes: &[u8], good: usize, stop: &RecordRead) -> bool {
     let rest = &bytes[good..];
-    let short_or_zeros = rest.len() < MAX_RECORD_LEN
-        || match *stop {
-            RecordRead::Bad { end: Some(end) } => bytes[end..].iter().all(|&b| b == 0),
-            _ => rest.iter().all(|&b| b == 0),
-        };
-    if !short_or_zeros {
+    let tail_ok = match *stop {
+        RecordRead::Incomplete => true,
+        RecordRead::Bad { end: Some(end) } => bytes[end..].iter().all(|&b| b == 0),
+        _ => rest.iter().all(|&b| b == 0),
+    };
+    if !tail_ok {
         return false;
     }
-    // Bounded: past the last non-zero byte no record can start, and only
-    // less than one record's worth of bytes (or one frame) precedes it.
+    // Bounded: no record starts past the last non-zero byte, and before it
+    // there is at most one frame (an incomplete one, or a complete one
+    // followed by zeros), so fewer than one record's worth of positions.
     let Some(last) = rest.iter().rposition(|&b| b != 0) else {
         return true;
     };
     !(good + 1..=good + last).any(|pos| {
         let mut r = Reader { bytes, pos };
-        matches!(read_record(&mut r), RecordRead::Record(seq, _) if seq >= expected)
+        matches!(read_record(&mut r), RecordRead::Record(..))
     })
 }
 
