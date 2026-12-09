@@ -138,7 +138,9 @@ async fn stats_report_how_far_the_journal_has_written() {
     let mut written = 0;
     for _ in 0..200 {
         let (_, stats) = srv.rest("GET", "/stats", None).await;
-        written = stats["journal_written_seq"].as_u64().expect("journal_written_seq");
+        written = stats["journal_written_seq"]
+            .as_u64()
+            .expect("journal_written_seq");
         if written >= last_seq {
             break;
         }
