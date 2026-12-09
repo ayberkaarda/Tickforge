@@ -1378,6 +1378,396 @@ input::-webkit-inner-spin-button {
   min-width: 0;
 }
 
+/* Latency lab */
+.lb-chart {
+  position: relative;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.lb-svg {
+  display: block;
+  overflow: visible;
+}
+
+.lb-svg text {
+  fill: var(--tf-ash);
+  font-size: 12px;
+}
+
+.lb-svg .lb-t-bone {
+  fill: var(--tf-bone);
+}
+
+.lb-svg .lb-t-steel {
+  fill: var(--tf-steel);
+}
+
+.lb-svg .lb-empty {
+  fill: var(--tf-ash);
+  font-size: 13px;
+}
+
+.lb-gridline {
+  stroke: var(--tf-row-line);
+  stroke-width: 1;
+}
+
+.lb-axis {
+  stroke: var(--tf-rule-strong);
+  stroke-width: 1;
+}
+
+.lb-prev {
+  fill: none;
+  stroke: var(--tf-bone);
+  stroke-width: 1.25;
+  stroke-dasharray: 4 3;
+}
+
+.lb-drop {
+  stroke: var(--tf-rule-strong);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}
+
+.lb-step {
+  fill: var(--tf-steel);
+}
+
+/* Labels cut a soot halo through the drop lines they cross. */
+.lb-svg .lb-halo {
+  paint-order: stroke;
+  stroke: var(--tf-soot);
+  stroke-width: 5px;
+  stroke-linejoin: round;
+  font-size: 12px;
+}
+
+.lb-l50,
+.lb-l99,
+.lb-l999 {
+  fill: none;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.lb-l50 {
+  stroke: var(--tf-ash);
+  stroke-width: 1.25;
+}
+
+.lb-l99 {
+  stroke: var(--tf-steel);
+  stroke-width: 2.25;
+}
+
+.lb-l999 {
+  stroke: var(--tf-bone);
+  stroke-width: 1.25;
+  stroke-dasharray: 5 3;
+  stroke-linecap: butt;
+}
+
+.lb-lone {
+  stroke: none;
+}
+
+.lb-l50.lb-lone {
+  fill: var(--tf-ash);
+}
+
+.lb-l99.lb-lone {
+  fill: var(--tf-steel);
+}
+
+.lb-l999.lb-lone {
+  fill: var(--tf-bone);
+}
+
+.lb-under {
+  margin-top: 4px;
+}
+
+.lb-key-prev {
+  border: 1.25px dashed var(--tf-bone);
+}
+
+.en-legend [data-off="true"] {
+  opacity: 0.55;
+}
+
+.lb-ladder {
+  min-width: 400px;
+}
+
+.lb-ladder th[scope="row"] {
+  font-weight: 400;
+}
+
+.lb-ladder-foot td,
+.lb-ladder-foot th {
+  height: 24px;
+}
+
+.lb-ladder-foot tr:first-child td,
+.lb-ladder-foot tr:first-child th {
+  border-top: 1px solid var(--tf-rule-strong);
+}
+
+/* Ring dials */
+.lb-dials {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 12px;
+}
+
+.lb-dial {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lb-dial figcaption {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.lb-svg .lb-dial-n {
+  fill: var(--tf-steel);
+  font-size: 22px;
+  letter-spacing: -0.02em;
+}
+
+.lb-hw {
+  stroke: var(--tf-straw);
+  stroke-width: 2.5;
+}
+
+/* Dumbbells and the omission rows: label, log2 track, values */
+.lb-recorded {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.lb-db {
+  margin-top: 6px;
+}
+
+.lb-db-row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) 128px;
+  column-gap: 12px;
+  align-items: center;
+  height: 22px;
+}
+
+.lb-co-row {
+  grid-template-columns: 52px minmax(0, 1fr) 118px 52px;
+}
+
+.lb-db-head {
+  height: 18px;
+  font-size: 12px;
+}
+
+.lb-db-title {
+  margin-top: 8px;
+  padding-bottom: 2px;
+  border-bottom: 1px solid var(--tf-row-line);
+}
+
+.lb-vals,
+.lb-ratio {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.lb-ratio {
+  font-weight: 600;
+}
+
+.lb-track {
+  position: relative;
+  height: 100%;
+  margin: 0 6px;
+}
+
+.lb-gl {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid var(--tf-row-line);
+}
+
+.lb-seg {
+  position: absolute;
+  top: 50%;
+  height: 2px;
+  margin-top: -1px;
+  background: var(--tf-rule-strong);
+}
+
+.lb-ring,
+.lb-dot {
+  position: absolute;
+  top: 50%;
+  width: 11px;
+  height: 11px;
+  margin: -5.5px 0 0 -5.5px;
+  border-radius: 50%;
+}
+
+.lb-ring {
+  border: 1.5px solid var(--tf-ash);
+  background: var(--tf-soot);
+}
+
+.lb-dot {
+  background: var(--tf-steel);
+}
+
+.lb-hidden {
+  position: absolute;
+  top: 50%;
+  height: 8px;
+  margin-top: -4px;
+  background: repeating-linear-gradient(135deg, var(--tf-heat-3) 0 2px, var(--tf-soot) 2px 4px);
+}
+
+.lb-closed {
+  position: absolute;
+  top: 50%;
+  width: 2px;
+  height: 14px;
+  margin: -7px 0 0 -1px;
+  background: var(--tf-bone);
+}
+
+.lb-open {
+  position: absolute;
+  top: 50%;
+  width: 9px;
+  height: 9px;
+  margin: -4.5px 0 0 -4.5px;
+  background: var(--tf-steel);
+}
+
+.en-legend .lb-key-ring,
+.en-legend .lb-key-dot,
+.en-legend .lb-key-open {
+  width: 10px;
+  height: 10px;
+}
+
+.lb-key-ring {
+  border: 1.5px solid var(--tf-ash);
+  border-radius: 50%;
+}
+
+.lb-key-dot {
+  background: var(--tf-steel);
+  border-radius: 50%;
+}
+
+.en-legend .lb-key-closed {
+  width: 2px;
+  height: 12px;
+  background: var(--tf-bone);
+}
+
+.en-legend .lb-key-open {
+  width: 9px;
+  height: 9px;
+  background: var(--tf-steel);
+}
+
+.lb-key-hidden {
+  background: repeating-linear-gradient(135deg, var(--tf-heat-3) 0 2px, var(--tf-soot) 2px 4px);
+}
+
+.lb-db-axis {
+  height: 20px;
+  margin-top: 4px;
+  border-top: 1px solid var(--tf-rule-strong);
+}
+
+.lb-db-tick {
+  position: absolute;
+  top: 3px;
+  transform: translateX(-50%);
+  color: var(--tf-ash);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* Flamegraphs */
+.lb-releases {
+  margin-left: auto;
+  display: flex;
+  gap: 16px;
+}
+
+.lb-releases a {
+  color: var(--tf-ash);
+  text-decoration: none;
+  border-bottom: 2px solid transparent;
+  padding-bottom: 2px;
+}
+
+.lb-releases a:hover {
+  color: var(--tf-steel);
+}
+
+.lb-releases a[aria-current="page"] {
+  color: var(--tf-steel);
+  border-bottom-color: var(--tf-pour);
+}
+
+.lb-flame-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin-top: 6px;
+}
+
+.lb-flames {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  margin-top: 12px;
+}
+
+.lb-flame {
+  margin: 0;
+  min-width: 0;
+}
+
+.lb-flame figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  margin-bottom: 6px;
+}
+
+.lb-open-link {
+  margin-left: auto;
+}
+
+/* The inferno SVGs carry their own light background; dimmed a little so they sit in the dark page. */
+.lb-flame img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--tf-seam);
+  filter: brightness(0.86);
+}
+
 /* Breakpoints: <=1240 two columns, lead spans; <=860 stacked lead; <=760 one column */
 @media (max-width: 1240px) {
   .tf-date {
@@ -1436,6 +1826,10 @@ input::-webkit-inner-spin-button {
     padding-left: 0;
     margin-left: 0;
     margin-top: 20px;
+  }
+
+  .lb-recorded {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -1506,6 +1900,35 @@ input::-webkit-inner-spin-button {
 
   .en-arch > .en-conn {
     display: none;
+  }
+
+  .lb-db-row {
+    grid-template-columns: 38px minmax(0, 1fr) 118px;
+    column-gap: 8px;
+  }
+
+  .lb-co-row {
+    grid-template-columns: 38px minmax(0, 1fr) 110px 40px;
+  }
+
+  .lb-dials {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .lb-db-tick.is-minor {
+    display: none;
+  }
+
+  .en-head .en-legend {
+    margin-left: 0;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+  }
+
+  .lb-dial {
+    flex-direction: row;
+    align-items: center;
+    gap: 16px;
   }
 }
 
