@@ -48,6 +48,11 @@ function latencyLine(i: StoryInput): string {
   return i.p99span ? ` Match latency p99, ${i.p99span}, is ${us(i.p99us)} µs.` : ` Match latency p99 is ${us(i.p99us)} µs.`;
 }
 
+/** What a refused subscription means, for the reader. */
+function refusal(code: string): string {
+  return code === "subscription_limit" ? "subscriber limit reached" : code.replace(/_/g, " ");
+}
+
 export function story(i: StoryInput): Story {
   const sw = i.sweep;
   const age = sw ? i.now - sw.at : Infinity;
@@ -99,9 +104,11 @@ export function story(i: StoryInput): Story {
   const asks = restingNear(i.asks, i.mid);
   const lat = latencyLine(i);
   const deck = `Bids of ${fmt(bids)} lots and offers of ${fmt(asks)} lots rest within ${NEAR} ticks.${lat}`;
+  // The book on screen is the last one received; say why no newer one comes.
+  const kicker = i.state === "offline" && i.rejected ? `Feed refused: ${refusal(i.rejected)}; retrying` : "Market report";
   if (i.last === null) {
-    return { kicker: "Market report", tone: "report", hot: false, headline: `Book opens around ${px(Math.round(i.mid))}, no trades yet`, deck };
+    return { kicker, tone: "report", hot: false, headline: `Book opens around ${px(Math.round(i.mid))}, no trades yet`, deck };
   }
   const ops = i.opsPerSec !== null ? ` with ${fmt(i.opsPerSec)} orders a second` : "";
-  return { kicker: "Market report", tone: "report", hot: false, headline: `Book holds at ${px(i.last)}${ops}`, deck };
+  return { kicker, tone: "report", hot: false, headline: `Book holds at ${px(i.last)}${ops}`, deck };
 }

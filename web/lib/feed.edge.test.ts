@@ -133,6 +133,23 @@ describe("MarketFeed edge cases", () => {
     feed.stop();
   });
 
+  it("retries when the snapshot it asked for after a gap is refused", () => {
+    const { feed, ws } = setup({ backoffMinMs: 100, backoffMaxMs: 1_000 });
+    ws.push(snapshot(10));
+    ws.push(batch(20, 20));
+    expect(feed.state).toBe("resyncing");
+    ws.push({ type: "error", code: "rate_limited", message: "snapshot rate limit exceeded" });
+    expect(feed.state).toBe("offline");
+    expect(feed.rejected).toBe("rate_limited");
+    vi.advanceTimersByTime(100);
+    expect(FakeSocket.all).toHaveLength(2);
+    FakeSocket.last().open();
+    FakeSocket.last().push(snapshot(30));
+    expect(feed.state).toBe("live");
+    expect(feed.rejected).toBeNull();
+    feed.stop();
+  });
+
   it("opens no socket after stop, even with a retry pending, and unsubscribed listeners stay quiet", () => {
     const { feed, ws } = setup();
     const fn = vi.fn();

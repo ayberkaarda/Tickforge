@@ -98,9 +98,9 @@ export class MarketFeed {
   snapshots = 0;
   reconnects = 0;
   /**
-   * The gateway's error code when it refused the last subscribe (e.g. `subscription_limit`
-   * when every market-data slot is taken), until a snapshot arrives. The feed retries with
-   * backoff meanwhile.
+   * The gateway's error code when it refused the last subscribe or snapshot request (e.g.
+   * `subscription_limit` when every market-data slot is taken), until a snapshot arrives.
+   * The feed retries with backoff meanwhile.
    */
   rejected: string | null = null;
   /** Increases whenever anything visible changed. */
@@ -295,12 +295,12 @@ export class MarketFeed {
   }
 
   /**
-   * The only request sent while connecting is the subscribe, so an error then means it was
-   * refused and no snapshot will come on this socket. Drop it and try again with backoff,
-   * rather than wait on an open socket forever.
+   * The feed only ever asks for a snapshot (the subscribe, or a fresh one after a gap), so an
+   * error while one is awaited means it was refused and none will come on this socket. Drop
+   * it and try again with backoff, rather than wait on an open socket forever.
    */
   private onError(code: string): void {
-    if (this.state !== "connecting" || !this.ws) return;
+    if (!this.awaitingSnapshot || !this.ws) return;
     this.rejected = code;
     const ws = this.ws;
     this.ws = null;
