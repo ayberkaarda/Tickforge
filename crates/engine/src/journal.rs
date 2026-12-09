@@ -1171,7 +1171,9 @@ pub fn open<B: Book>(
         report.max_order_id = report
             .max_order_id
             .checked_add(skip)
-            .filter(|&id| id < u64::MAX)
+            // The allocator hands out an id only while the one after it is
+            // representable, so the first id must be below u64::MAX.
+            .filter(|&id| id < u64::MAX - 1)
             .ok_or_else(|| {
                 invalid(format!(
                     "order ids are exhausted: the journal has handed out ids up to {}, \

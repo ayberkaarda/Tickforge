@@ -926,3 +926,19 @@ fn a_bad_complete_record_with_any_data_after_it_is_refused() {
         "a refused recovery repaired"
     );
 }
+
+#[test]
+fn open_never_reserves_an_id_the_allocator_cannot_use() {
+    let dir = temp_dir("idlast");
+    let cfg = config(&dir, 1_000_000);
+    // The reservation would be u64::MAX - 1: the first id, u64::MAX, would
+    // leave no next id for the allocator.
+    let max = u64::MAX - 1 - cfg.max_lost_on_crash();
+    fs::write(
+        snap_path(&dir, 0),
+        empty_snapshot(0, Limits::default(), max),
+    )
+    .unwrap();
+    let err = journal::open::<DenseBook>(&cfg, Limits::default()).expect_err("no usable id left");
+    assert!(err.to_string().contains("order ids"), "{err}");
+}
