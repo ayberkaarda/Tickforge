@@ -109,6 +109,8 @@ jobs:
           WEB_URL: http://localhost:3000
           GATEWAY_URL: http://localhost:8080
         run: pnpm e2e
+      - name: Crash the gateway and recover from the journal
+        run: bash scripts/journal-crash.sh
       - name: Upload Playwright traces on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
