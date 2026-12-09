@@ -720,7 +720,10 @@ impl Bridge {
             Request::Amend { order_id, .. } => Some(order_id),
             Request::New { .. } | Request::Cancel { .. } => None,
         };
-        if let Some(id) = amended.filter(|_| !released) {
+        // An ended owner or a failed journal is refused before an amend can
+        // wait (see `submit_now`).
+        let refused = sub.owner.ended.is_cancelled() || self.journal_failed();
+        if let Some(id) = amended.filter(|_| !released && !refused) {
             let owned = self
                 .orders
                 .get(&id)
@@ -1461,5 +1464,24 @@ mod tests {
         assert_eq!(rejects(&mut a), vec![(1, Some(Reason::ShuttingDown))]);
         let fills = bid.reports().into_iter().filter(|r| r.last_qty > 0).count();
         assert_eq!(fills, 0, "a waiting amend traded after shutdown");
+    }
+
+    /// A full queue keeps the order's ids in the reject, and an ended owner
+    /// is told so rather than `overloaded`.
+    #[test]
+    fn a_full_amend_queue_rejects_with_the_order_ids_after_the_owner_check() {
+        let mut b = bridge(RiskConfig::disabled());
+        let mut a = Client::new(1);
+        b.put(&a, limit(7, Side::Sell, 100, 10));
+        b.settle();
+        let id = a.acked();
+        for _ in 0..=MAX_WAITING_AMENDS + 1 {
+            b.put(&a, amend(id, None, 10));
+        }
+        assert_eq!(rejects(&mut a), vec![(7, Some(Reason::Overloaded))]);
+        a.owner.ended.cancel();
+        b.put(&a, amend(id, None, 10));
+        assert_eq!(rejects(&mut a), vec![(7, Some(Reason::ShuttingDown))]);
+        b.settle();
     }
 }
