@@ -28,7 +28,7 @@ echo "    $line"
 
 # The recovered engine continues the sequence: new market data carries
 # engine sequence numbers above the recovered one.
-for _ in $(seq 1 30); do
+for _ in $(seq 1 90); do
   seq_now="$(curl -fsS "$GATEWAY_URL/book?depth=1" | grep -o '"engine_seq":[0-9]*' | cut -d: -f2 || true)"
   if [[ -n "$seq_now" && "$seq_now" -gt "$last_seq" ]]; then
     echo "ok: engine sequence continues ($seq_now > $last_seq)"

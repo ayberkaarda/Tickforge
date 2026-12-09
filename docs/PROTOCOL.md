@@ -515,11 +515,17 @@ connections (ADR 0005). What a client sees:
   gone). The book starts empty.
 - `engine_seq` continues above the last journaled command, and new
   `order_id`s are above every id issued before, so ids are never reused
-  across restarts. The market-data feed `seq` starts again at 0: take a fresh
+  across restarts. After a crash (not a clean stop) the last few acknowledged
+  commands may be missing from the journal; their `engine_seq` values are
+  then issued again. The market-data feed `seq` starts again at 0: take a fresh
   snapshot after reconnecting, as after any gap.
 - Durability is asynchronous: execution reports are sent before the command
-  is fsynced. A process crash loses no journaled command; power loss can lose
-  the last few milliseconds (`TICKFORGE_JOURNAL_FSYNC_MS`, default 5).
+  is written. A process crash can lose the commands the journal writer had
+  not yet written (usually none); power loss can also lose the last few
+  milliseconds (`TICKFORGE_JOURNAL_FSYNC_MS`, default 5).
+- If the journal cannot be written (disk full, I/O error), new orders and
+  amends are rejected with `shutting_down` until the gateway is restarted;
+  cancels still work.
 
 | Variable | Default | Meaning |
 |---|---|---|
