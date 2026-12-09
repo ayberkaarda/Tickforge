@@ -21,8 +21,8 @@
 //!
 //! A journal directory holds segments `seg-<first seq>.tfj` and snapshots
 //! `snap-<seq>.tfs` (sequence numbers zero-padded to 20 digits, so names sort
-//! by number), plus the empty lock file `journal.lock`. All integers are
-//! little-endian.
+//! by number), the order-id reservation `order-ids.tfr` (see [`IDS_FILE`])
+//! and the empty lock file `journal.lock`. All integers are little-endian.
 //!
 //! * Segment: header `TFJRNv1\0`, `first_seq:u64`, `max_qty:i64`,
 //!   `max_price:i64`; then records `len:u32 seq:u64 command[len] check:u64`,
@@ -51,34 +51,49 @@
 //! and whether the writer failed; a failed writer keeps draining the ring so
 //! the engine never stalls, so its owner must stop taking orders.
 //!
-//! Directory entries (a snapshot's rename, a new segment) are synced on Unix
-//! only; elsewhere they are left to the file system.
+//! Directory entries (a snapshot's rename, a new segment, the reservation
+//! file's rename) are synced on Unix only; elsewhere they are left to the
+//! file system.
 //!
 //! A directory has one owner at a time: [`open`] takes an exclusive lock on
 //! `journal.lock` before it recovers and the writer holds it until it
 //! finishes; [`recover`] holds it while it works. A second owner, in this
 //! process or another, gets `ResourceBusy` instead of overwriting the first
 //! one's files. The operating system releases the lock when a process dies.
+//! The lock belongs to the open file, not its name: deleting or renaming
+//! `journal.lock` while a writer runs defeats it, and versions without the
+//! lock do not check it.
 //!
 //! # Order ids
 //!
 //! A crash can lose acknowledged new orders, so the highest journaled id can
-//! be below ids clients have seen. [`open`] therefore reserves
-//! [`JournalConfig::max_lost_on_crash`] ids above the recovered high-water
-//! mark and writes the raised mark into the start snapshot, synced, before
-//! it returns. An allocator that continues above the reported
-//! `max_order_id` never reissues an id, even after crashes in a row that
-//! journal nothing.
+//! be below ids clients have seen. [`open`] therefore reserves ids above the
+//! recovered high-water mark (the larger of the journal, the newest usable
+//! snapshot and the reservation file): as many as the larger of this run's
+//! and the previous run's [`JournalConfig::max_lost_on_crash`]. It writes the
+//! raised mark to the reservation file and the start snapshot, both synced,
+//! before it returns, and fails if the id space is exhausted. An allocator
+//! that continues above the reported `max_order_id` never reissues an id,
+//! even after crashes in a row that journal nothing, as long as either file
+//! survives and the crash loses no more than that bound (a process crash;
+//! power loss can also lose written but unsynced batches). A journal last
+//! written by a version without the reservation file cannot know what that
+//! version skipped in memory; its first restart is only as safe as before.
 //!
 //! # Recovery
 //!
 //! [`recover`] loads the newest snapshot whose checksum holds (falling back to
 //! older ones), then replays every journaled command after it, in sequence.
-//! A torn record at the end of the newest segment (a crash mid-write: a
-//! record cut short by the end of the file, or a bad record followed by
-//! nothing but zeros) is cut off. Damage anywhere else, including a bad
-//! record with any other data after it, a gap in the sequence or a journal
-//! written with different [`Limits`] is an error, never silently skipped.
+//! A torn record at the end of the newest segment (a crash mid-write) is cut
+//! off: the bytes after the last good record are shorter than one record, or
+//! the frame there is followed by nothing but zeros, and no intact record of
+//! the next command or later starts anywhere after it (a damaged length field
+//! can make a frame seem to run over the next record). Damage anywhere else,
+//! a gap in the sequence or a journal written with different [`Limits`] is
+//! an error, never silently skipped. Older snapshots than the one loaded only
+//! have their checksum checked: damaged ones are deleted, unreadable ones or
+//! ones written under other limits are left alone and never counted as
+//! backups. A journal [`recover`] may not write is recovered without repairs.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};

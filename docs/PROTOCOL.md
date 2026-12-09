@@ -516,7 +516,10 @@ connections (ADR 0005). What a client sees:
 - `engine_seq` continues above the last journaled command, and new
   `order_id`s are above every id issued before, so ids are never reused
   across restarts, even after several crashes in a row (each start reserves
-  and records a block of ids, so ids jump by several thousand per restart). After a crash (not a clean stop) the last few acknowledged
+  and records a block of ids, so ids jump by several thousand per restart).
+  The guarantee covers process crashes; after power loss, or on the first
+  restart after upgrading from a version without the reservation, it is
+  best effort. After a crash (not a clean stop) the last few acknowledged
   commands may be missing from the journal; their `engine_seq` values are
   then issued again. The market-data feed `seq` starts again at 0: take a fresh
   snapshot after reconnecting, as after any gap.
