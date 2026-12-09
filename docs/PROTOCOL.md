@@ -211,8 +211,12 @@ limit.
 default). The reference is the two-sided book's mid (rounded down), clamped
 to one band on either side of the anchor when present. A one-sided or empty
 book uses the anchor directly. A trade qualifies when it is between different
-accounts and inside the band around the two-sided reference at the trade
-event. The trade anchor expires only on a one-sided or empty book, once
+accounts, inside the band around the two-sided reference at the trade event,
+and the book at that event still shows both bids and asks from accounts other
+than the two that traded. A trade on an empty or one-sided book, or on a book
+that only the two trading accounts quote, still executes but leaves the anchor
+as it was (the previous trade anchor or the configured reference). The trade
+anchor expires only on a one-sided or empty book, once
 `TICKFORGE_RISK_REFERENCE_TRADE_TTL_S` seconds have elapsed since the later of
 the trade and the moment the book stopped being two-sided (default `60`, `0`
 disables the trade anchor). A two-sided book keeps its trade anchor through
@@ -225,14 +229,18 @@ uses the best opposite price in the estimated sweep. A market order on a
 one-sided book can therefore fill at an extreme price before the first eligible
 trade or after the trade anchor expires when the opening reference is unset.
 
-Two colluding accounts can move the anchor up to one band from the reference
-that qualifies each crossing trade. The movement is cumulative because each
-qualifying trade sets the anchor for the next one. When the clamped reference
-is already at the edge of the old anchor's band, one trade can move the anchor
-by roughly two bands from its previous value. If the market has drifted beyond
+**Reference collar.** When `TICKFORGE_RISK_REFERENCE_PRICE` is set, the anchor
+and the reference the band is centred on never leave the configured reference
+price plus or minus `TICKFORGE_RISK_REFERENCE_COLLAR_BPS` basis points of it
+(default `2000`, that is 20%; it must be a positive integer, and `0` or an
+invalid value is refused). The collar has no effect without a configured
+reference price. It is a hard bound: however many qualifying trades happen,
+limit prices and market sweeps beyond one band outside the collar are
+rejected with `price_band`. Three or more cooperating accounts, one of them
+quoting both sides, can still move the anchor, but only within the collar. If the market truly moves past the collar, or has drifted beyond
 the configured band when the gateway opens with an empty book, the operator
 must update `TICKFORGE_RISK_REFERENCE_PRICE` and restart the gateway to admit
-opening quotes at the market price.
+quotes at the market price.
 
 **Market orders.** A market order has no price, so the gateway estimates its
 sweep on the book as of the last engine event it has processed: it walks the
