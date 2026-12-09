@@ -130,6 +130,13 @@ docker compose -f deploy/docker-compose.yml --profile demo --profile observabili
 
 The bots have no published port. Metrics, traces, logs and their settings are described in [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
 
+For LAN access, set `TICKFORGE_PUBLISH_IP=0.0.0.0` and open the terminal using
+the host's LAN name or address, such as `http://mybox.lan:3000`. With
+`TICKFORGE_PUBLIC_WS` empty, the terminal connects to that hostname on port
+8080 and the gateway accepts the same-host browser Origin. If the WebSocket
+endpoint uses a different hostname, add the terminal's full Origin to
+`TICKFORGE_ALLOWED_ORIGINS`. See [docs/PROTOCOL.md](docs/PROTOCOL.md#browser-origins).
+
 To work on the Rust side directly:
 
 ```sh

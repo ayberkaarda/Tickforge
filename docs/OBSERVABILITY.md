@@ -34,8 +34,15 @@ docker compose -f deploy/docker-compose.yml --profile demo --profile observabili
 
 Every port is published on `127.0.0.1` only. To expose them deliberately (for
 example to another machine on a trusted network) set `TICKFORGE_PUBLISH_IP`
-(e.g. `0.0.0.0`). Prometheus runs without `--web.enable-lifecycle`, so its
-`/-/quit` and `/-/reload` endpoints are off.
+(e.g. `0.0.0.0`). With `TICKFORGE_PUBLIC_WS` empty, a terminal opened at
+`http://mybox.lan:3000` connects to `ws://mybox.lan:8080/ws`. The gateway
+accepts the same hostname across the two ports. For a WebSocket endpoint on
+a different hostname, add the terminal's full Origin to
+`TICKFORGE_ALLOWED_ORIGINS`. The gateway logs a sample of Origin rejections
+at info level. See [the browser Origin policy](PROTOCOL.md#browser-origins).
+
+Prometheus runs without `--web.enable-lifecycle`, so its `/-/quit` and
+`/-/reload` endpoints are off.
 
 Grafana is a viewer, not an admin console: anonymous users get the Viewer role,
 and both the login form and basic auth are disabled, so the admin account cannot

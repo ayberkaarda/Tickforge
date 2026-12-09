@@ -109,11 +109,15 @@ delivered anywhere; use a WebSocket session to receive them.
 
 ### Browser origins
 
-Both WebSocket upgrades and state-changing REST routes (`/accounts`,
-`/session`, and `/orders`) require any supplied `Origin` to match the
-allow-list exactly. A forbidden, opaque, or repeated Origin gets 403
-before the gateway allocates any account or session. Native clients,
-including the bots, may omit the header.
+State-changing REST routes (`/accounts`, `/session`, and `/orders`)
+require any supplied `Origin` to match the allow-list exactly. WebSocket
+upgrades also accept an HTTP(S) Origin whose hostname matches the request's
+`Host` header, ignoring case and port. This lets a terminal loaded from
+`http://mybox.lan:3000` connect to `ws://mybox.lan:8080/ws`. A forbidden,
+opaque, or repeated Origin gets 403 before the gateway allocates any account
+or session. Origin rejections are logged at info level with a global
+budget of one log per second and a burst of five. Native clients, including
+the bots, may omit the header.
 
 By default the web terminal is allowed at `http://localhost:3000`,
 `http://127.0.0.1:3000`, and `http://[::1]:3000`. Set
@@ -123,8 +127,8 @@ WebSocket URL, the gateway also allows that host at both the public WS port
 and the web terminal port, using HTTP for `ws:` and HTTPS for `wss:`.
 `TICKFORGE_WEB_PORT` adds the configured terminal port for loopback.
 A concrete `TICKFORGE_PUBLISH_IP` also allows the HTTP terminal at that IP
-and terminal port. Set `TICKFORGE_ALLOWED_ORIGINS` for other terminal
-hosts or schemes.
+and terminal port. Set `TICKFORGE_ALLOWED_ORIGINS` for a terminal on a
+different hostname from its WebSocket endpoint or for additional REST origins.
 
 ## 3. Order entry
 
@@ -490,16 +494,19 @@ Codes: `malformed` (not JSON/postcard or unknown message), `too_large`,
 | Limit | Default | Behaviour |
 |---|---|---|
 | `max_message_bytes` | 4096 | larger WS message: `too_large` error, socket stays; larger REST body: 413 |
-| `ws_hard_limit_bytes` | 1 MiB | larger WS frame/message: protocol error, that socket closes |
-| `rate_per_sec` / `rate_burst` | 5000 / 10000 | per-connection token bucket for WS text and binary messages |
-| `ip_rate_per_sec` / `ip_rate_burst` | 20000 / 40000 | per-IP token bucket shared by WS text and binary messages and rate-limited HTTP routes; excess HTTP requests get 429 |
+| `ws_hard_limit_bytes` | 16 KiB | larger inbound WS frame or reassembled message: protocol error, that socket closes |
+| `rate_per_sec` / `rate_burst` | 5000 / 10000 | per-connection token bucket for WS text, binary, Ping and Pong |
+| `ip_rate_per_sec` / `ip_rate_burst` | 20000 / 40000 | per-IP token bucket shared by WS text, binary, Ping, Pong and rate-limited HTTP routes. Excess HTTP requests get 429 |
+| `ws_bytes_per_sec` / `ws_byte_burst` | 1 MiB/s / 2 MiB | inbound WS payload byte bucket per connection |
+| `ip_ws_bytes_per_sec` / `ip_ws_byte_burst` | 4 MiB/s / 8 MiB | inbound WS payload byte bucket shared by sockets from one IP |
 | `max_connections` | 1024 | further upgrades get 503 `connection_limit` |
 | `max_connections_per_ip` | 64 | further upgrades from that IP get 503 `connection_limit` |
+| `max_tcp_connections` | 4096 | open TCP connections across all IPs, including HTTP keep-alive and upgraded WebSockets. Excess sockets close at accept |
 | `max_tcp_connections_per_ip` | 128 | open TCP connections per IP, including HTTP keep-alive and upgraded WebSockets; excess sockets close at accept |
-| `http_header_timeout` | 5 s | HTTP/1 connection closes if a complete request header does not arrive in time |
+| `http_header_timeout` | 5 s | HTTP/1 connection closes if a complete request header does not arrive in time, including between requests on a keep-alive connection |
 | `http_body_timeout` | 5 s | REST endpoints that read a body return 408 and close if the complete body does not arrive in time |
 | `max_md_subscribers` | 256 | further subscribes get `subscription_limit` |
-| `max_md_subscribers_per_ip` | 16 | further subscribes from that IP get `subscription_limit`; resubscribing on the same socket keeps its slot |
+| `max_md_subscribers_per_ip` | 4 | also capped at `max(1, floor(max_md_subscribers / 64))`, so filling the default 256 slots takes at least 64 IPs. Resubscribing on the same socket keeps its slot |
 | `max_open_orders` | 1000 | live orders per owner; more get `too_many_orders` |
 | `max_rest_sessions` | 10000 | `POST /session` gets 503 |
 | `max_rest_sessions_per_ip` | 64 | `POST /session` from that IP gets 503 `connection_limit` |
@@ -509,15 +516,28 @@ Codes: `malformed` (not JSON/postcard or unknown message), `too_large`,
 | `ping_interval` / `idle_timeout` | 20 s / 60 s | the server pings; a socket silent (no frame, no pong) for 60 s is closed (1001) |
 | `command_queue` | 8192 | full: orders rejected `overloaded` |
 
-When a WS text or binary message exceeds either budget, the gateway discards
-it and pauses socket reads until both buckets have room (at least 10 ms).
-Execution reports and market data can still be sent during the pause. The
-first discarded message gets `rate_limited`. Further overruns within one
-second of resuming reads extend the episode without another error reply. The
-fourth overrun in an episode closes the socket with 1008. A depleted bucket
-with a zero refill rate also closes the socket with 1008.
+Each inbound text or binary message and each Ping or Pong costs one request
+token and one byte token per payload byte, in both the connection and IP
+budgets. On overrun the gateway skips application handling and pauses socket
+reads until the budgets can cover that cost (at least 10 ms). Execution
+reports and market data can still go out during the pause. The first overrun
+gets `rate_limited`. Further overruns within one second of resuming reads
+extend the episode without another error reply. The fourth overrun in an
+episode closes the socket with 1008. The gateway also closes with 1008 if
+the cost cannot be met, such as a payload larger than the byte burst or a
+depleted bucket with a zero refill rate.
 
-The client IP is the TCP peer address; forwarding headers are ignored. Every
+The standalone gateway and Compose accept `TICKFORGE_MAX_TCP_CONNECTIONS`
+and four byte-budget overrides in whole bytes or bytes per second
+`TICKFORGE_WS_BYTES_PER_SEC`, `TICKFORGE_WS_BYTE_BURST`,
+`TICKFORGE_IP_WS_BYTES_PER_SEC`, and `TICKFORGE_IP_WS_BYTE_BURST`. Use a
+byte burst at least as large as the largest client payload you need to admit.
+The terminal's compact JSON commands are under 128 bytes with the default
+order limits. Each bot binary frame carries a single postcard command of
+at most 35 bytes, including the optional STP mode.
+
+The client IP is the TCP peer address, with IPv4-mapped IPv6 addresses
+counted as IPv4. The gateway ignores forwarding headers. Every
 write is raced against the session's kill signal, so a client that stops
 reading is closed within `write_timeout` and frees its connection and
 subscription slots.
