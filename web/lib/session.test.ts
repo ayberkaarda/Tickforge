@@ -94,6 +94,45 @@ describe("OrderSession", () => {
     expect([92, 93, 94].map((q) => s.isOwnEngineSeq(q))).toEqual([true, true, true]);
   });
 
+  it("second amend on the same order keeps its sweep as own", () => {
+    const { s, ws } = setup();
+    s.place({ side: "buy", type: "limit", price: 99, qty: 6 });
+    ws.push(report("ack", { price: 99, leaves_qty: 6, engine_seq: 5 }));
+    // Two amends in flight on one order: each report answers one of them, in order.
+    s.amend(17, 98, 6);
+    s.amend(17, 103, 6);
+    ws.push(report("amended", { price: 98, leaves_qty: 6, engine_seq: 6 }));
+    // The second amend crosses the spread and sweeps; its fills share its engine_seq.
+    ws.push(report("amended", { price: 103, leaves_qty: 6, engine_seq: 7 }));
+    ws.push(report("fill", { price: 101, last_qty: 6, leaves_qty: 0, engine_seq: 7 }));
+    expect(s.isOwnEngineSeq(6)).toBe(true);
+    expect(s.isOwnEngineSeq(7)).toBe(true);
+    expect(s.executions.find((e) => e.kind === "amended" && e.engineSeq === 7)?.rttMs).toBeGreaterThan(0);
+    expect(s.pendingCount()).toBe(0);
+  });
+
+  it("an error reply for one order does not take the pending amend of another", () => {
+    const { s, ws } = setup();
+    s.place({ side: "buy", type: "limit", price: 99, qty: 6 });
+    ws.push(report("ack", { price: 99, leaves_qty: 6, engine_seq: 5 }));
+    s.place({ side: "sell", type: "limit", price: 110, qty: 4 });
+    ws.push(report("ack", { order_id: 18, client_order_id: 2, side: "sell", price: 110, leaves_qty: 4, engine_seq: 6 }));
+    // Amend A, amend B, amend A again. The gateway refuses B at once (rate limited) while
+    // A's first amend is still in the engine, so the error overtakes A's report.
+    s.amend(17, 98, 6);
+    s.amend(18, 111, 4);
+    s.amend(17, 103, 6);
+    ws.push({ type: "error", code: "rate_limited", message: "WebSocket rate limit exceeded" });
+    ws.push(report("amended", { price: 98, leaves_qty: 6, engine_seq: 7 }));
+    ws.push(report("amended", { price: 103, leaves_qty: 6, engine_seq: 8 }));
+    ws.push(report("fill", { price: 101, last_qty: 6, leaves_qty: 0, engine_seq: 8 }));
+    expect(s.isOwnEngineSeq(7)).toBe(true);
+    expect(s.isOwnEngineSeq(8)).toBe(true);
+    // B's request is the one the error answered: nothing is left waiting.
+    expect(s.pendingCount()).toBe(0);
+    expect(s.executions.some((e) => e.kind === "note")).toBe(false);
+  });
+
   it("forgets which commands were its own when the session reconnects", () => {
     const { s, ws } = setup();
     s.place({ side: "buy", type: "limit", price: 100, qty: 10 });

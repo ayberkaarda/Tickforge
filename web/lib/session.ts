@@ -84,7 +84,16 @@ export class OrderSession {
   private nextClientId = 1;
   private nextExecId = 1;
   private readonly pendingNew = new Map<number, Pending>();
-  private readonly pendingOrderOps = new Map<number, number>();
+  /** Send times of cancels and amends still waiting, oldest first, per order id. */
+  private readonly pendingOrderOps = new Map<number, number[]>();
+  /**
+   * Error replies not yet matched to a waiting request. An error names no request, and the
+   * gateway sends it as soon as it reads the request while earlier ones may still be in the
+   * engine, so it cannot be pinned to one entry when it arrives. Reports keep resolving the
+   * entries of their own order; once the waiting entries are no more than these errors,
+   * every one of them was answered by an error.
+   */
+  private unclaimedErrors = 0;
   private readonly ownEngineSeqs = new Set<number>();
   private readonly ownEngineSeqOrder: number[] = [];
   private readonly listeners = new Set<() => void>();
@@ -163,14 +172,14 @@ export class OrderSession {
 
   cancel(orderId: number): boolean {
     if (!this.canSend()) return false;
-    this.pendingOrderOps.set(orderId, this.clock());
+    this.queueOrderOp(orderId);
     this.ws!.send(JSON.stringify({ type: "cancel", order_id: orderId }));
     return true;
   }
 
   amend(orderId: number, price: number | null, qty: number): boolean {
     if (!this.canSend()) return false;
-    this.pendingOrderOps.set(orderId, this.clock());
+    this.queueOrderOp(orderId);
     this.ws!.send(JSON.stringify({ type: "amend", order_id: orderId, price, qty }));
     return true;
   }
@@ -179,9 +188,8 @@ export class OrderSession {
   handle(msg: ServerMsg): void {
     if (msg.type === "exec_report") this.onReport(msg);
     else if (msg.type === "error") {
-      // An error reply names no request; the gateway answers in order, so it belongs to
-      // the oldest request still waiting.
-      this.dropOldestPending();
+      this.unclaimedErrors++;
+      this.settleErrors();
       this.note("rejected", msg.code);
     }
   }
@@ -195,27 +203,52 @@ export class OrderSession {
       this.pendingNew.delete(k);
       expired++;
     }
-    for (const [k, t] of this.pendingOrderOps) {
-      if (t >= cut) continue;
-      this.pendingOrderOps.delete(k);
-      expired++;
+    for (const [k, q] of this.pendingOrderOps) {
+      while (q.length && q[0] < cut) {
+        q.shift();
+        expired++;
+      }
+      if (!q.length) this.pendingOrderOps.delete(k);
     }
+    // Entries an error already answered expire without a note.
+    const answered = Math.min(expired, this.unclaimedErrors);
+    this.unclaimedErrors -= answered;
+    expired -= answered;
+    this.settleErrors();
     if (expired) this.note("note", `no reply from the gateway for ${expired} request${expired > 1 ? "s" : ""}`);
   }
 
   /** Number of requests still waiting for a first report (for tests and diagnostics). */
   pendingCount(): number {
-    return this.pendingNew.size + this.pendingOrderOps.size;
+    return Math.max(0, this.pendingEntries() - this.unclaimedErrors);
   }
 
-  private dropOldestPending(): void {
-    let kind: "new" | "op" | null = null;
-    let key = 0;
-    let oldest = Infinity;
-    for (const [k, p] of this.pendingNew) if (p.sentAt < oldest) [kind, key, oldest] = ["new", k, p.sentAt];
-    for (const [k, t] of this.pendingOrderOps) if (t < oldest) [kind, key, oldest] = ["op", k, t];
-    if (kind === "new") this.pendingNew.delete(key);
-    else if (kind === "op") this.pendingOrderOps.delete(key);
+  private pendingEntries(): number {
+    let ops = 0;
+    for (const q of this.pendingOrderOps.values()) ops += q.length;
+    return this.pendingNew.size + ops;
+  }
+
+  /** Drop every waiting entry once the unmatched errors account for all of them. */
+  private settleErrors(): void {
+    if (this.unclaimedErrors === 0 || this.unclaimedErrors < this.pendingEntries()) return;
+    this.pendingNew.clear();
+    this.pendingOrderOps.clear();
+    this.unclaimedErrors = 0;
+  }
+
+  private queueOrderOp(orderId: number): void {
+    const q = this.pendingOrderOps.get(orderId);
+    if (q) q.push(this.clock());
+    else this.pendingOrderOps.set(orderId, [this.clock()]);
+  }
+
+  /** Resolve the oldest waiting cancel or amend of an order; returns its send time. */
+  private takeOrderOp(orderId: number): number | undefined {
+    const q = this.pendingOrderOps.get(orderId);
+    const t = q?.shift();
+    if (q && !q.length) this.pendingOrderOps.delete(orderId);
+    return t;
   }
 
   private clearOpenTimer(): void {
@@ -286,6 +319,7 @@ export class OrderSession {
       }
       this.pendingNew.clear();
       this.pendingOrderOps.clear();
+      this.unclaimedErrors = 0;
       this.forgetEngineSeqs();
       this.scheduleReconnect();
     };
@@ -315,11 +349,12 @@ export class OrderSession {
       this.pendingNew.delete(r.client_order_id);
       answered = true;
     } else if (r.order_id !== null && this.pendingOrderOps.has(r.order_id) && (r.kind === "cancelled" || r.kind === "amended" || r.kind === "rejected")) {
-      rtt = this.clock() - this.pendingOrderOps.get(r.order_id)!;
-      this.pendingOrderOps.delete(r.order_id);
+      // Reports come in request order, so each one answers the oldest request on the order.
+      rtt = this.clock() - this.takeOrderOp(r.order_id)!;
       answered = r.kind !== "cancelled" || r.reason === "user_requested";
     }
     if (answered && r.engine_seq) this.rememberEngineSeq(r.engine_seq);
+    if (rtt !== null) this.settleErrors();
 
     const id = r.order_id;
     switch (r.kind) {
