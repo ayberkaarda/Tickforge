@@ -18,7 +18,9 @@ fails=0
 render() {
   local service="$1"
   shift
-  env -u TICKFORGE_PUBLISH_IP -u TICKFORGE_OTLP_PUBLISH_IP -u TICKFORGE_GATEWAY_PORT "$@" \
+  # Only the variables a case sets count, not the caller's environment.
+  env -u TICKFORGE_PUBLISH_IP -u TICKFORGE_OTLP_PUBLISH_IP -u TICKFORGE_GATEWAY_PORT \
+    -u TICKFORGE_WEB_PORT -u TICKFORGE_OTLP_PORT -u TICKFORGE_PUBLIC_WS "$@" \
     docker compose -f deploy/docker-compose.yml --profile observability config --format json \
     | node -e '
       let s = "";
