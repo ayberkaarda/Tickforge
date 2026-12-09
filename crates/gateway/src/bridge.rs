@@ -247,6 +247,10 @@ pub(crate) fn start(
 
 const BATCH: usize = 1024;
 
+/// Amends of one order that may wait for the one in flight; past this they
+/// are rejected `overloaded`.
+const MAX_WAITING_AMENDS: usize = 64;
+
 /// A running engine and where its sequence and order ids continue.
 struct StartedEngine {
     sender: CommandSender,
@@ -340,6 +344,11 @@ struct Bridge {
     /// Live order ids per owner id.
     by_owner: HashMap<u64, HashSet<u64>>,
     in_flight: VecDeque<InFlight>,
+    /// Orders with an amend in flight, and the amends of each waiting for it
+    /// (see [`Self::submit`]).
+    amending: HashMap<u64, VecDeque<Submission>>,
+    /// Waiting amends whose turn has come, handled before the inbox.
+    ready: VecDeque<Submission>,
     /// Commands not yet accepted by a full inbound ring, in order. Input is
     /// not read while this is non-empty.
     backlog: VecDeque<(Command, InFlight)>,
@@ -431,6 +440,8 @@ impl Bridge {
             orders: HashMap::new(),
             by_owner: HashMap::new(),
             in_flight: VecDeque::new(),
+            amending: HashMap::new(),
+            ready: VecDeque::new(),
             backlog: VecDeque::new(),
             scratch: Vec::with_capacity(BATCH),
             md_buf: Vec::with_capacity(BATCH),
@@ -455,6 +466,14 @@ impl Bridge {
                     .bridge_time(BridgeTimer::Gap, pass.saturating_duration_since(since));
             }
             let mut progressed = self.retry_backlog();
+
+            while self.backlog.is_empty() {
+                let Some(sub) = self.ready.pop_front() else {
+                    break;
+                };
+                self.submit(sub, true);
+                progressed = true;
+            }
 
             if !stopping {
                 let mut taken = 0;
@@ -497,7 +516,7 @@ impl Bridge {
                 continue;
             }
             let hot = last_work.elapsed() < self.busy_poll;
-            if self.in_flight.is_empty() && self.backlog.is_empty() {
+            if self.in_flight.is_empty() && self.backlog.is_empty() && self.ready.is_empty() {
                 if stopping {
                     break;
                 }
@@ -545,6 +564,11 @@ impl Bridge {
         self.publish_md();
         while let Some(done) = self.in_flight.pop_front() {
             self.finish(done);
+        }
+        let waiting = self.amending.drain().flat_map(|(_, q)| q);
+        for sub in self.ready.drain(..).chain(waiting).collect::<Vec<_>>() {
+            let report = Self::local_reject(&sub.request, Reason::ShuttingDown);
+            reply_now(&self.stats, &sub.owner, sub.reply, report);
         }
         self.flush_samples();
         if let Some(engine) = self.engine.take() {
@@ -600,7 +624,7 @@ impl Bridge {
 
     fn handle(&mut self, msg: BridgeMsg) {
         match msg {
-            BridgeMsg::Submit(sub) => self.submit(sub),
+            BridgeMsg::Submit(sub) => self.submit(sub, false),
             BridgeMsg::OwnerClosed(owner) => self.cancel_all(owner),
             BridgeMsg::AccountClosed(account) => self.risk.close(account),
             BridgeMsg::Shutdown => {}
@@ -649,7 +673,52 @@ impl Bridge {
         }
     }
 
-    fn submit(&mut self, sub: Submission) {
+    /// Handles a request. An amend waits while an earlier amend of the same
+    /// order is still in flight, and is checked once that one has completed:
+    /// the engine applies it to the price and quantity the earlier one left,
+    /// which the bridge only knows then. `released`: the request waited and
+    /// its turn has come.
+    fn submit(&mut self, sub: Submission, released: bool) {
+        let amended = match sub.request {
+            Request::Amend { order_id, .. } => Some(order_id),
+            Request::New { .. } | Request::Cancel { .. } => None,
+        };
+        if let Some(id) = amended.filter(|_| !released) {
+            let owned = self
+                .orders
+                .get(&id)
+                .is_some_and(|info| info.owner.id == sub.owner.id);
+            if let Some(waiting) = self.amending.get_mut(&id).filter(|_| owned) {
+                if waiting.len() >= MAX_WAITING_AMENDS {
+                    let report = Self::local_reject(&sub.request, Reason::Overloaded);
+                    reply_now(&self.stats, &sub.owner, sub.reply, report);
+                } else {
+                    waiting.push_back(sub);
+                }
+                return;
+            }
+        }
+        if !self.submit_now(sub) && released {
+            if let Some(id) = amended {
+                self.release(id);
+            }
+        }
+    }
+
+    /// The amend in flight for order `id` completed (or was never sent): the
+    /// next one waiting for it gets its turn.
+    fn release(&mut self, id: u64) {
+        match self.amending.get_mut(&id).and_then(VecDeque::pop_front) {
+            Some(next) => self.ready.push_back(next),
+            None => {
+                self.amending.remove(&id);
+            }
+        }
+    }
+
+    /// Checks a request and sends it, or rejects it. Returns whether it was
+    /// sent (or queued for the ring).
+    fn submit_now(&mut self, sub: Submission) -> bool {
         let Submission {
             request,
             owner,
@@ -668,7 +737,7 @@ impl Bridge {
         {
             let report = Self::local_reject(&request, Reason::ShuttingDown);
             reply_now(&self.stats, &owner, reply, report);
-            return;
+            return false;
         }
         let mut flight = InFlight::new(owner, t0, reply, span);
         let cmd = match request {
@@ -692,7 +761,7 @@ impl Bridge {
                     let reason = checked.err().unwrap_or(Reason::ShuttingDown);
                     let report = ExecReport::rejected(None, client_order_id, reason);
                     reply_now(&self.stats, &flight.owner, flight.reply, report);
-                    return;
+                    return false;
                 };
                 let id = self.next_order_id;
                 self.next_order_id += 1;
@@ -731,7 +800,7 @@ impl Bridge {
                 let Some(info) = owned else {
                     let report = ExecReport::rejected(Some(order_id), 0, Reason::UnknownOrder);
                     reply_now(&self.stats, &flight.owner, flight.reply, report);
-                    return;
+                    return false;
                 };
                 flight.order_id = order_id;
                 flight.client_order_id = info.client_order_id;
@@ -753,7 +822,7 @@ impl Bridge {
                                 reason,
                             );
                             reply_now(&self.stats, &flight.owner, flight.reply, report);
-                            return;
+                            return false;
                         }
                         Ok(true) => {
                             self.risk.hold(account, side, qty.0);
@@ -775,7 +844,12 @@ impl Bridge {
                 }
             }
         };
+        if flight.kind == CommandKind::Amend {
+            // Before sending: a send that fails releases it.
+            self.amending.entry(flight.order_id).or_default();
+        }
         self.send(cmd, flight);
+        true
     }
 
     /// Sends now, or appends to the backlog (keeping order) if anything is
@@ -807,6 +881,9 @@ impl Bridge {
             Err(SendError::Stopped(_)) => {
                 if let Some((side, qty)) = flight.hold {
                     self.risk.unhold(flight.owner.account, side, qty);
+                }
+                if flight.kind == CommandKind::Amend {
+                    self.release(flight.order_id);
                 }
                 if flight.is_new {
                     self.remove_order(flight.order_id);
@@ -863,6 +940,9 @@ impl Bridge {
     fn finish(&mut self, done: InFlight) {
         if let Some((side, qty)) = done.hold {
             self.risk.unhold(done.owner.account, side, qty);
+        }
+        if done.kind == CommandKind::Amend {
+            self.release(done.order_id);
         }
         let t1 = done.t1.unwrap_or_else(Instant::now);
         let sample = Sample {
@@ -1039,10 +1119,147 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::risk::RiskConfig;
+    use engine::{Price, Qty, StpMode};
+
+    /// A WebSocket-like owner whose account id is its owner id.
+    struct Client {
+        owner: Owner,
+        rx: mpsc::UnboundedReceiver<ExecReport>,
+    }
+
+    impl Client {
+        fn new(id: u64) -> Self {
+            let (session, rx) = Session::new(id, 1 << 20, Duration::from_secs(60));
+            Self {
+                owner: Owner {
+                    id,
+                    account: id,
+                    ended: session.ended.clone(),
+                    session: Some(session),
+                },
+                rx,
+            }
+        }
+
+        fn reports(&mut self) -> Vec<ExecReport> {
+            let mut out = Vec::new();
+            while let Ok(r) = self.rx.try_recv() {
+                out.push(r);
+            }
+            out
+        }
+
+        /// The id of the last order acknowledged.
+        fn acked(&mut self) -> u64 {
+            self.reports()
+                .iter()
+                .rev()
+                .find(|r| r.kind == ReportKind::Ack)
+                .and_then(|r| r.order_id)
+                .expect("an ack")
+        }
+    }
+
+    fn bridge(risk: RiskConfig) -> Bridge {
+        let config = GatewayConfig {
+            risk,
+            ..GatewayConfig::default()
+        };
+        let (_tx, inbox) = mpsc::channel(1);
+        let md = Arc::new(MarketData::new(config.md_buffer));
+        Bridge::new(&config, md, Arc::new(Stats::new()), inbox).unwrap()
+    }
+
+    fn limit(client_order_id: u64, side: Side, price: i64, qty: i64) -> Request {
+        Request::New {
+            client_order_id,
+            side,
+            kind: OrderKind::Limit {
+                price: Price(price),
+            },
+            qty: Qty(qty),
+            stp: StpMode::None,
+        }
+    }
+
+    fn amend(order_id: u64, price: Option<i64>, qty: i64) -> Request {
+        Request::Amend {
+            order_id,
+            price: price.map(Price),
+            qty: Qty(qty),
+        }
+    }
+
+    impl Bridge {
+        /// Handles `request` from `client` without reading engine events, as
+        /// within one pass over a busy inbox.
+        fn put(&mut self, client: &Client, request: Request) {
+            self.handle(BridgeMsg::Submit(Submission {
+                request,
+                owner: client.owner.clone(),
+                t0: Instant::now(),
+                reply: None,
+                span: tracing::Span::none(),
+            }));
+        }
+
+        /// Runs until every command sent has completed.
+        fn settle(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                self.retry_backlog();
+                while self.backlog.is_empty() {
+                    let Some(sub) = self.ready.pop_front() else {
+                        break;
+                    };
+                    self.submit(sub, true);
+                }
+                self.drain();
+                if self.in_flight.is_empty() && self.backlog.is_empty() && self.ready.is_empty() {
+                    return;
+                }
+                if self.backlog.is_empty() && self.sender().queued() == 0 && self.drain() == 0 {
+                    while let Some(done) = self.in_flight.pop_front() {
+                        self.finish(done);
+                    }
+                }
+                assert!(Instant::now() < deadline, "the engine did not answer");
+                thread::yield_now();
+            }
+        }
+    }
 
     #[test]
     fn account_ids_never_alias() {
         assert_ne!(account_of(1), account_of(1 << 32));
         assert_ne!(account_of(u64::from(u32::MAX)), account_of(u64::MAX));
+    }
+
+    /// The second amend carries no price: the engine applies it at the price
+    /// the first one set, so that is the price it must be checked at.
+    #[test]
+    fn an_amend_is_checked_at_the_price_an_earlier_amend_sets() {
+        let mut b = bridge(RiskConfig {
+            max_notional: 1_000,
+            ..RiskConfig::disabled()
+        });
+        let mut a = Client::new(1);
+        b.put(&a, limit(1, Side::Sell, 50, 10));
+        b.settle();
+        let id = a.acked();
+        b.put(&a, amend(id, Some(100), 10)); // 1,000: at the limit
+        b.put(&a, amend(id, None, 20)); // 2,000 at the new price
+        b.settle();
+        let info = &b.orders[&id];
+        let notional = info.leaves * info.price.unwrap();
+        assert!(notional <= 1_000, "resting notional {notional}");
+        let rejects: Vec<_> = a
+            .reports()
+            .iter()
+            .filter(|r| r.kind == ReportKind::Rejected)
+            .map(|r| r.reason)
+            .collect();
+        assert_eq!(rejects, vec![Some(Reason::MaxNotional)]);
     }
 }

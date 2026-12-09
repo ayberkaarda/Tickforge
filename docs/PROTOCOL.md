@@ -226,6 +226,14 @@ Because it is not reserved, a lowering amend that races fills can take the
 exposure past the limit by at most the lots filled in that window (fewer than
 the new `qty`); this is the price of always letting an account cut size.
 
+Amends of one order are checked one at a time. An amend that arrives while an
+earlier amend of the same order is still in flight waits until the engine has
+answered that one, and is then checked against the price and quantity it left
+(the engine applies an amend without `price` at the order's current price).
+Cancels and new orders do not wait, so a cancel sent after an amend can reach
+the engine first. At most 64 amends can wait per order; beyond that an amend is
+rejected `overloaded`.
+
 An ephemeral account's state goes away with its session once its last order
 has left the book; a named account keeps its position across reconnects and
 sessions until it expires.
