@@ -385,6 +385,38 @@ async fn trades_cannot_walk_the_anchor_past_the_reference_collar() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_self_trade_cancel_does_not_count_as_another_accounts_quote() {
+    let srv = start(config(RiskConfig {
+        reference_price: Some(10_000),
+        ..RiskConfig::default()
+    }))
+    .await;
+    let mut honest = srv.ws("/ws").await;
+    let mut x = srv.ws("/ws").await;
+    let mut y = srv.ws("/ws").await;
+    let bid = rest_on(&mut honest, limit(1, "buy", 9_999, 1)).await;
+    // Y's ask is first in the queue at X's level.
+    rest_on(&mut y, limit(2, "sell", 10_500, 1)).await;
+    rest_on(&mut x, limit(3, "sell", 10_500, 1)).await;
+    // Y's buy cancels its own ask (cancel_oldest) and trades with X. The
+    // engine reports the cancel before the trade and the level update after.
+    y.send_json(json!({"type": "new_order", "client_order_id": 4, "side": "buy", "order_type": "limit", "price": 10_500, "qty": 1, "stp": "cancel_oldest"}))
+        .await;
+    let mut kinds = Vec::new();
+    while kinds.last() != Some(&ReportKind::Fill) {
+        kinds.push(report(&mut y).await.kind);
+    }
+    assert!(kinds.contains(&ReportKind::Cancelled), "{kinds:?}");
+    assert_eq!(report(&mut x).await.kind, ReportKind::Fill);
+    cancel(&mut honest, bid).await;
+
+    // Only the two traders quoted asks: the anchor stays at 10,000.
+    rejected(&mut honest, limit(5, "buy", 11_000, 1), Reason::PriceBand).await;
+    rest_on(&mut honest, limit(6, "buy", 10_500, 1)).await;
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_trade_falls_back_to_configured_reference() {
     for configured in [false, true] {
         let mut c = config(RiskConfig {
