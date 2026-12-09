@@ -1,0 +1,495 @@
+//! Pre-trade risk checks and self-trade prevention, end to end.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::{start, Ws};
+use engine::Side;
+use gateway::protocol::{
+    BinClientMsg, BinServerMsg, ExecReport, NewOrderReq, OrderType, Reason, ReportKind, ServerMsg,
+    StatsResponse, StpMode,
+};
+use gateway::{GatewayConfig, RiskConfig};
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::Message;
+
+fn config(risk: RiskConfig) -> GatewayConfig {
+    GatewayConfig {
+        risk,
+        ..GatewayConfig::default()
+    }
+}
+
+async fn report(ws: &mut Ws) -> ExecReport {
+    match ws.recv().await {
+        ServerMsg::ExecReport(r) => r,
+        other => panic!("expected exec report, got {other:?}"),
+    }
+}
+
+fn limit(cid: u64, side: &str, price: i64, qty: i64) -> Value {
+    json!({"type": "new_order", "client_order_id": cid, "side": side, "order_type": "limit", "price": price, "qty": qty})
+}
+
+fn market(cid: u64, side: &str, qty: i64) -> Value {
+    json!({"type": "new_order", "client_order_id": cid, "side": side, "order_type": "market", "qty": qty})
+}
+
+/// Sends an order that must be acked; returns its order id.
+async fn rest_on(ws: &mut Ws, msg: Value) -> u64 {
+    ws.send_json(msg).await;
+    let ack = report(ws).await;
+    assert_eq!(ack.kind, ReportKind::Ack, "{ack:?}");
+    ack.order_id.unwrap()
+}
+
+/// Sends a request that must be rejected for `reason` before any id is used.
+async fn rejected(ws: &mut Ws, msg: Value, reason: Reason) -> ExecReport {
+    ws.send_json(msg).await;
+    let r = report(ws).await;
+    assert_eq!(
+        (r.kind, r.reason),
+        (ReportKind::Rejected, Some(reason)),
+        "{r:?}"
+    );
+    assert_eq!(r.engine_seq, 0, "gateway-local reject: {r:?}");
+    r
+}
+
+async fn cancel(ws: &mut Ws, order_id: u64) {
+    ws.send_json(json!({"type": "cancel", "order_id": order_id}))
+        .await;
+    let r = report(ws).await;
+    assert_eq!(r.kind, ReportKind::Cancelled, "{r:?}");
+}
+
+async fn stats(srv: &common::TestServer) -> StatsResponse {
+    let (status, body) = srv.rest("GET", "/stats", None).await;
+    assert_eq!(status, StatusCode::OK);
+    serde_json::from_value(body).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn order_size_limit_applies_to_new_orders_amends_and_rest() {
+    let srv = start(config(RiskConfig {
+        max_order_size: 10,
+        ..RiskConfig::disabled()
+    }))
+    .await;
+    let mut ws = srv.ws("/ws").await;
+    let r = rejected(&mut ws, limit(1, "buy", 100, 11), Reason::MaxOrderSize).await;
+    assert_eq!((r.order_id, r.client_order_id), (None, 1));
+    let id = rest_on(&mut ws, limit(2, "buy", 100, 10)).await;
+    let r = rejected(
+        &mut ws,
+        json!({"type": "amend", "order_id": id, "qty": 11}),
+        Reason::MaxOrderSize,
+    )
+    .await;
+    assert_eq!((r.order_id, r.client_order_id), (Some(id), 2));
+    rejected(&mut ws, market(3, "sell", 11), Reason::MaxOrderSize).await;
+
+    let (status, body) = srv
+        .rest(
+            "POST",
+            "/orders",
+            Some(json!({"client_order_id": 4, "side": "sell", "order_type": "limit", "price": 100, "qty": 11})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["reports"][0]["reason"], "max_order_size");
+
+    let s = stats(&srv).await;
+    assert_eq!(s.rejects["max_order_size"], 4);
+    assert_eq!(s.rejects["position_limit"], 0);
+    assert!(!s.rejects.contains_key("user_requested"));
+    assert_eq!(srv.state.stats().rejects(Reason::MaxOrderSize), 4);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notional_limit_uses_limit_price_or_estimated_sweep_cost() {
+    let srv = start(config(RiskConfig {
+        max_notional: 1_000,
+        ..RiskConfig::disabled()
+    }))
+    .await;
+    let mut maker = srv.ws("/ws").await;
+    let mut taker = srv.ws("/ws").await;
+    rejected(&mut maker, limit(1, "sell", 101, 10), Reason::MaxNotional).await;
+    rest_on(&mut maker, limit(2, "sell", 100, 5)).await;
+    rest_on(&mut maker, limit(3, "sell", 150, 5)).await;
+    // 5 x 100 + 4 x 150 = 1100.
+    rejected(&mut taker, market(4, "buy", 9), Reason::MaxNotional).await;
+    // 5 x 100 + 3 x 150 = 950.
+    taker.send_json(market(5, "buy", 8)).await;
+    assert_eq!(report(&mut taker).await.kind, ReportKind::Ack);
+    let mut filled = 0;
+    while filled < 8 {
+        let r = report(&mut taker).await;
+        assert!(matches!(r.kind, ReportKind::Fill | ReportKind::PartialFill));
+        filled += r.last_qty;
+    }
+    assert_eq!(report(&mut maker).await.kind, ReportKind::Fill);
+    assert_eq!(report(&mut maker).await.kind, ReportKind::PartialFill);
+    // Amend: the new quantity at the (current or new) price.
+    let b = rest_on(&mut maker, limit(6, "sell", 200, 5)).await;
+    rejected(
+        &mut maker,
+        json!({"type": "amend", "order_id": b, "qty": 6}),
+        Reason::MaxNotional,
+    )
+    .await;
+    rejected(
+        &mut maker,
+        json!({"type": "amend", "order_id": b, "price": 300, "qty": 4}),
+        Reason::MaxNotional,
+    )
+    .await;
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn price_band_follows_mid_then_last_trade_and_guards_market_sweeps() {
+    let srv = start(config(RiskConfig {
+        price_band_bps: 1_000, // 10%
+        price_band_ticks: 1,
+        ..RiskConfig::disabled()
+    }))
+    .await;
+    let mut a = srv.ws("/ws").await;
+    let mut b = srv.ws("/ws").await;
+
+    // Empty book, no trade: no reference, no band. Then a one-sided book:
+    // still no reference.
+    rest_on(&mut a, limit(1, "sell", 5_000, 1)).await;
+    rest_on(&mut a, limit(2, "sell", 105, 5)).await;
+
+    // Two-sided book 95 / 105: reference is the mid, 100 (band 90..=110).
+    let bid = rest_on(&mut a, limit(3, "buy", 95, 5)).await;
+    rejected(&mut b, limit(4, "buy", 89, 1), Reason::PriceBand).await;
+    rejected(&mut b, limit(5, "sell", 111, 1), Reason::PriceBand).await;
+    let low = rest_on(&mut b, limit(6, "buy", 90, 1)).await;
+    cancel(&mut b, low).await;
+
+    // A trade at 105 does not move it while the book is two-sided.
+    b.send_json(limit(7, "buy", 105, 1)).await;
+    assert_eq!(report(&mut b).await.kind, ReportKind::Ack);
+    assert_eq!(report(&mut b).await.kind, ReportKind::Fill);
+    assert_eq!(report(&mut a).await.kind, ReportKind::PartialFill);
+    let ok = rest_on(&mut b, limit(8, "sell", 110, 1)).await;
+    rejected(
+        &mut b,
+        json!({"type": "amend", "order_id": ok, "price": 111, "qty": 1}),
+        Reason::PriceBand,
+    )
+    .await;
+    cancel(&mut b, ok).await;
+
+    // Market orders: the estimated sweep must stay in the band. Asks: 105 x4,
+    // 5000 x1. Four lots stay at 105; a fifth would reach 5000.
+    let before = srv.server_book().0;
+    rejected(&mut b, market(9, "buy", 5), Reason::PriceBand).await;
+    assert_eq!(srv.server_book().0, before, "rejected sweep left the book");
+    b.send_json(market(10, "buy", 4)).await;
+    assert_eq!(report(&mut b).await.kind, ReportKind::Ack);
+    let fill = report(&mut b).await;
+    assert_eq!((fill.kind, fill.price), (ReportKind::Fill, Some(105)));
+
+    assert_eq!(report(&mut a).await.kind, ReportKind::Fill);
+    // One-sided book again: the reference is the last trade, 105 (95..=115).
+    cancel(&mut a, bid).await;
+    rejected(&mut b, limit(11, "buy", 94, 1), Reason::PriceBand).await;
+    rest_on(&mut b, limit(12, "buy", 95, 1)).await;
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn position_limit_counts_fills_and_open_orders_and_resets_on_cancel() {
+    let srv = start(config(RiskConfig {
+        max_position: 10,
+        ..RiskConfig::disabled()
+    }))
+    .await;
+    let mut a = srv.ws("/ws").await;
+    let mut b = srv.ws("/ws").await;
+
+    // Open buys count toward the long exposure.
+    rest_on(&mut a, limit(1, "buy", 100, 6)).await;
+    rejected(&mut a, limit(2, "buy", 99, 5), Reason::PositionLimit).await;
+    let four = rest_on(&mut a, limit(3, "buy", 99, 4)).await;
+    rejected(&mut a, market(4, "buy", 1), Reason::PositionLimit).await;
+    // The short side is separate.
+    let s = rest_on(&mut a, limit(5, "sell", 200, 10)).await;
+    rejected(&mut a, limit(6, "sell", 201, 1), Reason::PositionLimit).await;
+    cancel(&mut a, s).await;
+    // Another account is not affected.
+    let other = rest_on(&mut b, limit(7, "buy", 50, 10)).await;
+    cancel(&mut b, other).await;
+
+    // A cancel gives the room back.
+    cancel(&mut a, four).await;
+    let four = rest_on(&mut a, limit(8, "buy", 98, 4)).await;
+
+    // Fills move open quantity into the position: B sells 6 into A's bid.
+    b.send_json(market(9, "sell", 6)).await;
+    assert_eq!(report(&mut b).await.kind, ReportKind::Ack);
+    assert_eq!(report(&mut b).await.kind, ReportKind::Fill);
+    let fill = report(&mut a).await;
+    assert_eq!((fill.kind, fill.last_qty), (ReportKind::Fill, 6));
+    // Long exposure: position 6 + open 4 = 10.
+    rejected(&mut a, limit(10, "buy", 97, 1), Reason::PositionLimit).await;
+    // Short exposure: -6 + 16 = 10 fits, 17 does not.
+    rejected(&mut a, limit(11, "sell", 300, 17), Reason::PositionLimit).await;
+    let short = rest_on(&mut a, limit(12, "sell", 300, 16)).await;
+    cancel(&mut a, short).await;
+
+    // At the limit, raising an order is refused; reducing it never is.
+    rejected(
+        &mut a,
+        json!({"type": "amend", "order_id": four, "qty": 5}),
+        Reason::PositionLimit,
+    )
+    .await;
+    a.send_json(json!({"type": "amend", "order_id": four, "qty": 1}))
+        .await;
+    let amended = report(&mut a).await;
+    assert_eq!((amended.kind, amended.leaves_qty), (ReportKind::Amended, 1));
+    // Exposure is now 6 + 1: three more lots fit.
+    rejected(&mut a, limit(13, "buy", 97, 4), Reason::PositionLimit).await;
+    let three = rest_on(&mut a, limit(14, "buy", 97, 3)).await;
+
+    // Selling the position flat frees the long side again.
+    cancel(&mut a, four).await;
+    cancel(&mut a, three).await;
+    rest_on(&mut b, limit(15, "buy", 90, 6)).await;
+    a.send_json(market(16, "sell", 6)).await;
+    assert_eq!(report(&mut a).await.kind, ReportKind::Ack);
+    let fill = report(&mut a).await;
+    assert_eq!((fill.kind, fill.last_qty), (ReportKind::Fill, 6));
+    rest_on(&mut a, limit(17, "buy", 96, 10)).await;
+    rejected(&mut a, limit(18, "buy", 95, 1), Reason::PositionLimit).await;
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_limits_leave_ordinary_and_sweep_sized_orders_alone() {
+    let srv = start(GatewayConfig::default()).await;
+    let mut maker = srv.ws("/ws").await;
+    let mut whale = srv.ws("/ws").await;
+    // A deep ladder like the demo makers', then a five-level sweep.
+    let mut total = 0;
+    for (i, step) in (0..6i64).enumerate() {
+        let qty = 80 + 10 * step;
+        rest_on(
+            &mut maker,
+            limit(i as u64 + 1, "sell", 10_000 + 2 * step, qty),
+        )
+        .await;
+        total += qty;
+    }
+    rest_on(&mut maker, limit(99, "buy", 9_990, 50)).await;
+    whale.send_json(market(1, "buy", total - 130)).await;
+    assert_eq!(report(&mut whale).await.kind, ReportKind::Ack);
+    let mut filled = 0;
+    while filled < total - 130 {
+        filled += report(&mut whale).await.last_qty;
+    }
+    let s = stats(&srv).await;
+    for reason in Reason::RISK {
+        assert_eq!(s.rejects[reason.as_str()], 0, "{reason:?}");
+    }
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_trade_prevention_is_chosen_per_order_with_a_config_default() {
+    let srv = start(GatewayConfig {
+        default_stp: StpMode::CancelNewest,
+        ..GatewayConfig::default()
+    })
+    .await;
+    let mut a = srv.ws("/ws").await;
+    let mut b = srv.ws("/ws").await;
+
+    // Default (cancel_newest): A's crossing buy is cancelled, its sell stays.
+    let resting = rest_on(&mut a, limit(1, "sell", 100, 5)).await;
+    a.send_json(limit(2, "buy", 100, 3)).await;
+    let ack = report(&mut a).await;
+    assert_eq!(ack.kind, ReportKind::Ack);
+    let c = report(&mut a).await;
+    assert_eq!(
+        (c.kind, c.reason, c.order_id),
+        (ReportKind::Cancelled, Some(Reason::SelfTrade), ack.order_id)
+    );
+
+    // Another account trades normally against it.
+    b.send_json(limit(3, "buy", 100, 1)).await;
+    assert_eq!(report(&mut b).await.kind, ReportKind::Ack);
+    assert_eq!(report(&mut b).await.kind, ReportKind::Fill);
+    assert_eq!(report(&mut a).await.kind, ReportKind::PartialFill);
+
+    // Explicit `none`: A trades with itself.
+    a.send_json(json!({"type": "new_order", "client_order_id": 4, "side": "buy", "order_type": "limit", "price": 100, "qty": 1, "stp": "none"}))
+        .await;
+    let mut kinds = Vec::new();
+    for _ in 0..3 {
+        let r = report(&mut a).await;
+        kinds.push((r.kind, r.order_id == Some(resting)));
+    }
+    assert!(kinds.contains(&(ReportKind::Fill, false)), "{kinds:?}");
+    assert!(
+        kinds.contains(&(ReportKind::PartialFill, true)),
+        "{kinds:?}"
+    );
+
+    // cancel_oldest over the binary socket (no bids left in the book): the
+    // resting buy goes, the sell rests.
+    let mut bin = srv.ws("/ws/bin").await;
+    let buy = NewOrderReq {
+        client_order_id: 5,
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        price: Some(95),
+        qty: 2,
+    };
+    bin.send_binary(postcard::to_allocvec(&BinClientMsg::NewOrder(buy)).unwrap())
+        .await;
+    let ack = bin_report(&mut bin).await;
+    assert_eq!(ack.kind, ReportKind::Ack);
+    let sell = NewOrderReq {
+        client_order_id: 6,
+        side: Side::Sell,
+        order_type: OrderType::Limit,
+        price: Some(95),
+        qty: 1,
+    };
+    let msg = BinClientMsg::NewOrderStp(sell, StpMode::CancelOldest);
+    bin.send_binary(postcard::to_allocvec(&msg).unwrap()).await;
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let r = bin_report(&mut bin).await;
+        seen.push((r.kind, r.reason, r.client_order_id));
+    }
+    assert!(
+        seen.contains(&(ReportKind::Cancelled, Some(Reason::SelfTrade), 5)),
+        "{seen:?}"
+    );
+    assert!(seen.contains(&(ReportKind::Ack, None, 6)), "{seen:?}");
+
+    // REST takes the field too.
+    let (status, body) = srv
+        .rest(
+            "POST",
+            "/orders",
+            Some(json!({"client_order_id": 7, "side": "sell", "order_type": "limit", "price": 120, "qty": 1, "stp": "cancel_both"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = srv
+        .rest(
+            "POST",
+            "/orders",
+            Some(json!({"client_order_id": 8, "side": "buy", "order_type": "limit", "price": 120, "qty": 1, "stp": "sideways"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    srv.stop().await;
+}
+
+async fn bin_report(ws: &mut Ws) -> ExecReport {
+    match ws.next_frame(common::TIMEOUT).await {
+        Some(Message::Binary(b)) => match postcard::from_bytes::<BinServerMsg>(&b).unwrap() {
+            BinServerMsg::ExecReport(r) => r,
+            other => panic!("expected exec report, got {other:?}"),
+        },
+        other => panic!("expected binary frame, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn position_limit_holds_under_pipelined_concurrent_flow() {
+    let srv = start(config(RiskConfig {
+        max_position: 10,
+        ..RiskConfig::disabled()
+    }))
+    .await;
+    let mut a = srv.ws("/ws").await;
+    let mut b = srv.ws("/ws").await;
+    const N: u64 = 200;
+    // A only buys, so its long exposure (position + open buys) can only grow
+    // through fills it was allowed to rest for: at most 10 lots ever fill.
+    let buys = async {
+        for cid in 1..=N {
+            a.send_json(limit(cid, "buy", 100, 1)).await;
+        }
+    };
+    let sells = async {
+        for cid in 1..=N {
+            b.send_json(market(cid, "sell", 1)).await;
+        }
+    };
+    tokio::join!(buys, sells);
+    let (mut acks, mut rejects, mut bought) = (0u64, 0u64, 0i64);
+    while acks + rejects < N {
+        let r = report(&mut a).await;
+        match r.kind {
+            ReportKind::Ack => acks += 1,
+            ReportKind::Rejected => {
+                assert_eq!(r.reason, Some(Reason::PositionLimit), "{r:?}");
+                rejects += 1;
+            }
+            ReportKind::Fill | ReportKind::PartialFill => bought += r.last_qty,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    // Remaining fills for acked orders.
+    while let Some(ServerMsg::ExecReport(r)) =
+        a.try_recv(std::time::Duration::from_millis(300)).await
+    {
+        if matches!(r.kind, ReportKind::Fill | ReportKind::PartialFill) {
+            bought += r.last_qty;
+        }
+    }
+    assert!(acks <= 10, "acked {acks}");
+    assert!(bought <= 10, "bought {bought}");
+    assert!(rejects >= N - 10, "rejected {rejects}");
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_oldest_reports_to_the_maker_owner_and_releases_its_exposure() {
+    let srv = start(GatewayConfig {
+        risk: RiskConfig {
+            max_position: 10,
+            ..RiskConfig::disabled()
+        },
+        ..GatewayConfig::default()
+    })
+    .await;
+    let mut a = srv.ws("/ws").await;
+    let mut other = srv.ws("/ws").await;
+    let maker = rest_on(&mut a, limit(1, "sell", 100, 10)).await;
+    // Short exposure is full.
+    rejected(&mut a, limit(2, "sell", 101, 1), Reason::PositionLimit).await;
+    a.send_json(json!({"type": "new_order", "client_order_id": 3, "side": "buy", "order_type": "limit", "price": 100, "qty": 4, "stp": "cancel_oldest"}))
+        .await;
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let r = report(&mut a).await;
+        seen.push((r.kind, r.reason, r.order_id == Some(maker), r.leaves_qty));
+    }
+    assert!(
+        seen.contains(&(ReportKind::Cancelled, Some(Reason::SelfTrade), true, 0)),
+        "{seen:?}"
+    );
+    assert!(seen.iter().any(|s| s.0 == ReportKind::Ack), "{seen:?}");
+    // The other socket saw nothing about it.
+    assert!(other
+        .try_recv(std::time::Duration::from_millis(200))
+        .await
+        .is_none());
+    // The maker's 10 lots no longer count: short side is free again.
+    rest_on(&mut a, limit(4, "sell", 120, 10)).await;
+    srv.stop().await;
+}

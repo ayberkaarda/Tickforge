@@ -152,7 +152,12 @@ fn reports(v: serde_json::Value) -> Vec<ExecReport> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rest_order_entry_and_book_snapshot() {
-    let srv = start(GatewayConfig::default()).await;
+    let srv = start(GatewayConfig {
+        // One owner trades with itself here; self-trade prevention is off.
+        default_stp: gateway::protocol::StpMode::None,
+        ..GatewayConfig::default()
+    })
+    .await;
     let order = |cid, side: &str, price: i64, qty: i64| json!({"client_order_id": cid, "side": side, "order_type": "limit", "price": price, "qty": qty});
 
     let (status, body) = srv

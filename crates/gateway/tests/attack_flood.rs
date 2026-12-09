@@ -42,6 +42,8 @@ async fn a_client_that_stops_reading_is_closed_and_releases_its_slot() {
         snapshot_burst: 1000,
         snapshot_max_depth: 10_000,
         max_open_orders: 10_000,
+        // The far-away asks below are outside any price band around this book.
+        risk: gateway::RiskConfig::disabled(),
         ..GatewayConfig::default()
     })
     .await;
@@ -111,6 +113,8 @@ async fn a_client_that_stops_reading_is_closed_and_releases_its_slot() {
 async fn server_side_lag_is_visible_and_recoverable_for_raw_and_conflated() {
     let srv = start(GatewayConfig {
         md_buffer: 4,
+        // One owner trades with itself here; self-trade prevention is off.
+        default_stp: gateway::protocol::StpMode::None,
         ..GatewayConfig::default()
     })
     .await;
