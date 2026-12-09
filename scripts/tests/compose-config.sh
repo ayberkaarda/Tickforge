@@ -13,15 +13,22 @@ cd "$(dirname "$0")/../.."
 
 fails=0
 
+# Compose also reads deploy/.env unless given another env file; an empty one
+# keeps a local .env out of the rendered config.
+empty_env="$(mktemp)"
+trap 'rm -f "$empty_env"' EXIT
+
 # Prints "<host_ip> <published>" for the first port of a service, then the
 # service's GATEWAY_WS_PORT (or "-") on a second line.
 render() {
   local service="$1"
   shift
-  # Only the variables a case sets count, not the caller's environment.
+  # Only the variables a case sets count, not the caller's environment or a
+  # local deploy/.env.
   env -u TICKFORGE_PUBLISH_IP -u TICKFORGE_OTLP_PUBLISH_IP -u TICKFORGE_GATEWAY_PORT \
     -u TICKFORGE_WEB_PORT -u TICKFORGE_OTLP_PORT -u TICKFORGE_PUBLIC_WS "$@" \
-    docker compose -f deploy/docker-compose.yml --profile observability config --format json \
+    docker compose --env-file "$empty_env" -f deploy/docker-compose.yml \
+      --profile observability config --format json \
     | node -e '
       let s = "";
       process.stdin.on("data", (d) => (s += d)).on("end", () => {

@@ -44,11 +44,23 @@ health_ok() {
   fi
 }
 
+# The body goes to the parser through a file, byte for byte: a shell variable
+# would drop a NUL byte and hand the parser a different body.
+body_file="$(mktemp)"
+trap 'rm -f "$body_file"' EXIT
+
 expect_ok_status() {
   local name="$1" url="$2" body status=0
   wait_for "$url"
-  body="$(curl -fsS "$url")"
-  printf '%s' "$body" | health_ok || status=$?
+  curl -fsS "$url" >"$body_file"
+  body="$(tr -d '\0' <"$body_file")"
+  # No JSON text holds a raw NUL, and some jq versions stop reading at the
+  # first one, so it is refused before any parser sees the body.
+  if (($(wc -c <"$body_file") != $(tr -d '\0' <"$body_file" | wc -c))); then
+    echo "FAIL: $name health body contains a NUL byte: $body" >&2
+    return 1
+  fi
+  health_ok <"$body_file" || status=$?
   if ((status == 2)); then
     return 1
   elif ((status != 0)); then

@@ -37,15 +37,32 @@ get() {
   curl -fsS "$GATEWAY_URL$1" 2>/dev/null || true
 }
 
-# Let the bots trade for a moment so the journal has something in it.
+# Let the bots trade for a moment so the journal has something in it, and see
+# it grow: a journal left over from an earlier run would hold a written
+# sequence too, but one that this run's traffic does not move. The bots can
+# pause for a moment, so growth gets up to 20 s before the journal counts as
+# stale.
 sleep 5
-written="$(get /stats | field journal_written_seq)"
-if [[ -z "$written" ]]; then
+first="$(get /stats | field journal_written_seq)"
+written="$first"
+for _ in $(seq 1 20); do
+  [[ -n "$first" ]] || break
+  sleep 1
+  written="$(get /stats | field journal_written_seq)"
+  if [[ -z "$written" ]] || ((written > first)); then
+    break
+  fi
+done
+if [[ -z "$first" || -z "$written" ]]; then
   echo "FAIL: /stats reports no integer journal_written_seq; is the journal on?" >&2
   exit 1
 fi
 if ((written == 0)); then
   echo "FAIL: the journal had written nothing before the crash" >&2
+  exit 1
+fi
+if ((written <= first)); then
+  echo "FAIL: the journal's written sequence did not move from $first in 20 s; are the bots trading?" >&2
   exit 1
 fi
 echo "ok: journal written up to command $written before the crash"
