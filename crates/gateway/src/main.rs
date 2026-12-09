@@ -49,6 +49,7 @@ fn config_from_env() -> GatewayConfig {
             tracing::warn!(value = %v, "unknown TICKFORGE_ENGINE_IDLE, using the default");
         }
     }
+    config.apply_risk_env(|k| std::env::var(k).ok());
     config
 }
 
@@ -99,6 +100,8 @@ fn main() -> std::io::Result<()> {
             tracing::info!(
                 %addr,
                 bridge_busy_poll_ms = u64::try_from(config.bridge_busy_poll.as_millis()).unwrap_or(u64::MAX),
+                risk = ?config.risk,
+                default_stp = ?config.default_stp,
                 "gateway listening"
             );
             gateway::serve(listener, config, shutdown_signal()).await

@@ -6,8 +6,8 @@
 //! overflowing.
 
 use engine::{
-    BaselineBook, Book, Command, DenseBook, DenseConfig, Event, Limits, OrderId, OrderKind, Price,
-    Qty, Side,
+    AccountId, BaselineBook, Book, Command, DenseBook, DenseConfig, Event, Limits, OrderId,
+    OrderKind, Price, Qty, Side, StpMode,
 };
 
 fn limit(id: u64, side: Side, price: i64, qty: i64) -> Command {
@@ -18,6 +18,8 @@ fn limit(id: u64, side: Side, price: i64, qty: i64) -> Command {
             price: Price(price),
         },
         qty: Qty(qty),
+        account: AccountId(0),
+        stp: StpMode::None,
     }
 }
 

@@ -285,6 +285,7 @@ fn log_summary(accounts: &[Arc<Account>], fair: f64, trades: u64) {
             volume = s.volume,
             sent = s.sent,
             rejects = s.rejects,
+            rejects_by_reason = ?s.rejects_by_reason,
             disconnects = s.disconnects,
             connected = s.connected,
             "bot"

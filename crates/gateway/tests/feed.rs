@@ -81,7 +81,12 @@ impl GapClient {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_feed_messages_are_detected_and_resynced_from_snapshot() {
-    let srv = start(GatewayConfig::default()).await;
+    let srv = start(GatewayConfig {
+        // One owner trades with itself here; self-trade prevention is off.
+        default_stp: gateway::protocol::StpMode::None,
+        ..GatewayConfig::default()
+    })
+    .await;
     let mut ws = srv.ws("/ws").await;
     let snap = ws.subscribe(None).await;
     let mut client = GapClient {
@@ -150,7 +155,12 @@ async fn follow_raw(mut ws: Ws, target: u64, mut book: L2Book, mut last: u64) ->
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conflated_subscriber_gets_one_update_per_level_per_interval_and_same_book() {
     const INTERVAL_MS: u64 = 50;
-    let srv = start(GatewayConfig::default()).await;
+    let srv = start(GatewayConfig {
+        // One owner trades with itself here; self-trade prevention is off.
+        default_stp: gateway::protocol::StpMode::None,
+        ..GatewayConfig::default()
+    })
+    .await;
 
     let mut raw = srv.ws("/ws").await;
     let raw_snap = raw.subscribe(None).await;

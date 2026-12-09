@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use engine::{
-    spawn, Command, CommandSender, EngineConfig, EngineExit, EngineThread, EventReceiver,
-    IdleStrategy, OrderId, OrderKind, Price, Qty, SendError, Side,
+    spawn, AccountId, Command, CommandSender, EngineConfig, EngineExit, EngineThread,
+    EventReceiver, IdleStrategy, OrderId, OrderKind, Price, Qty, SendError, Side, StpMode,
 };
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -34,6 +34,8 @@ fn limit(id: u64) -> Command {
             price: Price(100 + (id % 5) as i64),
         },
         qty: Qty(1),
+        account: AccountId(0),
+        stp: StpMode::None,
     }
 }
 

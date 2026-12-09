@@ -35,6 +35,28 @@ pub struct NewOrderReq {
     pub qty: i64,
 }
 
+/// Self-trade prevention mode of an order (the engine's type): what happens
+/// when it would trade against a resting order of the same account. Wire
+/// names: `none`, `cancel_newest`, `cancel_oldest`, `cancel_both`.
+pub use engine::StpMode;
+
+/// `new_order` as sent on `/ws` (JSON) and `POST /orders`: [`NewOrderReq`]
+/// plus an optional self-trade prevention mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewOrderMsg {
+    #[serde(flatten)]
+    pub order: NewOrderReq,
+    /// `None` (field absent or `null`) uses the gateway's `default_stp`.
+    #[serde(default)]
+    pub stp: Option<StpMode>,
+}
+
+impl From<NewOrderReq> for NewOrderMsg {
+    fn from(order: NewOrderReq) -> Self {
+        Self { order, stp: None }
+    }
+}
+
 /// Cancel a resting order owned by the sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelReq {
@@ -71,7 +93,7 @@ pub struct SubscribeReq {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
-    NewOrder(NewOrderReq),
+    NewOrder(NewOrderMsg),
     Cancel(CancelReq),
     Amend(AmendReq),
     Subscribe(SubscribeReq),
@@ -89,6 +111,10 @@ pub enum BinClientMsg {
     Cancel(CancelReq),
     Amend(AmendReq),
     Ping,
+    /// A new order with an explicit self-trade prevention mode. (A plain
+    /// `NewOrder` uses the gateway's `default_stp`.) Appended last so the
+    /// postcard indices of the other variants are unchanged.
+    NewOrderStp(NewOrderReq, StpMode),
 }
 
 /// What an execution report says happened.
@@ -133,11 +159,22 @@ pub enum Reason {
     ShuttingDown,
     // Engine rejects that can still happen after gateway validation.
     DuplicateId,
+    // Pre-trade risk (appended: postcard encodes variants by index).
+    /// Order (or amend) quantity above the risk limit `max_order_size`.
+    MaxOrderSize,
+    /// Quantity times price above `max_notional`.
+    MaxNotional,
+    /// Price (or a market order's estimated sweep) outside the price band.
+    PriceBand,
+    /// Could take the account's long or short exposure past `max_position`.
+    PositionLimit,
+    /// Cancel reason: self-trade prevention removed the order.
+    SelfTrade,
 }
 
 impl Reason {
     /// Every reason, in declaration order (`ALL[r as usize] == r`).
-    pub const ALL: [Reason; 14] = [
+    pub const ALL: [Reason; 19] = [
         Reason::UserRequested,
         Reason::NoLiquidity,
         Reason::InvalidQty,
@@ -152,7 +189,29 @@ impl Reason {
         Reason::TooManyOrders,
         Reason::ShuttingDown,
         Reason::DuplicateId,
+        Reason::MaxOrderSize,
+        Reason::MaxNotional,
+        Reason::PriceBand,
+        Reason::PositionLimit,
+        Reason::SelfTrade,
     ];
+
+    /// Reasons that come from the pre-trade risk checks.
+    pub const RISK: [Reason; 4] = [
+        Reason::MaxOrderSize,
+        Reason::MaxNotional,
+        Reason::PriceBand,
+        Reason::PositionLimit,
+    ];
+
+    /// A reason on `cancelled` reports, not a reject.
+    #[must_use]
+    pub const fn is_cancel(self) -> bool {
+        matches!(
+            self,
+            Reason::UserRequested | Reason::NoLiquidity | Reason::SelfTrade
+        )
+    }
 
     /// The wire name (same as the JSON encoding).
     #[must_use]
@@ -172,6 +231,11 @@ impl Reason {
             Reason::TooManyOrders => "too_many_orders",
             Reason::ShuttingDown => "shutting_down",
             Reason::DuplicateId => "duplicate_id",
+            Reason::MaxOrderSize => "max_order_size",
+            Reason::MaxNotional => "max_notional",
+            Reason::PriceBand => "price_band",
+            Reason::PositionLimit => "position_limit",
+            Reason::SelfTrade => "self_trade",
         }
     }
 }
@@ -300,6 +364,9 @@ pub enum ErrorCode {
     /// The message is not available on this endpoint (e.g. text on `/ws/bin`).
     Unsupported,
     ShuttingDown,
+    /// The per-IP account cap is reached (`POST /accounts`, or a session that
+    /// would need an ephemeral account).
+    AccountLimit,
 }
 
 /// An error about a client message; the connection stays open.
@@ -338,7 +405,25 @@ pub struct OrderResponse {
     pub reports: Vec<ExecReport>,
 }
 
-/// Body of `POST /session`.
+/// Body of `POST /accounts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountResponse {
+    /// Bind sessions with it: `/ws?account_key=<key>`, `/ws/bin?account_key=<key>`
+    /// or `POST /session {"account_key": "<key>"}`. Keep it secret.
+    pub account_key: String,
+    /// The account expires after this many seconds without a bound session.
+    pub idle_timeout_s: u64,
+}
+
+/// Optional body of `POST /session`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRequest {
+    /// Trade on this named account; absent: an ephemeral account for the session.
+    #[serde(default)]
+    pub account_key: Option<String>,
+}
+
+/// Body of `POST /session` (response).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionResponse {
     /// Send as `Authorization: Bearer <token>` on the order endpoints.
@@ -358,7 +443,7 @@ pub struct LatencyStats {
 }
 
 /// Body of `GET /stats`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatsResponse {
     /// Commands sent to the engine since start.
     pub commands_total: u64,
@@ -378,6 +463,10 @@ pub struct StatsResponse {
     pub engine_seq: u64,
     pub connections: usize,
     pub md_subscribers: usize,
+    /// Rejected requests since start, by reason (every reject reason, zeros
+    /// included). Absent in responses of older gateways.
+    #[serde(default)]
+    pub rejects: std::collections::BTreeMap<String, u64>,
 }
 
 #[cfg(test)]
@@ -403,14 +492,29 @@ mod tests {
         .unwrap();
         assert_eq!(
             msg,
-            ClientMsg::NewOrder(NewOrderReq {
-                client_order_id: 7,
-                side: Side::Buy,
-                order_type: OrderType::Limit,
-                price: Some(100),
-                qty: 5,
+            ClientMsg::NewOrder(NewOrderMsg {
+                order: NewOrderReq {
+                    client_order_id: 7,
+                    side: Side::Buy,
+                    order_type: OrderType::Limit,
+                    price: Some(100),
+                    qty: 5,
+                },
+                stp: None,
             })
         );
+        let stp: ClientMsg = serde_json::from_str(
+            r#"{"type":"new_order","client_order_id":8,"side":"sell","order_type":"market","qty":2,"stp":"cancel_both"}"#,
+        )
+        .unwrap();
+        let ClientMsg::NewOrder(m) = stp else {
+            panic!("{stp:?}")
+        };
+        assert_eq!(m.stp, Some(StpMode::CancelBoth));
+        assert_eq!(m.order.price, None);
+        let back = serde_json::to_value(stp).unwrap();
+        assert_eq!(back["stp"], "cancel_both");
+        assert_eq!(back["type"], "new_order");
         let sub: ClientMsg = serde_json::from_str(r#"{"type":"subscribe"}"#).unwrap();
         assert_eq!(
             sub,
@@ -431,6 +535,20 @@ mod tests {
         });
         let bytes = postcard::to_allocvec(&msg).unwrap();
         assert_eq!(postcard::from_bytes::<BinClientMsg>(&bytes).unwrap(), msg);
+        // Existing variants keep their index: NewOrder is still 0.
+        assert_eq!(bytes[0], 0);
+        let stp = BinClientMsg::NewOrderStp(
+            NewOrderReq {
+                client_order_id: 2,
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                price: Some(10),
+                qty: 1,
+            },
+            StpMode::CancelOldest,
+        );
+        let bytes = postcard::to_allocvec(&stp).unwrap();
+        assert_eq!(postcard::from_bytes::<BinClientMsg>(&bytes).unwrap(), stp);
 
         let out = BinServerMsg::ExecReport(ExecReport::rejected(Some(4), 1, Reason::Overloaded));
         let bytes = postcard::to_allocvec(&out).unwrap();

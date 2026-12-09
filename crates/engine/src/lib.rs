@@ -30,4 +30,4 @@ pub use runtime::{
     spawn, spawn_with, CommandSender, Engine, EngineConfig, EngineExit, EngineThread,
     EventReceiver, IdleStrategy, SendError, SeqEvent, Sequencer,
 };
-pub use types::{OrderId, OrderKind, Price, Qty, Side};
+pub use types::{AccountId, OrderId, OrderKind, Price, Qty, Side, StpMode};

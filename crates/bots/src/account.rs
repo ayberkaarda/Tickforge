@@ -1,5 +1,6 @@
 //! Per-bot inventory, cash and counters, updated from execution reports.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use engine::Side;
@@ -21,6 +22,9 @@ pub struct AccountState {
     pub received: u64,
     /// Rejected requests and error replies.
     pub rejects: u64,
+    /// Rejects per wire reason (`price_band`, `position_limit`, ...), plus
+    /// `self_trade` for orders cancelled by self-trade prevention.
+    pub rejects_by_reason: BTreeMap<String, u64>,
     /// Connections lost while the bot wanted to stay connected.
     pub disconnects: u64,
     /// Currently connected to the gateway.

@@ -9,12 +9,15 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use super::{reject, Depth, InvariantViolation, LevelView, Limits, OrderView};
 use crate::messages::{CancelReason, Command, Event, RejectReason};
-use crate::types::{OrderId, OrderKind, Price, Qty, Side};
+use crate::types::{AccountId, OrderId, OrderKind, Price, Qty, Side, StpMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RestingOrder {
     id: OrderId,
     qty: Qty,
+    account: AccountId,
+    /// Applies when this order is amended into a crossing price.
+    stp: StpMode,
 }
 
 /// FIFO queue of resting orders at one price, with its cached total.
@@ -45,6 +48,15 @@ impl Level {
         self.total -= order.qty;
         order
     }
+}
+
+/// The incoming side of a match: a new order, or an amended one re-entering.
+#[derive(Debug, Clone, Copy)]
+struct Taker {
+    id: OrderId,
+    side: Side,
+    account: AccountId,
+    stp: StpMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +108,19 @@ impl BaselineBook {
                 side,
                 kind,
                 qty,
-            } => self.new_order(id, side, kind, qty, out),
+                account,
+                stp,
+            } => self.new_order(
+                Taker {
+                    id,
+                    side,
+                    account,
+                    stp,
+                },
+                kind,
+                qty,
+                out,
+            ),
             Command::Cancel { id } => self.cancel(id, out),
             Command::Amend {
                 id,
@@ -263,14 +287,8 @@ impl BaselineBook {
 
     // ---------------------------------------------------------------- commands
 
-    fn new_order(
-        &mut self,
-        id: OrderId,
-        side: Side,
-        kind: OrderKind,
-        qty: Qty,
-        out: &mut Vec<Event>,
-    ) {
+    fn new_order(&mut self, taker: Taker, kind: OrderKind, qty: Qty, out: &mut Vec<Event>) {
+        let Taker { id, side, .. } = taker;
         if self.index.contains_key(&id) {
             return reject(id, RejectReason::DuplicateId, out);
         }
@@ -294,10 +312,16 @@ impl BaselineBook {
             kind,
             qty,
         });
-        let remaining = self.match_incoming(id, side, limit, qty, out);
-        if remaining.is_positive() {
+        let (remaining, stopped) = self.match_incoming(taker, limit, qty, out);
+        if stopped {
+            out.push(Event::Cancelled {
+                id,
+                remaining,
+                reason: CancelReason::SelfTrade,
+            });
+        } else if remaining.is_positive() {
             match limit {
-                Some(price) => self.rest(id, side, price, remaining, out),
+                Some(price) => self.rest(taker, price, remaining, out),
                 None => out.push(Event::Cancelled {
                     id,
                     remaining,
@@ -350,8 +374,11 @@ impl BaselineBook {
                 level.orders[pos].qty = new_qty;
                 level.total -= current - new_qty;
             } else {
-                level.remove_at(pos);
-                level.push_back(RestingOrder { id, qty: new_qty });
+                let order = level.remove_at(pos);
+                level.push_back(RestingOrder {
+                    qty: new_qty,
+                    ..order
+                });
             }
             let total = level.total;
             out.push(Event::Amended {
@@ -379,10 +406,24 @@ impl BaselineBook {
             qty: new_qty,
             priority_kept: false,
         });
-        self.remove_resting(id, out);
-        let remaining = self.match_incoming(id, loc.side, Some(price), new_qty, out);
-        if remaining.is_positive() {
-            self.rest(id, loc.side, price, remaining, out);
+        let (_, order) = self
+            .remove_resting(id, out)
+            .expect("the order was found above");
+        let taker = Taker {
+            id,
+            side: loc.side,
+            account: order.account,
+            stp: order.stp,
+        };
+        let (remaining, stopped) = self.match_incoming(taker, Some(price), new_qty, out);
+        if stopped {
+            out.push(Event::Cancelled {
+                id,
+                remaining,
+                reason: CancelReason::SelfTrade,
+            });
+        } else if remaining.is_positive() {
+            self.rest(taker, price, remaining, out);
         }
     }
 
@@ -411,15 +452,21 @@ impl BaselineBook {
 
     /// Match an incoming order against the opposite side until it is filled or
     /// the best opposite price no longer satisfies `limit` (`None` = market).
-    /// Returns the unfilled quantity.
+    /// Returns the unfilled quantity, and `true` when self-trade prevention
+    /// stopped the order (its remainder must then be cancelled, not rested).
     fn match_incoming(
         &mut self,
-        taker_id: OrderId,
-        side: Side,
+        taker: Taker,
         limit: Option<Price>,
         mut qty: Qty,
         out: &mut Vec<Event>,
-    ) -> Qty {
+    ) -> (Qty, bool) {
+        let Taker {
+            id: taker_id,
+            side,
+            account,
+            stp,
+        } = taker;
         let maker_side = side.opposite();
         let (book, index) = match maker_side {
             Side::Buy => (&mut self.bids, &mut self.index),
@@ -443,10 +490,30 @@ impl BaselineBook {
             }
 
             let level = entry.get_mut();
+            let mut changed = false;
+            let mut stopped = false;
             while qty.is_positive() {
                 let Some(maker) = level.orders.front_mut() else {
                     break;
                 };
+                if stp != StpMode::None && maker.account == account {
+                    if stp != StpMode::CancelNewest {
+                        let maker = level.remove_at(0);
+                        index.remove(&maker.id);
+                        out.push(Event::Cancelled {
+                            id: maker.id,
+                            remaining: maker.qty,
+                            reason: CancelReason::SelfTrade,
+                        });
+                        changed = true;
+                    }
+                    if stp != StpMode::CancelOldest {
+                        stopped = true;
+                        break;
+                    }
+                    continue;
+                }
+                changed = true;
                 let fill = qty.min(maker.qty);
                 maker.qty -= fill;
                 level.total -= fill;
@@ -465,22 +532,39 @@ impl BaselineBook {
                 }
             }
 
-            out.push(Event::BookDelta {
-                side: maker_side,
-                price,
-                qty: level.total,
-            });
+            // A level left untouched (stopped at its first order) gets no delta.
+            if changed {
+                out.push(Event::BookDelta {
+                    side: maker_side,
+                    price,
+                    qty: level.total,
+                });
+            }
             if level.orders.is_empty() {
                 entry.remove();
             }
+            if stopped {
+                return (qty, true);
+            }
         }
-        qty
+        (qty, false)
     }
 
     /// Append an order to the tail of its level and publish the new level total.
-    fn rest(&mut self, id: OrderId, side: Side, price: Price, qty: Qty, out: &mut Vec<Event>) {
+    fn rest(&mut self, taker: Taker, price: Price, qty: Qty, out: &mut Vec<Event>) {
+        let Taker {
+            id,
+            side,
+            account,
+            stp,
+        } = taker;
         let level = self.side_mut(side).entry(price).or_default();
-        level.push_back(RestingOrder { id, qty });
+        level.push_back(RestingOrder {
+            id,
+            qty,
+            account,
+            stp,
+        });
         let total = level.total;
         self.index.insert(id, Location { side, price });
         out.push(Event::BookDelta {
@@ -552,6 +636,8 @@ mod tests {
                 side: Side::Buy,
                 kind: OrderKind::Limit { price: Price(100) },
                 qty: Qty(5),
+                account: AccountId(0),
+                stp: StpMode::None,
             },
             &mut out,
         );
@@ -585,6 +671,8 @@ mod tests {
         level.push_back(RestingOrder {
             id: OrderId(2),
             qty: Qty(1),
+            account: AccountId(0),
+            stp: StpMode::None,
         });
         book.asks.insert(Price(99), level);
         book.index.insert(

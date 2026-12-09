@@ -22,14 +22,16 @@ use engine::Side;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::{Interval, MissedTickBehavior};
 
+use crate::accounts::AccountLease;
 use crate::bridge::{BridgeMsg, Owner, Session, Submission};
 use crate::config::Request;
 use crate::limits::RateLimiter;
 use crate::md::MdEvent;
 use crate::protocol::{
     BinClientMsg, BinServerMsg, ClientMsg, ConflatedMsg, ErrorCode, ErrorMsg, ExecReport,
-    LevelUpdate, Reason, ServerMsg, SubscribeReq, TradeMsg,
+    LevelUpdate, NewOrderMsg, Reason, ServerMsg, SubscribeReq, TradeMsg,
 };
+use crate::sessions::Ended;
 use crate::stats::CommandKind;
 use crate::{telemetry, AppState};
 use tracing::Instrument;
@@ -230,6 +232,8 @@ struct Conn {
     enc: Encoding,
     ip: IpAddr,
     session: Arc<Session>,
+    /// The account this socket trades on; released when the socket ends.
+    account: AccountLease,
     limiter: RateLimiter,
     snapshots: RateLimiter,
     /// A coalesced snapshot request waiting for the snapshot bucket.
@@ -244,6 +248,7 @@ pub(crate) async fn serve_socket(
     enc: Encoding,
     ip: IpAddr,
     slot: ConnSlot,
+    account: AccountLease,
 ) {
     let span = tracing::info_span!(
         parent: None,
@@ -252,7 +257,7 @@ pub(crate) async fn serve_socket(
         encoding = ?enc,
     );
     telemetry::stamp(&span);
-    serve_socket_inner(socket, state, enc, ip, slot)
+    serve_socket_inner(socket, state, enc, ip, slot, account)
         .instrument(span)
         .await;
 }
@@ -263,6 +268,7 @@ async fn serve_socket_inner(
     enc: Encoding,
     ip: IpAddr,
     _slot: ConnSlot,
+    account: AccountLease,
 ) {
     let config = *state.config;
     let (session, mut reports) = Session::new(
@@ -281,6 +287,7 @@ async fn serve_socket_inner(
         enc,
         ip,
         session,
+        account,
     };
     let mut sub: Option<Subscription> = None;
     let mut last_seen = Instant::now();
@@ -390,12 +397,14 @@ async fn serve_socket_inner(
     }
     drop(sub);
     drop(socket);
-    if conn.state.config.cancel_on_disconnect && !conn.state.sockets_closing.is_cancelled() {
-        let _ = conn
-            .state
-            .bridge
-            .send(BridgeMsg::OwnerClosed(conn.session.id))
-            .await;
+    if !conn.state.sockets_closing.is_cancelled() {
+        let ended = Ended {
+            owner: conn.session.id,
+            account: conn.account.id,
+            ephemeral: conn.account.is_ephemeral(),
+        };
+        let cancel = conn.state.config.cancel_on_disconnect;
+        conn.state.session_ended(ended, cancel).await;
     }
     tracing::debug!(session = conn.session.id, "socket closed");
 }
@@ -404,6 +413,7 @@ impl Conn {
     fn owner(&self) -> Owner {
         Owner {
             id: self.session.id,
+            account: self.account.id,
             session: Some(self.session.clone()),
         }
     }
@@ -511,7 +521,11 @@ impl Conn {
             (Encoding::Binary, Message::Binary(bytes)) => {
                 postcard::from_bytes::<BinClientMsg>(&bytes)
                     .map(|m| match m {
-                        BinClientMsg::NewOrder(r) => ClientMsg::NewOrder(r),
+                        BinClientMsg::NewOrder(r) => ClientMsg::NewOrder(r.into()),
+                        BinClientMsg::NewOrderStp(order, stp) => ClientMsg::NewOrder(NewOrderMsg {
+                            order,
+                            stp: Some(stp),
+                        }),
                         BinClientMsg::Cancel(r) => ClientMsg::Cancel(r),
                         BinClientMsg::Amend(r) => ClientMsg::Amend(r),
                         BinClientMsg::Ping => ClientMsg::Ping,
@@ -534,9 +548,9 @@ impl Conn {
             Err(e) => return self.error(socket, ErrorCode::Malformed, e).await,
         };
         match msg {
-            ClientMsg::NewOrder(req) => {
-                let checked = self.state.config.validate_new(&req);
-                self.order(socket, checked, Some(req.client_order_id), None)
+            ClientMsg::NewOrder(NewOrderMsg { order, stp }) => {
+                let checked = self.state.config.validate_new(&order, stp);
+                self.order(socket, checked, Some(order.client_order_id), None)
                     .await
             }
             ClientMsg::Cancel(req) => {

@@ -39,15 +39,16 @@ WS / REST tasks --(bounded queue)--> bridge thread --[SPSC ring]--> engine threa
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | `{"status":"ok"}` (not rate limited) |
-| POST | `/session` | New REST session: `201 {"token":"<64 hex>","idle_timeout_s":900}` |
+| POST | `/accounts` | New named account: `201 {"account_key":"<64 hex>","idle_timeout_s":1800}` |
+| POST | `/session` | New REST session (optional body `{"account_key":"..."}`): `201 {"token":"<64 hex>","idle_timeout_s":900}` |
 | DELETE | `/session` | End the session (`Authorization` header); its orders are cancelled. `204` |
-| POST | `/orders` | New order (body: `NewOrder` without `type`). Returns `{"reports":[...]}` |
+| POST | `/orders` | New order (body: `NewOrder` without `type`, `stp` optional). Returns `{"reports":[...]}` |
 | DELETE | `/orders/{order_id}` | Cancel. Returns `{"reports":[...]}` |
 | PATCH | `/orders/{order_id}` | Amend (body `{"price": 101 or null, "qty": 5}`). Returns `{"reports":[...]}` |
 | GET | `/book?depth=N` | L2 snapshot, `N` levels per side (default 20, max 10000) |
 | GET | `/stats` | Throughput and latency (section 8) |
-| GET (upgrade) | `/ws` | JSON WebSocket: order entry, exec reports, market data |
-| GET (upgrade) | `/ws/bin` | Binary WebSocket (postcard): order entry and exec reports |
+| GET (upgrade) | `/ws` (`?account_key=...` optional) | JSON WebSocket: order entry, exec reports, market data |
+| GET (upgrade) | `/ws/bin` (`?account_key=...` optional) | Binary WebSocket (postcard): order entry and exec reports |
 
 The three `/orders` endpoints require `Authorization: Bearer <token>` from
 `POST /session`; without a valid token they return `401 unauthorized`. Tokens
@@ -57,11 +58,47 @@ them, and gets the same `404 unknown_order` as for an id that does not exist.
 A session unused for `rest_session_idle` (15 min) expires; expiry and
 `DELETE /session` cancel all its live orders.
 
+### Accounts
+
+Risk limits, positions and self-trade prevention are kept per **account**.
+Orders still belong to the session that placed them (only it can cancel or
+amend them, and cancel-on-disconnect is per session), but they trade on, and
+count against, the session's account.
+
+- `POST /accounts` creates a **named account** and returns its
+  `account_key` (256 bits from the OS random source; treat it as a secret).
+- A session binds to it when it starts: a WebSocket with
+  `GET /ws?account_key=<key>` (or `/ws/bin?account_key=<key>`), a REST session
+  with `POST /session` and body `{"account_key":"<key>"}`. Any number of
+  sessions can bind to one account; they share its limits and position, and
+  STP treats their orders as one account's. An unknown or expired key is
+  refused: `401 unauthorized` (for a WebSocket, the upgrade fails).
+- A named account lives on while sessions are bound to it, and expires after
+  `account_idle` (30 min, `TICKFORGE_ACCOUNT_IDLE_S`) with none. Expiry
+  cancels nothing by itself (its sessions' own cancel-on-disconnect already
+  ran); its position is forgotten once its last order has left the book.
+- A session that does not bind gets an **ephemeral account** of its own,
+  which ends with the session (today's behaviour for clients that never call
+  `/accounts`).
+- `max_accounts_per_ip` (128, `TICKFORGE_MAX_ACCOUNTS_PER_IP`) caps the
+  accounts per client IP: named accounts until they expire, plus the
+  ephemeral accounts of live unbound sessions. Over the cap, `POST /accounts`,
+  an unbound `POST /session` and an unbound WebSocket upgrade get
+  `503 account_limit`. The default leaves room for one ephemeral account per
+  socket of a full per-IP socket budget (64) plus REST sessions and named
+  accounts. REST sessions are capped per IP as well
+  (`max_rest_sessions_per_ip`, 64; `503 connection_limit`).
+
+Self-service accounts cannot stop one person from opening up to the cap (and
+more from several addresses), each with its own limits: the cap bounds how far
+limits multiply, it does not tie an account to a person. A real venue gates
+account creation behind onboarding and identity checks.
+
 Every route except `/health` counts against the caller IP's rate limit
 (section 6): `429 rate_limited` when exceeded.
 
 REST status codes for order requests (decided by the first report): `200`
-processed, `422` rejected (validation, order cap or engine), `404` unknown or
+processed, `422` rejected (validation, order cap, pre-trade risk or engine), `404` unknown or
 not-owned order, `503` overloaded or shutting down, `504` engine did not answer
 within `rest_timeout`, `400` malformed JSON, `413` body over `max_message_bytes`.
 
@@ -77,6 +114,7 @@ Client messages on `/ws` are JSON objects tagged by `"type"`:
 ```json
 {"type":"new_order","client_order_id":1,"side":"buy","order_type":"limit","price":100,"qty":5}
 {"type":"new_order","client_order_id":2,"side":"sell","order_type":"market","qty":3}
+{"type":"new_order","client_order_id":3,"side":"buy","order_type":"limit","price":99,"qty":5,"stp":"cancel_oldest"}
 {"type":"cancel","order_id":17}
 {"type":"amend","order_id":17,"price":101,"qty":4}
 {"type":"subscribe","conflate_ms":50}
@@ -104,6 +142,124 @@ Client messages on `/ws` are JSON objects tagged by `"type"`:
 - An owner may have at most `max_open_orders` (1000) live orders, counting
   orders sent but not yet acknowledged; more are rejected with
   `too_many_orders`.
+- `stp` (optional) is the order's self-trade prevention mode: `none`,
+  `cancel_newest`, `cancel_oldest` or `cancel_both`. Absent or `null` means the
+  gateway's `default_stp`: `cancel_newest`, so same-account wash trades do not
+  print unless an order asks for `none`. See
+  [Self-trade prevention](#self-trade-prevention).
+
+### Pre-trade risk
+
+Every new order and amend passes the risk checks below after validation and
+before it reaches the engine. A failing check rejects the request with the
+reason shown, the order never reaches the engine (`engine_seq` 0, `order_id`
+`null` for a new order) and nothing changes. Cancels are never checked.
+
+The **account** is the session's account (see [Accounts](#accounts)): a named
+account shared by every session bound to it, or the session's own ephemeral
+account. Each limit is configurable through the environment; `0` disables it.
+
+| Check | Reason | Default | Environment |
+|---|---|---|---|
+| Order size: `qty` (or an amend's new `qty`) `<= max_order_size` | `max_order_size` | 100,000 lots | `TICKFORGE_RISK_MAX_ORDER_SIZE` |
+| Notional: `qty x price <= max_notional` (ticks x lots) | `max_notional` | 1,000,000,000 | `TICKFORGE_RISK_MAX_NOTIONAL` |
+| Price band around the reference price | `price_band` | 500 bp, at least 50 ticks | `TICKFORGE_RISK_PRICE_BAND_BPS`, `TICKFORGE_RISK_PRICE_BAND_TICKS` |
+| Position: long and short exposure `<= max_position` | `position_limit` | 100,000 lots | `TICKFORGE_RISK_MAX_POSITION` |
+
+`TICKFORGE_STP_DEFAULT` sets `default_stp` (default `cancel_newest`). The
+gateway refuses to start with a band that could round to zero width: when
+either band setting is non-zero, `price_band_ticks` must be at least 1 (both
+`0` disables the band). Checks run in the order size,
+band, notional, position; the first failure is reported. `qty_too_large` (the
+protocol cap `max_order_qty`, 1,000,000) is checked earlier and is not a risk
+limit.
+
+**Price band.** The reference price is the mid of the best bid and best ask
+(rounded down) when the book is two-sided; otherwise the price of the last
+trade between two **different** accounts. Trades where maker and taker share an
+account never move the reference, so an account cannot walk the band by
+trading with itself. With a one-sided or empty book and no such trade there is
+no reference and no band. The band's half-width is the larger of
+`price_band_bps` of the reference and `price_band_ticks`; a limit price
+further than that from the reference, on either side, is rejected. Amends: see
+below.
+
+**Market orders.** A market order has no price, so the gateway estimates its
+sweep on the book as of the last engine event it has processed: it walks the
+opposite side until the order's quantity is covered (quantity beyond the
+visible book is priced at the last visible level). The order is rejected with
+`price_band` if that walk would reach a level outside the band, and with
+`max_notional` if the estimated cost (sum of level price x quantity taken)
+exceeds the limit. Without a reference price the band is anchored at the best
+opposite price; with an empty opposite side there is nothing to check (the
+engine cancels the order `no_liquidity`). The estimate does not see commands
+still queued in the engine ahead of the order, so for market orders the band is
+a guard on the visible book rather than a hard price limit; limit orders are
+checked exactly.
+
+**Position.** Per account the gateway tracks the net position from fills
+only, and the open quantity of every live order per side, counted from the
+moment the order is sent to the engine (so unacknowledged and market orders
+count) until it fills, is cancelled or is rejected:
+
+- long exposure = position + open buy quantity
+- short exposure = -position + open sell quantity
+
+A buy is accepted only if long exposure + `qty <= max_position`, a sell only if
+short exposure + `qty <= max_position`. So the limit covers the position plus
+everything resting on the side that would grow it; orders that reduce the
+position use the other side's room (a long account can always sell its
+position down while its short exposure allows). A fill moves quantity from open
+to position and never raises an exposure, which keeps the check exact although
+some events are still on their way from the engine.
+
+**Amends.** An amend that **raises** the quantity (above the open quantity
+the gateway knows), at the same or a new price, is checked like a new order at
+the resulting price: size, band, notional and position. The engine sets the
+order's open quantity to the new `qty` whenever it applies the amend, possibly
+after fills the gateway has not seen yet, so while such an amend is in flight
+it counts `qty - 1` lots on top of the order's current open quantity (the
+worst case) and is accepted only if that fits. An amend that **lowers** (or
+keeps) the quantity is never refused for position and reserves nothing; if it
+moves the price, the new price is checked against the band and the notional.
+Because it is not reserved, a lowering amend that races fills can take the
+exposure past the limit by at most the lots filled in that window (fewer than
+the new `qty`); this is the price of always letting an account cut size.
+
+An ephemeral account's state goes away with its session once its last order
+has left the book; a named account keeps its position across reconnects and
+sessions until it expires.
+
+**Defaults and the demo bots.** Each bot creates one named account at
+start and binds its order socket to it, re-binding the same key on reconnect;
+market-data sockets stay unbound (about 10 accounts from one address, well
+under the 128 cap). The defaults are far above what the demo bots
+do: makers quote at most a few hundred lots per side within a few dozen ticks
+of a 10,000-tick fair value, takers send up to 60 lots, and the whale's
+3-5 level sweeps are a few thousand lots at most (well inside 5% of the
+reference and the notional limit at that price). A whale sweep is a market
+order, so the band applies to its estimated sweep; at the default 500 bp it
+never binds for sweeps through the 3-5 best levels.
+
+**Concurrency.** Checks, exposure bookkeeping and sending to the engine all
+happen on the bridge thread, the single point where commands are ordered:
+there is no gap between checking an order and sending it in which another
+order could use the same room.
+
+Rejects are counted per reason in the `tickforge.rejects` metric (attribute
+`reason`) and in `/stats` (`rejects`, section 8).
+
+### Self-trade prevention
+
+Each new order may name a mode in `stp` (`none`, `cancel_newest`,
+`cancel_oldest`, `cancel_both`); absent or `null` means `default_stp`
+(`cancel_newest`). The gateway tags every order with its session's account, so
+prevention applies between all orders of one account, across every session
+bound to it. The
+engine rule is under [Matching rules](#matching-rules) (**Self-trade
+prevention**); an order removed by it gets a `cancelled` report with reason
+`self_trade`, sent to its owner, and its open quantity stops counting toward
+the position limit.
 
 ### Matching rules
 
@@ -142,6 +298,24 @@ trades at any price. Every trade prints at the **maker's** resting price with
 the incoming order as aggressor. After each price level the incoming order
 touches, one `BookDelta` reports that level's new total (`0` when it emptied).
 
+**Self-trade prevention.** A new order carries an `account` and an STP mode
+(`stp`, `none` by default). When the next resting order it would trade with has
+the same account and its mode is not `none`, the mode applies instead of the
+trade. `stp: "cancel_newest"`: the incoming order stops and its remainder is
+cancelled (`Cancelled { reason: SelfTrade }`, reported as `self_trade`), even
+for a limit order; it never rests. `stp: "cancel_oldest"`: the resting order is
+cancelled with its whole open quantity (`Cancelled { reason: SelfTrade }`, in
+the place its trade would have been) and matching continues.
+`stp: "cancel_both"`: the resting order is cancelled, then the incoming order
+stops as for `cancel_newest`. Only the incoming order's mode counts. A resting
+order keeps its account and mode, and they apply when an amend to a new price
+makes it cross. Each level the incoming order changed gets its one `BookDelta`
+after its trades and cancels. A level where it stopped at the very first order
+is unchanged and gets none. The incoming order's own `SelfTrade` cancel is
+always the last event of the command. A market order that runs out of
+liquidity after `cancel_oldest` removals is still `NoLiquidity`. Ids freed by
+these cancels can be reused. See ADR 0004.
+
 **Remainders.** A limit remainder rests at the tail of its level, followed by a
 `BookDelta` for that level. A market remainder never rests: it is cancelled
 with `Cancelled { reason: NoLiquidity }`.
@@ -175,15 +349,16 @@ crosses, and any remainder rests at the tail of the new level.
 | `ack` | engine accepted a new order | limit price (`null` for market) | 0 | order qty |
 | `partial_fill` | a trade, order still open | trade price | traded qty | open qty |
 | `fill` | a trade that completes the order | trade price | traded qty | 0 |
-| `cancelled` | user cancel, or market order out of liquidity | limit price | 0 | 0 |
+| `cancelled` | user cancel, market order out of liquidity, or self-trade prevention | limit price | 0 | 0 |
 | `rejected` | request refused, nothing changed | `null` | 0 | 0 |
 | `amended` | amend applied | new price | 0 | new open qty |
 
-`reason` is set on `cancelled` (`user_requested`, `no_liquidity`) and
-`rejected` (`invalid_qty`, `invalid_price`, `missing_price`, `unexpected_price`,
-`qty_too_large`, `price_out_of_range`, `unknown_order`, `too_many_orders`,
-`overloaded`,
-`shutting_down`, `duplicate_id`). `engine_seq` is the engine sequence number of
+`reason` is set on `cancelled` (`user_requested`, `no_liquidity`,
+`self_trade`) and `rejected` (`invalid_qty`, `invalid_price`, `missing_price`,
+`unexpected_price`, `qty_too_large`, `price_out_of_range`, `unknown_order`,
+`too_many_orders`, `overloaded`, `shutting_down`, `duplicate_id`, and the
+pre-trade risk reasons `max_order_size`, `max_notional`, `price_band`,
+`position_limit`). `engine_seq` is the engine sequence number of
 the command that produced the report (0 for gateway-local rejects). `order_id`
 is `null` only on a new order rejected before an id was assigned.
 
@@ -269,7 +444,9 @@ conflated) and starts with a new snapshot.
 
 Binary frames, each one [postcard](https://docs.rs/postcard) value:
 
-- client -> server: `BinClientMsg = NewOrder(NewOrderReq) | Cancel(CancelReq) | Amend(AmendReq) | Ping`
+- client -> server: `BinClientMsg = NewOrder(NewOrderReq) | Cancel(CancelReq) | Amend(AmendReq) | Ping | NewOrderStp(NewOrderReq, StpMode)`
+  (`NewOrder` uses `default_stp`; new variants are only ever appended, so
+  existing variant indices do not change. The same holds for `Reason`.)
 - server -> client: `BinServerMsg = ExecReport(ExecReport) | Error(ErrorMsg) | Pong`
 
 The payload structs are the same Rust types as the JSON ones
@@ -288,8 +465,8 @@ open:
 ```
 
 Codes: `malformed` (not JSON/postcard or unknown message), `too_large`,
-`rate_limited`, `subscription_limit`, `connection_limit`, `unsupported`,
-`shutting_down`. An invalid **order** gets a `rejected` exec report instead.
+`rate_limited`, `subscription_limit`, `connection_limit`, `unauthorized`,
+`unsupported`, `shutting_down`, `account_limit`. An invalid **order** gets a `rejected` exec report instead.
 
 | Limit | Default | Behaviour |
 |---|---|---|
@@ -302,6 +479,8 @@ Codes: `malformed` (not JSON/postcard or unknown message), `too_large`,
 | `max_md_subscribers` | 256 | further subscribes get `subscription_limit` |
 | `max_open_orders` | 1000 | live orders per owner; more get `too_many_orders` |
 | `max_rest_sessions` | 10000 | `POST /session` gets 503 |
+| `max_rest_sessions_per_ip` | 64 | `POST /session` from that IP gets 503 `connection_limit` |
+| `max_accounts_per_ip` | 128 | named + live ephemeral accounts per IP; more get 503 `account_limit` |
 | `write_timeout` | 5 s | a socket write that does not finish in time closes the socket |
 | `session_queue` / `report_grace` | 8192 / 5 s | past 8192 unsent reports, a socket with no completed write for 5 s is closed (1008); past 64x8192 it is closed at once. A reading client is never closed by a burst |
 | `ping_interval` / `idle_timeout` | 20 s / 60 s | the server pings; a socket silent (no frame, no pong) for 60 s is closed (1001) |
@@ -329,7 +508,8 @@ Cancel-on-disconnect does not run during shutdown (the engine is gone).
  "latency":{"count":1234,"p50_us":9.2,"p99_us":31.0,"p999_us":70.1,"max_us":220.4},
  "latency_window":{"count":610,"p50_us":8.9,"p99_us":28.4,"p999_us":61.0,"max_us":95.2},
  "latency_window_s":10,
- "feed_seq":4567,"engine_seq":1234,"connections":3,"md_subscribers":1}
+ "feed_seq":4567,"engine_seq":1234,"connections":3,"md_subscribers":1,
+ "rejects":{"invalid_qty":0,"max_order_size":2,"position_limit":1,"price_band":0,"...":0}}
 ```
 
 - t0 is stamped when the gateway accepts a command (parsed, validated, about to
@@ -344,6 +524,9 @@ Cancel-on-disconnect does not run during shutdown (the engine is gone).
   window had no commands. `latency` stays cumulative since start, so one slow
   minute keeps showing in its p99.9 and max; use `latency_window` for a live view.
 - `orders_per_sec` is commands sent to the engine per second over the last 1 s.
+- `rejects` counts rejected requests since start per reject reason (every
+  reason is listed, zeros included): gateway validation, rate limits, order
+  cap, pre-trade risk and engine rejects.
 - **Coordinated omission.** t0 is taken when the gateway reads the request, so
   a stall in the gateway delays the reading of later requests instead of being
   counted as their latency, and a closed-loop client (send, wait, send) hides

@@ -506,6 +506,12 @@ impl Strategy for Maker {
                             | Reason::Overloaded
                             | Reason::TooManyOrders
                             | Reason::ShuttingDown
+                            // Pre-trade risk: the request is simply dropped;
+                            // back off instead of re-sending it every tick.
+                            | Reason::MaxOrderSize
+                            | Reason::MaxNotional
+                            | Reason::PriceBand
+                            | Reason::PositionLimit
                     )
                 ) {
                     self.paused_until = Some(now + PUSHBACK_PAUSE);

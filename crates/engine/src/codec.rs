@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 
 use crate::messages::{CancelReason, Command, Event, RejectReason};
 use crate::runtime::SeqEvent;
-use crate::types::{OrderId, OrderKind, Price, Qty, Side};
+use crate::types::{AccountId, OrderId, OrderKind, Price, Qty, Side, StpMode};
 
 /// 64-bit FNV-1a.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +143,7 @@ pub fn encode_seq_event(e: &SeqEvent, out: &mut Vec<u8>) {
             out.push(match reason {
                 CancelReason::UserRequested => 0,
                 CancelReason::NoLiquidity => 1,
+                CancelReason::SelfTrade => 2,
             });
         }
         Event::Rejected { id, reason } => {
@@ -190,10 +191,24 @@ fn put_kind(out: &mut Vec<u8>, kind: OrderKind) {
     }
 }
 
+fn stp_byte(stp: StpMode) -> u8 {
+    match stp {
+        StpMode::None => 0,
+        StpMode::CancelNewest => 1,
+        StpMode::CancelOldest => 2,
+        StpMode::CancelBoth => 3,
+    }
+}
+
 /// Appends the stable encoding of an input command.
 ///
 /// Layout: tag `0` NewOrder `id:u64 side:u8 kind:u8 [price:i64 if limit] qty:i64`,
-/// tag `1` Cancel `id:u64`, tag `2` Amend `id:u64 has_price:u8 [price:i64] qty:i64`.
+/// tag `1` Cancel `id:u64`, tag `2` Amend `id:u64 has_price:u8 [price:i64] qty:i64`,
+/// tag `3` NewOrder with an account or a self-trade mode: the tag `0` body then
+/// `account:u32 stp:u8` (`0` none, `1` cancel newest, `2` cancel oldest, `3`
+/// cancel both). A new order with account `0` and no self-trade prevention is
+/// always written as tag `0`, so logs without STP are byte-identical to those
+/// of earlier versions.
 pub fn encode_command(cmd: &Command, out: &mut Vec<u8>) {
     match *cmd {
         Command::NewOrder {
@@ -201,12 +216,19 @@ pub fn encode_command(cmd: &Command, out: &mut Vec<u8>) {
             side,
             kind,
             qty,
+            account,
+            stp,
         } => {
-            out.push(0);
+            let plain = account == AccountId(0) && stp == StpMode::None;
+            out.push(if plain { 0 } else { 3 });
             put_u64(out, id.0);
             out.push(side_byte(side));
             put_kind(out, kind);
             put_i64(out, qty.0);
+            if !plain {
+                out.extend_from_slice(&account.0.to_le_bytes());
+                out.push(stp_byte(stp));
+            }
         }
         Command::Cancel { id } => {
             out.push(1);
@@ -276,6 +298,15 @@ impl Cursor<'_> {
         Ok(a)
     }
 
+    fn u32(&mut self) -> Result<u32, DecodeError> {
+        let end = self.pos + 4;
+        let slice = self.bytes.get(self.pos..end).ok_or(self.err("truncated"))?;
+        self.pos = end;
+        let mut a = [0u8; 4];
+        a.copy_from_slice(slice);
+        Ok(u32::from_le_bytes(a))
+    }
+
     fn u64(&mut self) -> Result<u64, DecodeError> {
         self.arr8().map(u64::from_le_bytes)
     }
@@ -300,7 +331,7 @@ impl Cursor<'_> {
 pub fn decode_command(bytes: &[u8]) -> Result<(Command, usize), DecodeError> {
     let mut c = Cursor { bytes, pos: 0 };
     let cmd = match c.u8()? {
-        0 => {
+        tag @ (0 | 3) => {
             let id = OrderId(c.u64()?);
             let side = c.side()?;
             let kind = match c.u8()? {
@@ -311,11 +342,26 @@ pub fn decode_command(bytes: &[u8]) -> Result<(Command, usize), DecodeError> {
                 _ => return Err(c.err("bad order kind")),
             };
             let qty = Qty(c.i64()?);
+            let (account, stp) = if tag == 3 {
+                let account = AccountId(c.u32()?);
+                let stp = match c.u8()? {
+                    0 => StpMode::None,
+                    1 => StpMode::CancelNewest,
+                    2 => StpMode::CancelOldest,
+                    3 => StpMode::CancelBoth,
+                    _ => return Err(c.err("bad self-trade mode")),
+                };
+                (account, stp)
+            } else {
+                (AccountId(0), StpMode::None)
+            };
             Command::NewOrder {
                 id,
                 side,
                 kind,
                 qty,
+                account,
+                stp,
             }
         }
         1 => Command::Cancel {
@@ -415,12 +461,48 @@ mod tests {
                 side: Side::Buy,
                 kind: OrderKind::Limit { price: Price(-5) },
                 qty: Qty(i64::MAX),
+                account: AccountId(0),
+                stp: StpMode::None,
             },
             Command::NewOrder {
                 id: OrderId(u64::MAX),
                 side: Side::Sell,
                 kind: OrderKind::Market,
                 qty: Qty(0),
+                account: AccountId(0),
+                stp: StpMode::None,
+            },
+            Command::NewOrder {
+                id: OrderId(2),
+                side: Side::Buy,
+                kind: OrderKind::Limit { price: Price(10) },
+                qty: Qty(3),
+                account: AccountId(u32::MAX),
+                stp: StpMode::None,
+            },
+            Command::NewOrder {
+                id: OrderId(4),
+                side: Side::Sell,
+                kind: OrderKind::Market,
+                qty: Qty(1),
+                account: AccountId(0),
+                stp: StpMode::CancelBoth,
+            },
+            Command::NewOrder {
+                id: OrderId(5),
+                side: Side::Sell,
+                kind: OrderKind::Limit { price: Price(11) },
+                qty: Qty(2),
+                account: AccountId(7),
+                stp: StpMode::CancelNewest,
+            },
+            Command::NewOrder {
+                id: OrderId(6),
+                side: Side::Buy,
+                kind: OrderKind::Limit { price: Price(12) },
+                qty: Qty(2),
+                account: AccountId(8),
+                stp: StpMode::CancelOldest,
             },
             Command::Cancel { id: OrderId(7) },
             Command::Amend {
@@ -443,6 +525,49 @@ mod tests {
         assert!(read_log(truncated.as_slice()).is_err());
         bytes[0] = b'X';
         assert!(read_log(bytes.as_slice()).is_err());
+    }
+
+    #[test]
+    fn plain_new_orders_keep_the_original_encoding() {
+        let order = |account, stp| Command::NewOrder {
+            id: OrderId(9),
+            side: Side::Sell,
+            kind: OrderKind::Market,
+            qty: Qty(4),
+            account,
+            stp,
+        };
+        let mut plain = Vec::new();
+        encode_command(&order(AccountId(0), StpMode::None), &mut plain);
+        assert_eq!(
+            plain,
+            [0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 1, 4, 0, 0, 0, 0, 0, 0, 0]
+        );
+        let mut stp = Vec::new();
+        encode_command(&order(AccountId(0x0102), StpMode::CancelOldest), &mut stp);
+        assert_eq!(stp[0], 3);
+        assert_eq!(stp[1..plain.len()], plain[1..]);
+        assert_eq!(stp[plain.len()..], [2, 1, 0, 0, 2]);
+        let mut bad = stp.clone();
+        *bad.last_mut().unwrap() = 4;
+        assert!(decode_command(&bad).is_err());
+    }
+
+    #[test]
+    fn self_trade_cancel_reason_is_pinned() {
+        let mut buf = Vec::new();
+        encode_seq_event(
+            &SeqEvent {
+                seq: 0,
+                event: Event::Cancelled {
+                    id: OrderId(1),
+                    remaining: Qty(1),
+                    reason: CancelReason::SelfTrade,
+                },
+            },
+            &mut buf,
+        );
+        assert_eq!(buf.last(), Some(&2));
     }
 
     #[test]

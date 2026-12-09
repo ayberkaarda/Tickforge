@@ -14,8 +14,8 @@
 
 use engine::replay::SplitMix64;
 use engine::{
-    BaselineBook, Command, DenseBook, DenseConfig, Event, Limits, OrderId, OrderKind, Price, Qty,
-    Side,
+    AccountId, BaselineBook, Command, DenseBook, DenseConfig, Event, Limits, OrderId, OrderKind,
+    Price, Qty, Side, StpMode,
 };
 
 const DEFAULT_SEEDS: u64 = if cfg!(debug_assertions) { 6 } else { 200 };
@@ -185,6 +185,8 @@ impl Gen {
                         price: Price(price),
                     },
                     qty: Qty(q),
+                    account: AccountId(0),
+                    stp: StpMode::None,
                 }]
             }
             // Market orders, sometimes large enough to sweep a side.
@@ -201,6 +203,8 @@ impl Gen {
                     side,
                     kind: OrderKind::Market,
                     qty: Qty(q),
+                    account: AccountId(0),
+                    stp: StpMode::None,
                 }]
             }
             // Cancels, including unknown and stale ids.

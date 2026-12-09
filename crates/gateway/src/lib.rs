@@ -10,11 +10,13 @@
 //!
 //! See `docs/PROTOCOL.md` for the wire protocol.
 
+pub mod accounts;
 pub mod bridge;
 pub mod config;
 pub mod limits;
 pub mod md;
 pub mod protocol;
+pub mod risk;
 pub mod sessions;
 pub mod stats;
 pub mod telemetry;
@@ -41,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
 
+use crate::accounts::{AccountLease, Accounts};
 use crate::bridge::{BridgeMsg, Owner, Submission};
 pub use crate::config::GatewayConfig;
 use crate::config::Request;
@@ -48,10 +51,11 @@ pub use crate::limits::ClientIp;
 use crate::limits::IpLimits;
 use crate::md::MarketData;
 use crate::protocol::{
-    AmendBody, AmendReq, ErrorCode, ErrorMsg, ExecReport, NewOrderReq, OrderResponse, Reason,
-    ReportKind, SessionResponse, StatsResponse,
+    AccountResponse, AmendBody, AmendReq, ErrorCode, ErrorMsg, ExecReport, NewOrderMsg,
+    OrderResponse, Reason, ReportKind, SessionRequest, SessionResponse, StatsResponse,
 };
-use crate::sessions::{CreateError, RestSessions};
+pub use crate::risk::RiskConfig;
+use crate::sessions::{CreateError, Ended, RestSessions};
 use crate::stats::{CommandKind, Stats};
 use crate::ws::{ConnSlot, Encoding};
 use tracing::Instrument;
@@ -65,6 +69,7 @@ pub struct AppState {
     stats: Arc<Stats>,
     ip_limits: Arc<IpLimits>,
     rest_sessions: Arc<RestSessions>,
+    accounts: Arc<Accounts>,
     /// Set when shutdown starts: no new sockets.
     stopping: CancellationToken,
     /// Set once the bridge has drained: sockets flush their reports and close.
@@ -74,9 +79,44 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// A fresh owner id (WebSocket session or REST session).
+    /// A fresh id for an owner (WebSocket or REST session) or an account.
     fn next_session_id(&self) -> u64 {
         self.owners.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The account a new session from `ip` trades on: the named account of
+    /// `key`, or a fresh ephemeral one.
+    fn session_account(
+        &self,
+        key: Option<&str>,
+        ip: std::net::IpAddr,
+    ) -> Result<AccountLease, Response> {
+        match key {
+            Some(key) => self.accounts.bind(key.trim()).ok_or_else(|| {
+                error_response(
+                    StatusCode::UNAUTHORIZED,
+                    ErrorCode::Unauthorized,
+                    "unknown or expired account key; POST /accounts first",
+                )
+            }),
+            None => self
+                .accounts
+                .ephemeral(self.next_session_id(), ip)
+                .ok_or_else(account_limit),
+        }
+    }
+
+    /// Tells the bridge a session ended.
+    async fn session_ended(&self, ended: Ended, cancel: bool) {
+        if cancel {
+            let _ = self.bridge.send(BridgeMsg::OwnerClosed(ended.owner)).await;
+        }
+        if ended.ephemeral {
+            let _ = self
+                .bridge
+                .send(BridgeMsg::AccountClosed(ended.account))
+                .await;
+        }
     }
 
     /// The market-data mirror.
@@ -124,6 +164,10 @@ impl Gateway {
     /// # Errors
     /// If a thread cannot be created.
     pub fn start(config: GatewayConfig) -> io::Result<Self> {
+        config
+            .risk
+            .validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let md = Arc::new(MarketData::new(config.md_buffer));
         let stats = Arc::new(Stats::new());
         let (bridge_tx, bridge) = bridge::start(&config, md.clone(), stats.clone())?;
@@ -136,6 +180,11 @@ impl Gateway {
             rest_sessions: Arc::new(RestSessions::new(
                 config.rest_session_idle,
                 config.max_rest_sessions,
+                config.max_rest_sessions_per_ip,
+            )),
+            accounts: Arc::new(Accounts::new(
+                config.account_idle,
+                config.max_accounts_per_ip,
             )),
             config: Arc::new(config),
             bridge: bridge_tx,
@@ -185,16 +234,19 @@ impl Gateway {
 
 /// Expires idle REST sessions (cancelling their orders) and forgets idle IPs.
 async fn reap(state: AppState) {
-    let period =
-        (state.rest_sessions.idle() / 4).clamp(Duration::from_millis(50), Duration::from_secs(5));
+    let period = (state.rest_sessions.idle().min(state.accounts.idle()) / 4)
+        .clamp(Duration::from_millis(50), Duration::from_secs(5));
     let mut ticker = tokio::time::interval(period);
     loop {
         tokio::select! {
             () = state.stopping.cancelled() => return,
             _ = ticker.tick() => {}
         }
-        for owner in state.rest_sessions.expire() {
-            let _ = state.bridge.send(BridgeMsg::OwnerClosed(owner)).await;
+        for ended in state.rest_sessions.expire() {
+            state.session_ended(ended, true).await;
+        }
+        for account in state.accounts.expire() {
+            let _ = state.bridge.send(BridgeMsg::AccountClosed(account)).await;
         }
         state.ip_limits.prune();
     }
@@ -242,6 +294,7 @@ async fn health() -> Json<Health> {
 pub fn router(state: AppState) -> Router {
     let body_limit = state.config.max_message_bytes;
     let limited = Router::new()
+        .route("/accounts", post(create_account))
         .route("/session", post(create_session).delete(end_session))
         .route("/orders", post(post_order))
         .route("/orders/{id}", delete(delete_order).patch(patch_order))
@@ -314,24 +367,90 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Owner, Response
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .and_then(|token| state.rest_sessions.touch(token.trim()));
-    owner.map(|id| Owner { id, session: None }).ok_or_else(|| {
-        error_response(
-            StatusCode::UNAUTHORIZED,
-            ErrorCode::Unauthorized,
-            "missing, unknown or expired session token; POST /session first",
-        )
-    })
+    owner
+        .map(|(id, account)| Owner {
+            id,
+            account,
+            session: None,
+        })
+        .ok_or_else(|| {
+            error_response(
+                StatusCode::UNAUTHORIZED,
+                ErrorCode::Unauthorized,
+                "missing, unknown or expired session token; POST /session first",
+            )
+        })
 }
 
-async fn create_session(State(state): State<AppState>) -> Response {
+fn account_limit() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::AccountLimit,
+        "account limit reached for this address",
+    )
+}
+
+fn shutting_down() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::ShuttingDown,
+        "server is shutting down",
+    )
+}
+
+async fn create_account(State(state): State<AppState>, ClientIp(ip): ClientIp) -> Response {
     if state.stopping.is_cancelled() {
-        return error_response(
+        return shutting_down();
+    }
+    match state.accounts.create(state.next_session_id(), ip) {
+        Ok(account_key) => (
+            StatusCode::CREATED,
+            Json(AccountResponse {
+                account_key,
+                idle_timeout_s: state.accounts.idle().as_secs(),
+            }),
+        )
+            .into_response(),
+        Err(CreateError::Full) => account_limit(),
+        Err(CreateError::NoRandomness) => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::ShuttingDown,
-            "server is shutting down",
+            "no secure randomness available",
+        ),
+    }
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    body: Bytes,
+) -> Response {
+    if state.stopping.is_cancelled() {
+        return shutting_down();
+    }
+    let req: SessionRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        SessionRequest::default()
+    } else {
+        match parse_json(&body) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        }
+    };
+    if !state.rest_sessions.has_room(ip) {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::ConnectionLimit,
+            "REST session limit reached",
         );
     }
-    match state.rest_sessions.create(state.next_session_id()) {
+    let account = match state.session_account(req.account_key.as_deref(), ip) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    match state
+        .rest_sessions
+        .create(state.next_session_id(), ip, account)
+    {
         Ok(token) => (
             StatusCode::CREATED,
             Json(SessionResponse {
@@ -360,8 +479,8 @@ async fn end_session(State(state): State<AppState>, headers: HeaderMap) -> Respo
         .and_then(|v| v.strip_prefix("Bearer "))
         .and_then(|token| state.rest_sessions.remove(token.trim()));
     match owner {
-        Some(owner) => {
-            let _ = state.bridge.send(BridgeMsg::OwnerClosed(owner)).await;
+        Some(ended) => {
+            state.session_ended(ended, true).await;
             StatusCode::NO_CONTENT.into_response()
         }
         None => error_response(
@@ -443,12 +562,13 @@ async fn post_order(State(state): State<AppState>, headers: HeaderMap, body: Byt
         Ok(o) => o,
         Err(resp) => return resp,
     };
-    let req: NewOrderReq = match parse_json(&body) {
+    let msg: NewOrderMsg = match parse_json(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let reject = ExecReport::rejected(None, req.client_order_id, Reason::InvalidQty);
-    rest_round_trip(&state, owner, state.config.validate_new(&req), reject).await
+    let reject = ExecReport::rejected(None, msg.order.client_order_id, Reason::InvalidQty);
+    let checked = state.config.validate_new(&msg.order, msg.stp);
+    rest_round_trip(&state, owner, checked, reject).await
 }
 
 async fn delete_order(
@@ -517,28 +637,43 @@ async fn get_stats(State(state): State<AppState>) -> Json<StatsResponse> {
         engine_seq,
         connections: state.stats.connections.load(Ordering::Relaxed),
         md_subscribers: state.stats.md_subscribers.load(Ordering::Relaxed),
+        rejects: Reason::ALL
+            .into_iter()
+            .filter(|r| !r.is_cancel())
+            .map(|r| (r.as_str().to_owned(), state.stats.rejects(r)))
+            .collect(),
     })
+}
+
+/// Query of `/ws` and `/ws/bin`.
+#[derive(Debug, Deserialize)]
+struct WsQuery {
+    /// Bind the socket to this named account.
+    account_key: Option<String>,
 }
 
 async fn ws_json(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    Query(q): Query<WsQuery>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    upgrade_socket(state, ip, upgrade, Encoding::Json)
+    upgrade_socket(state, ip, q, upgrade, Encoding::Json)
 }
 
 async fn ws_binary(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    Query(q): Query<WsQuery>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    upgrade_socket(state, ip, upgrade, Encoding::Binary)
+    upgrade_socket(state, ip, q, upgrade, Encoding::Binary)
 }
 
 fn upgrade_socket(
     state: AppState,
     ip: std::net::IpAddr,
+    q: WsQuery,
     upgrade: WebSocketUpgrade,
     enc: Encoding,
 ) -> Response {
@@ -556,9 +691,13 @@ fn upgrade_socket(
             "connection limit reached",
         );
     };
+    let account = match state.session_account(q.account_key.as_deref(), ip) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
     let hard = state.config.ws_hard_limit_bytes;
     upgrade
         .max_message_size(hard)
         .max_frame_size(hard)
-        .on_upgrade(move |socket| ws::serve_socket(socket, state, enc, ip, slot))
+        .on_upgrade(move |socket| ws::serve_socket(socket, state, enc, ip, slot, account))
 }

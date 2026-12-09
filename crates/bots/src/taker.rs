@@ -18,6 +18,8 @@ use crate::rng::{Poisson, Rng};
 
 /// A taker's resting leftover is cancelled after this long.
 const LEFTOVER_TTL: Duration = Duration::from_millis(300);
+/// An unanswered limit order stops steering the side choice after this long.
+const PENDING_TTL: Duration = Duration::from_secs(2);
 const SWEEP_INTERVAL: Duration = Duration::from_millis(100);
 const PUSHBACK_PAUSE: Duration = Duration::from_millis(250);
 /// Largest order a taker sends.
@@ -45,7 +47,10 @@ pub struct Taker {
     bucket: Bucket,
     next_client_id: u64,
     /// Limit orders that may rest: (order id, acked at).
-    open: Vec<(u64, Instant)>,
+    open: Vec<(u64, Instant, Side)>,
+    /// Limit orders sent but not acknowledged yet: (client order id, side,
+    /// sent at). Forgotten after [`PENDING_TTL`] if no answer comes.
+    pending: Vec<(u64, Side, Instant)>,
     md: watch::Receiver<Top>,
     fair: watch::Receiver<f64>,
     account: Arc<Account>,
@@ -75,6 +80,7 @@ impl Taker {
             paused_until: None,
             next_client_id: 1,
             open: Vec::new(),
+            pending: Vec::new(),
             md,
             fair,
             account,
@@ -89,7 +95,18 @@ impl Taker {
         }
         let fair = *self.fair.borrow();
         let inventory = self.account.lock().inventory;
-        let side = if self
+        // While a limit leftover of ours may rest, trade only on its side:
+        // an opposite order would meet it and self-trade prevention would
+        // cancel the new order.
+        let resting = self
+            .open
+            .iter()
+            .map(|o| o.2)
+            .chain(self.pending.iter().map(|p| p.1))
+            .next();
+        let side = if let Some(side) = resting {
+            side
+        } else if self
             .rng
             .chance(buy_probability(inventory, self.mean_qty, fair, top.mid()))
         {
@@ -128,6 +145,7 @@ impl Taker {
 impl Strategy for Taker {
     fn on_connect(&mut self, now: Instant) {
         self.open.clear();
+        self.pending.clear();
         self.paused_until = None;
         self.next_arrival = now + self.arrivals.next_gap(&mut self.rng);
         self.next_sweep = now + SWEEP_INTERVAL;
@@ -140,10 +158,11 @@ impl Strategy for Taker {
     fn on_timer(&mut self, now: Instant, out: &mut Vec<BinClientMsg>) {
         if now >= self.next_sweep {
             self.next_sweep = now + SWEEP_INTERVAL;
+            self.pending.retain(|p| now - p.2 < PENDING_TTL);
             let bucket = &mut self.bucket;
             // Cancels share the message budget; one without a token waits
             // for the next sweep.
-            self.open.retain(|&(order_id, at)| {
+            self.open.retain(|&(order_id, at, _)| {
                 if now - at >= LEFTOVER_TTL && bucket.try_take(now) {
                     out.push(BinClientMsg::Cancel(CancelReq { order_id }));
                     false
@@ -165,6 +184,9 @@ impl Strategy for Taker {
                 return;
             }
             if let Some(order) = self.order() {
+                if order.order_type == OrderType::Limit {
+                    self.pending.push((order.client_order_id, order.side, now));
+                }
                 out.push(BinClientMsg::NewOrder(order));
             }
         }
@@ -174,12 +196,18 @@ impl Strategy for Taker {
         match r.kind {
             // Market acks carry no price and never rest.
             ReportKind::Ack if r.price.is_some() => {
-                if let Some(id) = r.order_id {
-                    self.open.push((id, now));
+                self.pending.retain(|p| p.0 != r.client_order_id);
+                if let (Some(id), Some(side)) = (r.order_id, r.side) {
+                    self.open.push((id, now, side));
                 }
             }
             ReportKind::Fill | ReportKind::Cancelled => {
-                self.open.retain(|&(id, _)| Some(id) != r.order_id);
+                self.open.retain(|&(id, _, _)| Some(id) != r.order_id);
+            }
+            ReportKind::Rejected if r.order_id.is_none() => {
+                // A new order refused before it got an id.
+                self.pending.retain(|p| p.0 != r.client_order_id);
+                self.paused_until = Some(now + PUSHBACK_PAUSE);
             }
             ReportKind::Rejected if r.reason != Some(Reason::UnknownOrder) => {
                 self.paused_until = Some(now + PUSHBACK_PAUSE);
@@ -296,7 +324,15 @@ impl Strategy for Whale {
         }
     }
 
-    fn on_report(&mut self, _r: &ExecReport, _now: Instant, _out: &mut Vec<BinClientMsg>) {}
+    fn on_report(&mut self, r: &ExecReport, _now: Instant, _out: &mut Vec<BinClientMsg>) {
+        // A refused or self-trade-cancelled sweep is not retried: the next one
+        // comes at its scheduled time.
+        let refused = r.kind == ReportKind::Rejected
+            || (r.kind == ReportKind::Cancelled && r.reason == Some(Reason::SelfTrade));
+        if refused {
+            tracing::info!(bot = %self.account.name, reason = ?r.reason, "whale sweep refused");
+        }
+    }
 
     fn on_error(&mut self, _error: &ErrorMsg, _now: Instant) {}
 }
@@ -347,11 +383,34 @@ mod tests {
         let start = Instant::now();
         t.on_connect(start);
         let mut out = Vec::new();
-        // Simulate 20 s of timer wakeups.
+        // Simulate 20 s of timer wakeups; every order is acked and filled at
+        // once, as a crossing order would be.
         let mut now = start;
+        let mut answered = 0;
+        let mut sink = Vec::new();
         while now < start + Duration::from_secs(20) {
             now = t.next_wake();
             t.on_timer(now, &mut out);
+            for (i, m) in out.iter().enumerate().skip(answered) {
+                if let BinClientMsg::NewOrder(o) = m {
+                    let mut r = ExecReport {
+                        kind: ReportKind::Ack,
+                        order_id: Some(i as u64 + 1),
+                        client_order_id: o.client_order_id,
+                        side: Some(o.side),
+                        price: o.price,
+                        last_qty: 0,
+                        leaves_qty: o.qty,
+                        reason: None,
+                        engine_seq: 1,
+                    };
+                    t.on_report(&r, now, &mut sink);
+                    r.kind = ReportKind::Fill;
+                    r.leaves_qty = 0;
+                    t.on_report(&r, now, &mut sink);
+                }
+            }
+            answered = out.len();
         }
         let orders: Vec<NewOrderReq> = out
             .iter()
@@ -376,6 +435,45 @@ mod tests {
         }
         let buys = orders.iter().filter(|o| o.side == Side::Buy).count();
         assert!((350..650).contains(&buys), "{buys} buys");
+    }
+
+    #[test]
+    fn taker_does_not_trade_against_its_own_resting_leftover() {
+        let (_md_tx, md) = watch::channel(book());
+        let (_f_tx, fair) = watch::channel(100.0);
+        let acc = Account::new("t".into(), BotKind::Taker);
+        let mut t = Taker::new(1000.0, md, fair, acc, Rng::new(9));
+        let now = Instant::now();
+        t.on_connect(now);
+        // A buy leftover rests: every following order is a buy until it is gone.
+        let ack = ExecReport {
+            kind: ReportKind::Ack,
+            order_id: Some(9),
+            client_order_id: 99,
+            side: Some(Side::Buy),
+            price: Some(101),
+            last_qty: 0,
+            leaves_qty: 5,
+            reason: None,
+            engine_seq: 1,
+        };
+        let mut out = Vec::new();
+        t.on_report(&ack, now, &mut out);
+        let mut at = now;
+        for _ in 0..50 {
+            at = t.next_wake().min(now + Duration::from_millis(250));
+            t.on_timer(at, &mut out);
+        }
+        assert!(at < now + LEFTOVER_TTL);
+        let sides: Vec<Side> = out
+            .iter()
+            .filter_map(|m| match m {
+                BinClientMsg::NewOrder(o) => Some(o.side),
+                _ => None,
+            })
+            .collect();
+        assert!(!sides.is_empty());
+        assert!(sides.iter().all(|&s| s == Side::Buy), "{sides:?}");
     }
 
     #[test]

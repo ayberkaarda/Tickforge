@@ -4,7 +4,7 @@
 //! seed yields the same stream forever, regardless of dependency versions.
 
 use crate::messages::Command;
-use crate::types::{OrderId, OrderKind, Price, Qty, Side};
+use crate::types::{AccountId, OrderId, OrderKind, Price, Qty, Side, StpMode};
 
 /// SplitMix64: tiny, fast, full-period 64-bit generator (Steele, Lea, Flood 2014).
 #[derive(Debug, Clone)]
@@ -58,12 +58,19 @@ impl SplitMix64 {
 /// cancels instead, which keeps the book bounded and lifts the effective cancel
 /// share to roughly 40%, still below real venues' cancel-to-order ratios. The generator does not see fills, so some cancels and amends
 /// target orders that already traded away, as real clients' do.
+///
+/// By default every order uses account `0` and no self-trade prevention; that
+/// stream is pinned by the determinism hash. [`CommandGen::with_self_trade`]
+/// spreads orders over a few accounts with random self-trade modes instead.
 #[derive(Debug, Clone)]
 pub struct CommandGen {
     rng: SplitMix64,
     mid: i64,
     next_id: u64,
     live: Vec<(OrderId, Side)>,
+    /// Accounts orders are spread over; `0` leaves every order on account `0`
+    /// without self-trade prevention and draws no extra random numbers.
+    accounts: u32,
 }
 
 impl CommandGen {
@@ -80,7 +87,31 @@ impl CommandGen {
             mid: Self::START_MID,
             next_id: 1,
             live: Vec::with_capacity(Self::MAX_LIVE + 1),
+            accounts: 0,
         }
+    }
+
+    /// Spread new orders over `accounts` accounts, each with a uniformly random
+    /// [`StpMode`]. `0` restores the default stream.
+    #[must_use]
+    pub fn with_self_trade(mut self, accounts: u32) -> Self {
+        self.accounts = accounts;
+        self
+    }
+
+    /// Account and self-trade mode for the next new order.
+    fn owner(&mut self) -> (AccountId, StpMode) {
+        if self.accounts == 0 {
+            return (AccountId(0), StpMode::None);
+        }
+        let account = AccountId(self.rng.below(u64::from(self.accounts)) as u32);
+        let stp = match self.rng.below(4) {
+            0 => StpMode::None,
+            1 => StpMode::CancelNewest,
+            2 => StpMode::CancelOldest,
+            _ => StpMode::CancelBoth,
+        };
+        (account, stp)
     }
 
     /// The first `n` commands for `seed`.
@@ -143,11 +174,14 @@ impl CommandGen {
             self.live.push((id, side));
             id
         };
+        let (account, stp) = self.owner();
         Command::NewOrder {
             id,
             side,
             kind: OrderKind::Limit { price },
             qty,
+            account,
+            stp,
         }
     }
 
@@ -158,11 +192,14 @@ impl CommandGen {
         } else {
             Qty(self.rng.range_i64(1, 60))
         };
+        let (account, stp) = self.owner();
         Command::NewOrder {
             id: self.fresh_id(),
             side,
             kind: OrderKind::Market,
             qty,
+            account,
+            stp,
         }
     }
 
@@ -249,6 +286,26 @@ mod tests {
         let a = CommandGen::generate(42, 5_000);
         assert_eq!(a, CommandGen::generate(42, 5_000));
         assert_ne!(a, CommandGen::generate(43, 5_000));
+    }
+
+    #[test]
+    fn self_trade_streams_spread_accounts_and_modes() {
+        let cmds: Vec<Command> = CommandGen::new(3).with_self_trade(3).take(5_000).collect();
+        let mut seen = std::collections::HashSet::new();
+        for c in &cmds {
+            if let Command::NewOrder { account, stp, .. } = *c {
+                assert!(account.0 < 3);
+                seen.insert((account, stp));
+            }
+        }
+        assert_eq!(seen.len(), 12);
+        assert_eq!(
+            CommandGen::new(3)
+                .with_self_trade(0)
+                .take(500)
+                .collect::<Vec<_>>(),
+            CommandGen::generate(3, 500)
+        );
     }
 
     #[test]

@@ -13,6 +13,13 @@
 //!    into fills, a resting remainder and a cancelled market remainder; the total
 //!    resting quantity changes by exactly what the command added or removed; and
 //!    an L2 book rebuilt from `BookDelta` events alone equals the real depth.
+//!    Quantity removed by self-trade prevention counts as cancelled: a resting
+//!    maker loses its whole open quantity, an aggressor its remainder.
+//! 5. **Self-trade prevention**: an aggressor with a mode other than `None`
+//!    never trades with its own account; every maker it cancels was resting
+//!    on the opposite side under that account; it is stopped only under
+//!    `CancelNewest`/`CancelBoth`, and makers are cancelled only under
+//!    `CancelOldest`/`CancelBoth`.
 //! 4. **Determinism**: replaying the same commands into fresh books reproduces
 //!    the event stream exactly.
 //!
@@ -35,10 +42,10 @@ use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use engine::{
-    BaselineBook, Book, CancelReason, Command, DenseBook, DenseConfig, Event, Limits, OrderId,
-    OrderKind, Price, Qty, Side,
+    AccountId, BaselineBook, Book, CancelReason, Command, DenseBook, DenseConfig, Event, Limits,
+    OrderId, OrderKind, Price, Qty, Side, StpMode,
 };
-use generator::{scenario, side_name, Op, Resolver, Scenario};
+use generator::{scenario, side_name, stp_name, Op, Resolver, Scenario};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use reference::ReferenceBook;
@@ -118,13 +125,32 @@ fn show(c: &Command) -> String {
             side,
             kind: OrderKind::Limit { price },
             qty,
-        } => format!("new #{} {} {} @ {}", id.0, side_name(side), qty.0, price.0),
+            account,
+            stp,
+        } => format!(
+            "new #{} {} {} @ {} acct={} stp={}",
+            id.0,
+            side_name(side),
+            qty.0,
+            price.0,
+            account.0,
+            stp_name(stp)
+        ),
         Command::NewOrder {
             id,
             side,
             kind: OrderKind::Market,
             qty,
-        } => format!("new #{} {} {} @ market", id.0, side_name(side), qty.0),
+            account,
+            stp,
+        } => format!(
+            "new #{} {} {} @ market acct={} stp={}",
+            id.0,
+            side_name(side),
+            qty.0,
+            account.0,
+            stp_name(stp)
+        ),
         Command::Cancel { id } => format!("cancel #{}", id.0),
         Command::Amend {
             id,
@@ -192,9 +218,11 @@ fn check_scenario(s: &Scenario) -> Result<(), TestCaseError> {
                     .map_err(|e| TestCaseError::fail(format!("{name} state: {e}{}", ctx())))?;
             }
 
-            // (3) conservation.
+            // (3) conservation and (5) self-trade prevention.
             conservation(cmd, &want, &before, &reference)
                 .map_err(|e| TestCaseError::fail(format!("conservation: {e}{}", ctx())))?;
+            self_trade(cmd, &want, &before)
+                .map_err(|e| TestCaseError::fail(format!("self-trade: {e}{}", ctx())))?;
             for e in &want {
                 if let Event::BookDelta { side, price, qty } = *e {
                     let key = (side == Side::Buy, price);
@@ -269,6 +297,36 @@ fn conservation(
     after: &ReferenceBook,
 ) -> Result<(), String> {
     let total = |b: &ReferenceBook| b.side_total(Side::Buy) + b.side_total(Side::Sell);
+    let incoming_id = match cmd {
+        Command::NewOrder { id, .. } | Command::Amend { id, .. } | Command::Cancel { id } => id,
+    };
+    // Self-trade cancels: resting makers lose their open quantity (taken out
+    // of the book), the aggressor drops its remainder (never rests).
+    let mut stp_makers: i128 = 0;
+    let mut stp_dropped: i128 = 0;
+    for e in events {
+        if let Event::Cancelled {
+            id,
+            remaining,
+            reason: CancelReason::SelfTrade,
+        } = *e
+        {
+            if id == incoming_id {
+                stp_dropped += i128::from(remaining.0);
+            } else {
+                let was = before.order(id).ok_or_else(|| {
+                    format!("self-trade cancel of #{} that was not resting", id.0)
+                })?;
+                if was.qty != remaining || after.order(id).is_some() {
+                    return Err(format!(
+                        "self-trade cancel of #{}: remaining {} but it had {}",
+                        id.0, remaining.0, was.qty.0
+                    ));
+                }
+                stp_makers += i128::from(remaining.0);
+            }
+        }
+    }
     let mut traded: i128 = 0;
     let mut maker_fills: BTreeMap<OrderId, i64> = BTreeMap::new();
     let mut taker: Option<OrderId> = None;
@@ -335,6 +393,7 @@ fn conservation(
                     _ => None,
                 })
                 .sum();
+            let dropped = dropped + stp_dropped;
             if traded + rested(id) + dropped != i128::from(qty.0) {
                 return Err(format!(
                     "order #{}: {traded} traded + {} rested + {dropped} dropped != {}",
@@ -343,7 +402,7 @@ fn conservation(
                     qty.0
                 ));
             }
-            (total(before) - traded + rested(id), Some(id))
+            (total(before) - traded - stp_makers + rested(id), Some(id))
         }
         (Command::Cancel { id }, Some(_)) => {
             let was = before.order(id).map_or(0, |o| o.qty.0);
@@ -351,15 +410,18 @@ fn conservation(
         }
         (Command::Amend { id, new_qty, .. }, Some(_)) => {
             let was = i128::from(before.order(id).map_or(0, |o| o.qty.0));
-            if traded + rested(id) != i128::from(new_qty.0) {
+            if traded + rested(id) + stp_dropped != i128::from(new_qty.0) {
                 return Err(format!(
-                    "amend #{}: {traded} traded + {} rested != {}",
+                    "amend #{}: {traded} traded + {} rested + {stp_dropped} dropped != {}",
                     id.0,
                     rested(id),
                     new_qty.0
                 ));
             }
-            (total(before) - was - traded + rested(id), Some(id))
+            (
+                total(before) - was - traded - stp_makers + rested(id),
+                Some(id),
+            )
         }
         (_, None) => return Err("no events".into()),
         (_, Some(e)) => return Err(format!("unexpected first event {e:?}")),
@@ -374,6 +436,76 @@ fn conservation(
             "resting total {} != expected {expected_total}",
             total(after)
         ));
+    }
+    Ok(())
+}
+
+/// Property 5 for one command: the aggressor's mode is honoured exactly.
+fn self_trade(cmd: Command, events: &[Event], before: &ReferenceBook) -> Result<(), String> {
+    if matches!(events.first(), Some(Event::Rejected { .. })) {
+        return Ok(());
+    }
+    let resting = |id: OrderId| before.orders().into_iter().find(|o| o.id == id);
+    let (id, side, account, stp) = match cmd {
+        Command::NewOrder {
+            id,
+            side,
+            account,
+            stp,
+            ..
+        } => (id, side, account, stp),
+        Command::Amend { id, .. } => match resting(id) {
+            Some(o) => (id, o.side, o.account, o.stp),
+            None => return Ok(()),
+        },
+        Command::Cancel { .. } => return Ok(()),
+    };
+    let mut stopped = false;
+    for e in events {
+        match *e {
+            Event::Trade { maker_id, .. } => {
+                let maker: AccountId = resting(maker_id)
+                    .map(|o| o.account)
+                    .ok_or_else(|| format!("maker #{} was not resting", maker_id.0))?;
+                if stopped {
+                    return Err("trade after the aggressor was stopped".into());
+                }
+                if stp != StpMode::None && maker == account {
+                    return Err(format!("#{} traded with own order #{}", id.0, maker_id.0));
+                }
+            }
+            Event::Cancelled {
+                id: cancelled,
+                reason: CancelReason::SelfTrade,
+                ..
+            } if cancelled == id => {
+                if !matches!(stp, StpMode::CancelNewest | StpMode::CancelBoth) {
+                    return Err(format!("#{} stopped under {stp:?}", id.0));
+                }
+                stopped = true;
+            }
+            Event::Cancelled {
+                id: maker_id,
+                reason: CancelReason::SelfTrade,
+                ..
+            } => {
+                let maker = resting(maker_id)
+                    .ok_or_else(|| format!("cancelled maker #{} was not resting", maker_id.0))?;
+                if maker.account != account || maker.side != side.opposite() {
+                    return Err(format!(
+                        "cancelled #{} is not an own opposite order",
+                        maker_id.0
+                    ));
+                }
+                if !matches!(stp, StpMode::CancelOldest | StpMode::CancelBoth) {
+                    return Err(format!("maker #{} cancelled under {stp:?}", maker_id.0));
+                }
+                if stopped {
+                    return Err("maker cancelled after the aggressor was stopped".into());
+                }
+            }
+            _ => {}
+        }
     }
     Ok(())
 }

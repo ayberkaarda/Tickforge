@@ -21,7 +21,10 @@ use std::time::{Duration, Instant};
 
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use engine::replay::CommandGen;
-use engine::{BaselineBook, Book, Command, DenseBook, Event, OrderId, OrderKind, Price, Qty, Side};
+use engine::{
+    AccountId, BaselineBook, Book, Command, DenseBook, Event, OrderId, OrderKind, Price, Qty, Side,
+    StpMode,
+};
 
 const MID: i64 = 10_000;
 const RESTING: u64 = 2_000;
@@ -36,6 +39,8 @@ fn limit(id: u64, side: Side, price: i64, qty: i64) -> Command {
             price: Price(price),
         },
         qty: Qty(qty),
+        account: AccountId(0),
+        stp: StpMode::None,
     }
 }
 
@@ -101,6 +106,8 @@ fn match_commands() -> Vec<Command> {
             side: side_of(k),
             kind: OrderKind::Market,
             qty: Qty(15),
+            account: AccountId(0),
+            stp: StpMode::None,
         })
         .collect()
 }

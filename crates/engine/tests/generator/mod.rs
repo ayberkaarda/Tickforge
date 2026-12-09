@@ -12,7 +12,7 @@
 
 use std::fmt;
 
-use engine::{Command, Limits, OrderId, OrderKind, Price, Qty, Side};
+use engine::{AccountId, Command, Limits, OrderId, OrderKind, Price, Qty, Side, StpMode};
 use proptest::prelude::*;
 use proptest::strategy::{NewTree, ValueTree};
 use proptest::test_runner::TestRunner;
@@ -139,6 +139,23 @@ pub enum AmendQty {
     To(QtySpec),
 }
 
+/// Account and self-trade mode of a new order. Accounts come from a set of
+/// [`ACCOUNTS`], so an aggressor often meets its own resting orders.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Who {
+    pub account: u8,
+    pub stp: StpMode,
+}
+
+impl Who {
+    pub fn account(self) -> AccountId {
+        AccountId(u32::from(self.account))
+    }
+}
+
+/// Number of distinct accounts in generated streams.
+pub const ACCOUNTS: u8 = 3;
+
 /// One generated step. Most map to one command; `Storm` to several, `Drift` to none.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Op {
@@ -147,11 +164,13 @@ pub enum Op {
         price: PriceSpec,
         qty: QtySpec,
         id: IdSpec,
+        who: Who,
     },
     Market {
         side: Side,
         qty: QtySpec,
         id: IdSpec,
+        who: Who,
     },
     Cancel(IdSpec),
     Amend {
@@ -247,6 +266,21 @@ impl fmt::Debug for AmendQty {
     }
 }
 
+impl fmt::Debug for Who {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "acct={} stp={}", self.account, stp_name(self.stp))
+    }
+}
+
+pub fn stp_name(stp: StpMode) -> &'static str {
+    match stp {
+        StpMode::None => "none",
+        StpMode::CancelNewest => "newest",
+        StpMode::CancelOldest => "oldest",
+        StpMode::CancelBoth => "both",
+    }
+}
+
 impl fmt::Debug for Op {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -255,9 +289,14 @@ impl fmt::Debug for Op {
                 price,
                 qty,
                 id,
-            } => write!(f, "{} {qty:?} @ {price:?} id={id:?}", side_name(side)),
-            Op::Market { side, qty, id } => {
-                write!(f, "{} {qty:?} @ market id={id:?}", side_name(side))
+                who,
+            } => write!(
+                f,
+                "{} {qty:?} @ {price:?} id={id:?} {who:?}",
+                side_name(side)
+            ),
+            Op::Market { side, qty, id, who } => {
+                write!(f, "{} {qty:?} @ market id={id:?} {who:?}", side_name(side))
             }
             Op::Cancel(id) => write!(f, "cancel {id:?}"),
             Op::Amend { id, price, qty } => write!(f, "amend {id:?} price={price:?} qty={qty:?}"),
@@ -388,12 +427,26 @@ pub fn amend_qty() -> impl Strategy<Value = AmendQty> {
     ]
 }
 
+/// Every self-trade mode; `None` a little more often than each of the others.
+pub fn stp() -> impl Strategy<Value = StpMode> {
+    prop_oneof![
+        3 => Just(StpMode::None),
+        2 => Just(StpMode::CancelNewest),
+        2 => Just(StpMode::CancelOldest),
+        2 => Just(StpMode::CancelBoth),
+    ]
+}
+
+pub fn who() -> impl Strategy<Value = Who> {
+    (0..ACCOUNTS, stp()).prop_map(|(account, stp)| Who { account, stp })
+}
+
 pub fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        10 => (side(), price(), qty(), new_id())
-            .prop_map(|(side, price, qty, id)| Op::Limit { side, price, qty, id }),
-        3 => (side(), market_qty(), new_id())
-            .prop_map(|(side, qty, id)| Op::Market { side, qty, id }),
+        10 => (side(), price(), qty(), new_id(), who())
+            .prop_map(|(side, price, qty, id, who)| Op::Limit { side, price, qty, id, who }),
+        3 => (side(), market_qty(), new_id(), who())
+            .prop_map(|(side, qty, id, who)| Op::Market { side, qty, id, who }),
         4 => target_id().prop_map(Op::Cancel),
         8 => (amend_id(), amend_price(), amend_qty())
             .prop_map(|(id, price, qty)| Op::Amend { id, price, qty }),
@@ -547,6 +600,13 @@ impl<T: ValueTree> ValueTree for OpsTree<T> {
 
 // ------------------------------------------------------------ op resolution
 
+const SEED_MODES: [StpMode; 4] = [
+    StpMode::None,
+    StpMode::CancelNewest,
+    StpMode::CancelOldest,
+    StpMode::CancelBoth,
+];
+
 /// Ids from `Raw` start here; fresh ids count up from 1 and never reach it.
 pub const RAW_ID_BASE: u64 = 1_000_000;
 
@@ -675,6 +735,7 @@ impl Resolver {
                 price,
                 qty,
                 id,
+                who,
             } => vec![Command::NewOrder {
                 id: self.id(id, book),
                 side,
@@ -682,12 +743,16 @@ impl Resolver {
                     price: self.price(price, side, book),
                 },
                 qty: self.qty(qty, side, book),
+                account: who.account(),
+                stp: who.stp,
             }],
-            Op::Market { side, qty, id } => vec![Command::NewOrder {
+            Op::Market { side, qty, id, who } => vec![Command::NewOrder {
                 id: self.id(id, book),
                 side,
                 kind: OrderKind::Market,
                 qty: self.qty(qty, side, book),
+                account: who.account(),
+                stp: who.stp,
             }],
             Op::Cancel(id) => vec![Command::Cancel {
                 id: self.id(id, book),
@@ -741,6 +806,10 @@ impl Resolver {
                             price: Price(self.mid.saturating_add(sign * ticks)),
                         },
                         qty: Qty(1 + (i * 7) % 9),
+                        // Seeded orders spread over the accounts and modes too:
+                        // the mode matters if one is later amended across.
+                        account: AccountId((i % i64::from(ACCOUNTS)) as u32),
+                        stp: SEED_MODES[((i / 3) % 4) as usize],
                     }
                 })
                 .collect(),
