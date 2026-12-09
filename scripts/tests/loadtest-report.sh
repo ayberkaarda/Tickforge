@@ -58,9 +58,14 @@ status="$(run half)"
 check "partialMeasurementExitsNonZero" test "$status" -ne 0
 check "partialMeasurementPreservesReport" test "$(cat "$tmp/results.md")" = "$previous"
 
+printf '%s\n' "$previous" >"$tmp/results.md"
+inode_before="$(ls -i "$tmp/results.md" | cut -d' ' -f1)"
 status="$(run ok)"
 check "fullMeasurementSucceeds" test "$status" -eq 0
 check "fullMeasurementWritesSixRows" test "$(grep -c '^| fake |' "$tmp/results.md")" -eq 6
+# The old report is never truncated in place: the new one is renamed over it.
+check "replacesTheReportByRename" test "$(ls -i "$tmp/results.md" | cut -d' ' -f1)" != "$inode_before"
+check "leavesNoTemporaryFile" test "$(find "$tmp" -maxdepth 1 -name 'results.md?*' | wc -l)" -eq 0
 
 # A report kept private stays private, and a symlinked report is written
 # through the link. Skipped where the file system cannot show either.

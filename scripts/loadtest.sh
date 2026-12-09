@@ -129,16 +129,25 @@ if [[ "$measured" -ne "$ROWS" ]]; then
 fi
 
 if [[ -n "$OUT" ]]; then
-  mkdir -p "$(dirname "$OUT")"
-  # The whole report is ready before the target is touched, so a failed run
-  # never leaves half a report.
-  tmp="$(mktemp "${TMPDIR:-/tmp}/loadtest-report.XXXXXX")"
+  # A symlinked report is updated at its target, not replaced by a file.
+  target="$OUT"
+  [[ -L "$OUT" ]] && target="$(readlink -f "$OUT")"
+  mkdir -p "$(dirname "$target")"
+  # The new report is written in full next to the target, then renamed over
+  # it in one step: the old report stays whole until then, and a reader never
+  # sees half of either.
+  tmp="$(mktemp "$target.XXXXXX")"
   trap 'rm -f "$tmp"' EXIT
   report "$table" >"$tmp"
-  # Copying the content in keeps an existing report's mode and owner and writes
-  # through a symlink; a new file gets the usual mode from the umask.
-  cat "$tmp" >"$OUT"
-  cat "$OUT"
+  if [[ -e "$target" ]]; then
+    # Keep the existing report's mode (GNU stat, else BSD stat).
+    chmod "$(stat -c %a "$target" 2>/dev/null || stat -f %Lp "$target")" "$tmp"
+  else
+    # mktemp creates 0600; a new report gets the usual mode from the umask.
+    chmod "$(printf '%o' $((0666 & ~$(umask))))" "$tmp"
+  fi
+  mv -f "$tmp" "$target"
+  cat "$target"
 else
   report "$table"
 fi
