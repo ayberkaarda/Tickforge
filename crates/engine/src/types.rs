@@ -57,6 +57,31 @@ impl SubAssign for Qty {
 #[serde(transparent)]
 pub struct OrderId(pub u64);
 
+/// Trading account that owns an order. Self-trade prevention compares these;
+/// the engine attaches no other meaning to them.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct AccountId(pub u32);
+
+/// What happens when an incoming order would trade against a resting order of
+/// the same [`AccountId`] (ADR 0004). Chosen per incoming order; for an amend
+/// that crosses, the amended order's own mode applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StpMode {
+    /// No prevention: same-account orders trade like any others.
+    #[default]
+    None,
+    /// Cancel the incoming order's remainder; the resting order stays.
+    CancelNewest,
+    /// Cancel the resting order and keep matching.
+    CancelOldest,
+    /// Cancel the resting order and the incoming order's remainder.
+    CancelBoth,
+}
+
 /// Side of the book an order rests on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

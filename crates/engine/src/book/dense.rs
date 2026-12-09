@@ -31,7 +31,7 @@ use rustc_hash::FxHashMap;
 
 use super::{reject, Depth, InvariantViolation, LevelView, Limits, OrderView};
 use crate::messages::{CancelReason, Command, Event, RejectReason};
-use crate::types::{OrderId, OrderKind, Price, Qty, Side};
+use crate::types::{AccountId, OrderId, OrderKind, Price, Qty, Side, StpMode};
 
 /// Null link in the slab lists.
 const NIL: u32 = u32::MAX;
@@ -63,7 +63,19 @@ struct Node {
     price: Price,
     prev: u32,
     next: u32,
+    account: AccountId,
     side: Side,
+    /// Applies when this order is amended into a crossing price.
+    stp: StpMode,
+}
+
+/// The incoming side of a match: a new order, or an amended one re-entering.
+#[derive(Debug, Clone, Copy)]
+struct Taker {
+    id: OrderId,
+    side: Side,
+    account: AccountId,
+    stp: StpMode,
 }
 
 /// FIFO queue of resting orders at one price: a list through the slab.
@@ -562,7 +574,19 @@ impl DenseBook {
                 side,
                 kind,
                 qty,
-            } => self.new_order(id, side, kind, qty, out),
+                account,
+                stp,
+            } => self.new_order(
+                Taker {
+                    id,
+                    side,
+                    account,
+                    stp,
+                },
+                kind,
+                qty,
+                out,
+            ),
             Command::Cancel { id } => self.cancel(id, out),
             Command::Amend {
                 id,
@@ -831,14 +855,8 @@ impl DenseBook {
 
     // ---------------------------------------------------------------- commands
 
-    fn new_order(
-        &mut self,
-        id: OrderId,
-        side: Side,
-        kind: OrderKind,
-        qty: Qty,
-        out: &mut Vec<Event>,
-    ) {
+    fn new_order(&mut self, taker: Taker, kind: OrderKind, qty: Qty, out: &mut Vec<Event>) {
+        let Taker { id, side, .. } = taker;
         if self.index.contains_key(&id) {
             return reject(id, RejectReason::DuplicateId, out);
         }
@@ -860,10 +878,16 @@ impl DenseBook {
             kind,
             qty,
         });
-        let remaining = self.match_incoming(id, side, limit, qty, out);
-        if remaining.is_positive() {
+        let (remaining, stopped) = self.match_incoming(taker, limit, qty, out);
+        if stopped {
+            out.push(Event::Cancelled {
+                id,
+                remaining,
+                reason: CancelReason::SelfTrade,
+            });
+        } else if remaining.is_positive() {
             match limit {
-                Some(price) => self.rest(id, side, price, remaining, out),
+                Some(price) => self.rest(taker, price, remaining, out),
                 None => out.push(Event::Cancelled {
                     id,
                     remaining,
@@ -892,6 +916,8 @@ impl DenseBook {
             side,
             price: old_price,
             qty: current,
+            account,
+            stp,
             ..
         } = *self.slab.get(slot);
         let price = new_price.unwrap_or(old_price);
@@ -951,9 +977,21 @@ impl DenseBook {
             priority_kept: false,
         });
         self.remove_resting(id, out);
-        let remaining = self.match_incoming(id, side, Some(price), new_qty, out);
-        if remaining.is_positive() {
-            self.rest(id, side, price, remaining, out);
+        let taker = Taker {
+            id,
+            side,
+            account,
+            stp,
+        };
+        let (remaining, stopped) = self.match_incoming(taker, Some(price), new_qty, out);
+        if stopped {
+            out.push(Event::Cancelled {
+                id,
+                remaining,
+                reason: CancelReason::SelfTrade,
+            });
+        } else if remaining.is_positive() {
+            self.rest(taker, price, remaining, out);
         }
     }
 
@@ -985,15 +1023,37 @@ impl DenseBook {
 
     /// Match an incoming order against the opposite side until it is filled or
     /// the best opposite price no longer satisfies `limit` (`None` = market).
-    /// Returns the unfilled quantity.
+    /// Returns the unfilled quantity, and `true` when self-trade prevention
+    /// stopped the order (its remainder must then be cancelled, not rested).
     fn match_incoming(
         &mut self,
-        taker_id: OrderId,
-        side: Side,
+        taker: Taker,
+        limit: Option<Price>,
+        qty: Qty,
+        out: &mut Vec<Event>,
+    ) -> (Qty, bool) {
+        // Two copies of the loop: with prevention off, the self-trade check
+        // and the per-level change tracking compile away entirely.
+        if taker.stp == StpMode::None {
+            self.match_loop::<false>(taker, limit, qty, out)
+        } else {
+            self.match_loop::<true>(taker, limit, qty, out)
+        }
+    }
+
+    fn match_loop<const STP: bool>(
+        &mut self,
+        taker: Taker,
         limit: Option<Price>,
         mut qty: Qty,
         out: &mut Vec<Event>,
-    ) -> Qty {
+    ) -> (Qty, bool) {
+        let Taker {
+            id: taker_id,
+            side,
+            account,
+            stp,
+        } = taker;
         let maker_side = side.opposite();
         let base = self.base;
         let (ladder, slab, index) = match maker_side {
@@ -1015,9 +1075,31 @@ impl DenseBook {
             let level = ladder
                 .level_mut(base, price)
                 .expect("the best price has a level");
+            let mut changed = false;
+            let mut stopped = false;
             while qty.is_positive() && level.head != NIL {
                 let head = level.head;
                 let maker = slab.get_mut(head);
+                if STP && maker.account == account {
+                    if stp != StpMode::CancelNewest {
+                        let (maker_id, remaining) = (maker.id, maker.qty);
+                        slab.unlink(level, head);
+                        slab.release(head);
+                        index.remove(&maker_id);
+                        out.push(Event::Cancelled {
+                            id: maker_id,
+                            remaining,
+                            reason: CancelReason::SelfTrade,
+                        });
+                        changed = true;
+                    }
+                    if stp != StpMode::CancelOldest {
+                        stopped = true;
+                        break;
+                    }
+                    continue;
+                }
+                changed = true;
                 let fill = qty.min(maker.qty);
                 maker.qty -= fill;
                 level.total -= fill;
@@ -1039,20 +1121,32 @@ impl DenseBook {
 
             let total = level.total;
             let emptied = level.is_empty();
-            out.push(Event::BookDelta {
-                side: maker_side,
-                price,
-                qty: total,
-            });
+            // A level left untouched (stopped at its first order) gets no delta.
+            if !STP || changed {
+                out.push(Event::BookDelta {
+                    side: maker_side,
+                    price,
+                    qty: total,
+                });
+            }
             if emptied {
                 ladder.drop_level(base, price);
             }
+            if STP && stopped {
+                return (qty, true);
+            }
         }
-        qty
+        (qty, false)
     }
 
     /// Append an order to the tail of its level and publish the new level total.
-    fn rest(&mut self, id: OrderId, side: Side, price: Price, qty: Qty, out: &mut Vec<Event>) {
+    fn rest(&mut self, taker: Taker, price: Price, qty: Qty, out: &mut Vec<Event>) {
+        let Taker {
+            id,
+            side,
+            account,
+            stp,
+        } = taker;
         if self.ladder(side).slot(self.base, price).is_none()
             && !self.ladder(side).far.contains_key(&price)
         {
@@ -1064,7 +1158,9 @@ impl DenseBook {
             price,
             prev: NIL,
             next: NIL,
+            account,
             side,
+            stp,
         });
         let base = self.base;
         let ladder = match side {
@@ -1163,6 +1259,8 @@ mod tests {
                 price: Price(price),
             },
             qty: Qty(qty),
+            account: AccountId(0),
+            stp: StpMode::None,
         }
     }
 
@@ -1174,6 +1272,11 @@ mod tests {
                 order_capacity: 4,
             },
         )
+    }
+
+    #[test]
+    fn node_stays_forty_bytes() {
+        assert_eq!(std::mem::size_of::<Node>(), 40);
     }
 
     #[test]
@@ -1224,6 +1327,8 @@ mod tests {
             side: Side::Buy,
             kind: OrderKind::Market,
             qty: Qty(1_000_000),
+            account: AccountId(0),
+            stp: StpMode::None,
         });
         for (n, cmd) in cmds.into_iter().enumerate() {
             let (mut got, mut want) = (Vec::new(), Vec::new());

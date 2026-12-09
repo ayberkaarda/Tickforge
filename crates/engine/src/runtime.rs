@@ -616,6 +616,7 @@ impl<B> EngineThread<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{AccountId, StpMode};
     use crate::types::{OrderId, OrderKind, Price, Qty, Side};
 
     fn limit(id: u64, side: Side, price: i64, qty: i64) -> Command {
@@ -626,6 +627,8 @@ mod tests {
                 price: Price(price),
             },
             qty: Qty(qty),
+            account: AccountId(0),
+            stp: StpMode::None,
         }
     }
 

@@ -2,18 +2,25 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{OrderId, OrderKind, Price, Qty, Side};
+use crate::types::{AccountId, OrderId, OrderKind, Price, Qty, Side, StpMode};
 
 /// A request processed by [`crate::OrderBook::process`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
     /// Submit a new limit or market order.
+    ///
+    /// `account` and `stp` drive self-trade prevention (ADR 0004). Both default
+    /// when absent from serialised input; `StpMode::None` keeps plain matching.
     NewOrder {
         id: OrderId,
         side: Side,
         kind: OrderKind,
         qty: Qty,
+        #[serde(default)]
+        account: AccountId,
+        #[serde(default)]
+        stp: StpMode,
     },
     /// Cancel a resting order.
     Cancel { id: OrderId },
@@ -38,6 +45,10 @@ pub enum CancelReason {
     UserRequested,
     /// A market order found no more liquidity; its remainder is dropped.
     NoLiquidity,
+    /// Self-trade prevention removed the order: a resting order under
+    /// `CancelOldest`/`CancelBoth`, or the incoming order's remainder under
+    /// `CancelNewest`/`CancelBoth` (ADR 0004).
+    SelfTrade,
 }
 
 /// Why a command was refused without changing the book.
