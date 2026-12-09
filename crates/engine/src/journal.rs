@@ -55,9 +55,11 @@
 //!
 //! [`recover`] loads the newest snapshot whose checksum holds (falling back to
 //! older ones), then replays every journaled command after it, in sequence.
-//! A torn record at the end of the newest segment (a crash mid-write: less
-//! than one record of bytes, or zeros) is cut off; damage anywhere else, a gap in the sequence or a journal written with
-//! different [`Limits`] is an error, never silently skipped.
+//! A torn record at the end of the newest segment (a crash mid-write: a
+//! record cut short by the end of the file, or a bad record followed by
+//! nothing but zeros) is cut off. Damage anywhere else, including a bad
+//! record with any other data after it, a gap in the sequence or a journal
+//! written with different [`Limits`] is an error, never silently skipped.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
@@ -84,8 +86,6 @@ const SEGMENT_HEADER_LEN: usize = 32;
 /// Longest command encoding (tag 3 limit order is 31 bytes); anything longer
 /// in a record length is damage.
 const MAX_COMMAND_LEN: usize = 64;
-/// Longest possible record: `len:u32 seq:u64`, the command, `check:u64`.
-const MAX_RECORD_LEN: usize = 4 + 8 + MAX_COMMAND_LEN + 8;
 const SNAPSHOT_ORDER_LEN: usize = 8 + 1 + 8 + 8 + 4 + 1;
 
 /// Journal settings.
@@ -437,8 +437,10 @@ struct SegmentScan {
     good_len: u64,
     /// The file was longer than `good_len`.
     damaged: bool,
-    /// The bytes after `good_len` look like an interrupted append: shorter
-    /// than one record, or all zeros (a file extended but never written).
+    /// The bytes after `good_len` look like an interrupted append: a record
+    /// cut short by the end of the file, or a bad record with nothing but
+    /// zeros (a file extended but never written) after it. A bad record with
+    /// any other data after it is damage, never a torn write.
     torn_tail: bool,
 }
 
@@ -477,14 +479,20 @@ where
 
     let mut expected = first_seq;
     let mut good = r.pos;
+    let mut torn_tail = true;
     loop {
         if r.pos == bytes.len() {
             break;
         }
-        let Some(record) = read_record(&mut r) else {
-            break;
+        let (seq, cmd) = match read_record(&mut r) {
+            RecordRead::Record(seq, cmd) => (seq, cmd),
+            RecordRead::Incomplete => break,
+            RecordRead::Bad { end } => {
+                let after = end.unwrap_or(good);
+                torn_tail = bytes[after..].iter().all(|&b| b == 0);
+                break;
+            }
         };
-        let (seq, cmd) = record;
         if seq != expected {
             return Err(invalid(format!(
                 "{name}: record for command {seq} where {expected} was expected"
@@ -494,33 +502,53 @@ where
         expected += 1;
         good = r.pos;
     }
-    let rest = &bytes[good..];
     Ok(SegmentScan {
         good_len: good as u64,
-        damaged: !rest.is_empty(),
-        torn_tail: rest.len() < MAX_RECORD_LEN || rest.iter().all(|&b| b == 0),
+        damaged: good < bytes.len(),
+        torn_tail,
     })
 }
 
-/// One record, or `None` if it is incomplete or fails its checksum.
-fn read_record(r: &mut Reader<'_>) -> Option<(u64, Command)> {
+/// What [`read_record`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum RecordRead {
+    Record(u64, Command),
+    /// The file ends inside the record: an append cut short.
+    Incomplete,
+    /// A record that cannot be one: a length out of range (`end` is `None`,
+    /// the record's extent is unknown), or a complete record that fails its
+    /// checksum or does not decode (`end` is where it ends).
+    Bad {
+        end: Option<usize>,
+    },
+}
+
+/// Reads one record.
+fn read_record(r: &mut Reader<'_>) -> RecordRead {
     let start = r.pos;
-    let len = r.u32()? as usize;
+    let Some(len) = r.u32() else {
+        return RecordRead::Incomplete;
+    };
+    let len = len as usize;
     if len == 0 || len > MAX_COMMAND_LEN {
-        return None;
+        return RecordRead::Bad { end: None };
     }
-    let seq = r.u64()?;
-    let payload = r.take(len)?;
+    let (Some(seq), Some(payload)) = (r.u64(), r.take(len)) else {
+        return RecordRead::Incomplete;
+    };
     let end = r.pos;
-    let check = r.u64()?;
+    let Some(check) = r.u64() else {
+        return RecordRead::Incomplete;
+    };
+    let bad = RecordRead::Bad { end: Some(r.pos) };
     let mut h = Fnv1a::new();
     h.write(&r.bytes[start..end]);
     if h.finish() != check {
-        return None;
+        return bad;
     }
     match decode_command(payload) {
-        Ok((cmd, used)) if used == len => Some((seq, cmd)),
-        _ => None,
+        Ok((cmd, used)) if used == len => RecordRead::Record(seq, cmd),
+        _ => bad,
     }
 }
 
@@ -1101,17 +1129,14 @@ mod tests {
         encode_record(7, &limit(1, Side::Buy, 100, 5), &mut buf);
         encode_record(8, &Command::Cancel { id: OrderId(1) }, &mut buf);
         let mut r = Reader::new(&buf);
-        assert_eq!(read_record(&mut r), Some((7, limit(1, Side::Buy, 100, 5))));
-        assert_eq!(
-            read_record(&mut r),
-            Some((8, Command::Cancel { id: OrderId(1) }))
-        );
+        assert_eq!(read(&mut r), Some((7, limit(1, Side::Buy, 100, 5))));
+        assert_eq!(read(&mut r), Some((8, Command::Cancel { id: OrderId(1) })));
         assert_eq!(r.pos, buf.len());
 
         for cut in 0..buf.len() {
             let mut r = Reader::new(&buf[..cut]);
-            let first = read_record(&mut r);
-            let second = read_record(&mut r);
+            let first = read(&mut r);
+            let second = read(&mut r);
             assert!(second.is_none(), "cut at {cut} read a whole second record");
             assert!(first.is_none() || r.pos <= cut);
         }
@@ -1119,8 +1144,8 @@ mod tests {
             let mut bad = buf.clone();
             bad[i] ^= 0x40;
             let mut r = Reader::new(&bad);
-            let a = read_record(&mut r);
-            let b = read_record(&mut r);
+            let a = read(&mut r);
+            let b = read(&mut r);
             assert!(
                 a.is_none() || b.is_none(),
                 "flip at byte {i} went unnoticed"
@@ -1169,6 +1194,13 @@ mod tests {
             );
         }
         assert_eq!(decode_snapshot(&bytes[..bytes.len() - 1]), None);
+    }
+
+    fn read(r: &mut Reader<'_>) -> Option<(u64, Command)> {
+        match read_record(r) {
+            RecordRead::Record(seq, cmd) => Some((seq, cmd)),
+            _ => None,
+        }
     }
 
     #[test]

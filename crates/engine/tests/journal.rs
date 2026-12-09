@@ -486,3 +486,58 @@ fn process_crash_recovers_the_exact_state() {
         reference_state(&more, more.len())
     );
 }
+
+/// Byte offset of every record in a segment, plus the file length.
+fn record_bounds(segment: &[u8]) -> Vec<usize> {
+    let mut bounds = vec![32];
+    let mut pos = 32;
+    while pos < segment.len() {
+        let len = u32::from_le_bytes(segment[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4 + 8 + len + 8;
+        bounds.push(pos);
+    }
+    assert_eq!(pos, segment.len(), "segment does not end on a record");
+    bounds
+}
+
+#[test]
+fn a_bad_complete_record_with_a_good_one_after_it_is_refused() {
+    let dir = temp_dir("badrecord");
+    let commands = stream(2_000);
+    run_journaled(&config(&dir, 1_000_000), &commands);
+    fs::remove_file(files(&dir, "snap-").last().unwrap()).unwrap();
+    let segment = files(&dir, "seg-").last().unwrap().clone();
+    let full = fs::read(&segment).unwrap();
+    let bounds = record_bounds(&full);
+    // Two adjacent records shorter together than the longest record (a
+    // cancel and a limit order), so the bytes from the bad one to the end of
+    // the file look short enough to be a torn write.
+    let k = (0..bounds.len() - 2)
+        .find(|&k| bounds[k + 2] - bounds[k] < 84)
+        .expect("a short pair of records");
+    let mut bad = full[..bounds[k + 2]].to_vec();
+    bad[bounds[k] + 12] ^= 0x40;
+    fs::write(&segment, &bad).unwrap();
+    let err = journal::recover::<DenseBook>(&dir, Limits::default())
+        .expect_err("a good record after a bad one is not a torn write");
+    assert!(
+        err.to_string().contains("not an interrupted write"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(&segment).unwrap(),
+        bad,
+        "a refused recovery repaired"
+    );
+
+    // The same damage in the final record, with nothing after it, is the
+    // trace of an interrupted write and is cut off.
+    let mut torn = full[..bounds[k + 2]].to_vec();
+    torn[bounds[k + 1] + 12] ^= 0x40;
+    fs::write(&segment, &torn).unwrap();
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("torn final record");
+    assert_eq!(
+        r.report.truncated_bytes,
+        (bounds[k + 2] - bounds[k + 1]) as u64
+    );
+}
