@@ -164,7 +164,8 @@ pub struct RecoveryReport {
     /// allocator continues above it. [`open`] raises it past every id the
     /// previous run may have issued and records that before it returns.
     pub max_order_id: u64,
-    /// Snapshots skipped because they were damaged.
+    /// Damaged snapshots found (and deleted): newer ones the replay had to
+    /// reach past, and older ones that could not have served as a backup.
     pub bad_snapshots: usize,
     /// Commands replayed after the snapshot.
     pub replayed: u64,
@@ -207,6 +208,8 @@ fn parse_name(name: &str, prefix: &str, suffix: &str) -> Option<u64> {
 struct Listing {
     segments: Vec<u64>,
     snapshots: Vec<u64>,
+    /// Unfinished snapshot temp files (`snap-<seq>.tfs.tmp`) from a crash.
+    temps: Vec<PathBuf>,
 }
 
 fn list(dir: &Path) -> io::Result<Listing> {
@@ -219,9 +222,13 @@ fn list(dir: &Path) -> io::Result<Listing> {
             listing.segments.push(seq);
         } else if let Some(seq) = parse_name(name, "snap-", ".tfs") {
             listing.snapshots.push(seq);
-        } else if name.starts_with("snap-") && name.ends_with(".tmp") {
+        } else if name
+            .strip_suffix(".tmp")
+            .and_then(|n| parse_name(n, "snap-", ".tfs"))
+            .is_some()
+        {
             // An unfinished snapshot from a crash; never renamed, never valid.
-            fs::remove_file(entry.path())?;
+            listing.temps.push(entry.path());
         }
     }
     listing.segments.sort_unstable();
@@ -642,8 +649,13 @@ fn recover_locked<B: Book>(dir: &Path, limits: Limits) -> io::Result<(Recovery<B
     let mut bad = Vec::new();
     for &seq in listing.snapshots.iter().rev() {
         let bytes = fs::read(dir.join(snapshot_name(seq)))?;
-        match decode_snapshot(&bytes) {
-            Some(snap) if snap.seq == seq => {
+        match decode_snapshot(&bytes).filter(|snap| snap.seq == seq) {
+            // Older snapshots are checked too: retention counts them as
+            // backups, so a damaged one must not stay to be counted.
+            Some(snap) if base.is_some() => {
+                check_limits(snap.limits, limits, &format!("snapshot {seq}"))?;
+            }
+            Some(snap) => {
                 check_limits(snap.limits, limits, &format!("snapshot {seq}"))?;
                 let book = B::from_resting(limits, &snap.orders).map_err(|e| {
                     invalid(format!(
@@ -655,7 +667,6 @@ fn recover_locked<B: Book>(dir: &Path, limits: Limits) -> io::Result<(Recovery<B
                 report.snapshot_orders = snap.orders.len();
                 report.max_order_id = snap.max_order_id;
                 base = Some((seq, book));
-                break;
             }
             _ => {
                 report.bad_snapshots += 1;
@@ -740,11 +751,13 @@ fn recover_locked<B: Book>(dir: &Path, limits: Limits) -> io::Result<(Recovery<B
             .sync_all()?;
     }
     // Damaged snapshots have served their purpose (the replay reached past
-    // them); left in place they would count against `keep_snapshots`.
-    for &seq in &listing.snapshots {
-        if seq != report.snapshot_seq && bad.contains(&seq) {
-            fs::remove_file(dir.join(snapshot_name(seq)))?;
-        }
+    // the newer ones; the older ones are older than the base); left in place
+    // they would count against `keep_snapshots`.
+    for &seq in &bad {
+        fs::remove_file(dir.join(snapshot_name(seq)))?;
+    }
+    for temp in &listing.temps {
+        fs::remove_file(temp)?;
     }
     report.last_seq = engine.last_seq();
     Ok((Recovery { engine, report }, had_journal))

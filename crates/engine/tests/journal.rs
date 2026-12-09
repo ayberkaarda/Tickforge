@@ -564,6 +564,39 @@ fn a_journal_directory_has_one_owner_at_a_time() {
 }
 
 #[test]
+fn retention_never_counts_a_damaged_snapshot() {
+    let dir = temp_dir("retain");
+    let commands = stream(300);
+    let keep_all = JournalConfig {
+        keep_snapshots: 10,
+        ..config(&dir, 1_000_000)
+    };
+    // Three clean runs: snapshots 0, 100, 200, 300 and a segment after each.
+    for part in commands.chunks(100) {
+        run_journaled(&keep_all, part);
+    }
+    let snap = |seq: u64| dir.join(format!("snap-{seq:020}.tfs"));
+    let damage = |path: &Path| {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[60] ^= 1;
+        fs::write(path, bytes).unwrap();
+    };
+    damage(&snap(200));
+    // A restart that keeps two snapshots must keep two good ones (100 and
+    // 300) and the segments the older one needs.
+    run_journaled(&config(&dir, 1_000_000), &[]);
+    damage(&snap(300));
+    let r = journal::recover::<DenseBook>(&dir, Limits::default())
+        .expect("recover from the older good snapshot");
+    assert_eq!(r.report.snapshot_seq, 100);
+    assert_eq!(r.report.last_seq, 300);
+    assert_eq!(
+        r.engine.book().resting_orders(),
+        reference_state(&commands, 300)
+    );
+}
+
+#[test]
 fn every_start_reserves_order_ids_durably() {
     let dir = temp_dir("ids");
     let cfg = config(&dir, 1_000_000);
@@ -585,4 +618,26 @@ fn every_start_reserves_order_ids_durably() {
     // The reservation survives into the journal's own snapshots.
     let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("recover");
     assert_eq!(r.report.max_order_id, 2 * lost);
+}
+
+#[test]
+fn recovery_only_removes_its_own_temp_files_and_only_when_it_succeeds() {
+    let dir = temp_dir("tmp");
+    run_journaled(&config(&dir, 1_000_000), &stream(100));
+    let notes = dir.join("snap-notes.tmp");
+    let unfinished = dir.join(format!("snap-{:020}.tfs.tmp", 100));
+    fs::write(&notes, b"not a journal file").unwrap();
+    fs::write(&unfinished, b"half a snapshot").unwrap();
+    let other = Limits {
+        max_qty: engine::Qty(5),
+        ..Limits::default()
+    };
+    journal::recover::<DenseBook>(&dir, other).expect_err("limits mismatch");
+    assert!(
+        notes.exists() && unfinished.exists(),
+        "a refused recovery repaired"
+    );
+    journal::recover::<DenseBook>(&dir, Limits::default()).expect("recover");
+    assert!(notes.exists(), "deleted a file the journal does not own");
+    assert!(!unfinished.exists(), "left an unfinished snapshot");
 }
