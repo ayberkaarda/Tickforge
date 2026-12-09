@@ -58,6 +58,7 @@ cases() {
   check "$via rejectsArray" test "$(smoke '[{"status":"ok"}]')" -ne 0
   # A raw NUL byte (printf turns \0 into one) must reach the parser, which refuses it.
   check "$via rejectsRawNulInStatus" test "$(smoke '{"status":"o\0k"}')" -ne 0
+  check "$via rejectsRawNulAfterTheObject" test "$(smoke '{"status":"ok"}\0garbage')" -ne 0
 }
 
 if command -v jq >/dev/null 2>&1; then
@@ -70,6 +71,12 @@ if command -v node >/dev/null 2>&1; then
 else
   echo "skip: node not installed, its path is not tested here"
 fi
+# Some jq versions stop reading at the first NUL byte and would see only the
+# object before it; smoke.sh refuses a body with a NUL before any parser runs.
+# A parser that accepts everything shows it.
+printf '#!/usr/bin/env bash\ncat >/dev/null\nexit 0\n' >"$tmp/bin/accept-all"
+chmod +x "$tmp/bin/accept-all"
+check "rejectsNulBeforeParsing" test "$(JQ="$tmp/bin/accept-all" smoke '{"status":"ok"}\0garbage')" -ne 0
 JQ="$missing" NODE="$missing" check "failsClearlyWithoutAParser" test "$(JQ="$missing" NODE="$missing" smoke '{"status":"ok"}')" -ne 0
 check "  ...and says why" grep -q "needs jq or node" "$tmp/out.log"
 
