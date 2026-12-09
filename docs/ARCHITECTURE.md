@@ -7,14 +7,14 @@ Tickforge is split into a thin async gateway and a single-threaded, deterministi
 ```mermaid
 flowchart LR
   subgraph Clients
-    WEB["Web terminal<br/>Next.js + Canvas/WebGL"]
+    WEB["Web terminal<br/>Next.js + Canvas"]
     BOTS["Bots<br/>market makers, takers"]
   end
   subgraph Gateway["Gateway (Axum, tokio)"]
     WSIN["WS / REST order entry<br/>validation, rate limit"]
     MD["Market-data publisher<br/>WS fan-out, conflation"]
   end
-  subgraph Core["Engine thread (pinned core)"]
+  subgraph Core["Engine thread"]
     RBIN[["Inbound ring buffer<br/>SPSC, pre-allocated"]]
     SEQ["Sequencer<br/>assigns seq no."]
     ME["Matching engine<br/>price-time priority"]
@@ -90,7 +90,7 @@ Market makers quote around a random-walk fair value and skew by inventory. Taker
 
 ### web
 
-A Next.js terminal. Canvas renders the depth chart and ladder at 60 fps; ECharts renders latency histograms.
+A Next.js terminal. Canvas renders the depth chart and ladder at 60 fps; the latency charts are drawn as SVG.
 
 ## Messages
 
