@@ -102,6 +102,49 @@ describe("Slip", () => {
     expect(os.sent.at(-1)).toEqual({ type: "cancel", order_id: 42 });
   });
 
+  it("never turns an amend into a new order when the order closes while the form is open", () => {
+    const { rt, os } = runtime();
+    act(() =>
+      os.push({ type: "exec_report", kind: "ack", order_id: 7, client_order_id: 99, side: "sell", price: 10_010, last_qty: 0, leaves_qty: 10, reason: null, engine_seq: 5 }),
+    );
+    const { rerender } = render(<Slip rt={rt} now={0} />);
+    fireEvent.click(screen.getByRole("button", { name: "Amend order 7" }));
+    rerender(<Slip rt={rt} now={1} />);
+    expect(screen.getByRole("button", { name: /amend #7/i })).toBeTruthy();
+
+    // Someone else fills the order while the amend form is still open.
+    act(() =>
+      os.push({ type: "exec_report", kind: "fill", order_id: 7, client_order_id: 99, side: "sell", price: 10_010, last_qty: 10, leaves_qty: 0, reason: null, engine_seq: 6 }),
+    );
+    rerender(<Slip rt={rt} now={2} />);
+    os.sent.length = 0;
+    fireEvent.submit(document.querySelector("form")!);
+    expect(os.sent).toEqual([]);
+    const submit = document.querySelector(".tf-submit") as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    expect(screen.getByText(/order #7 is no longer open/i)).toBeTruthy();
+
+    // Going back to a new order is an explicit step, and then a new order works again.
+    fireEvent.click(screen.getByRole("button", { name: "Back to a new order" }));
+    expect(screen.getByRole("button", { name: /^buy 10 limit/i })).toBeTruthy();
+  });
+
+  it("will not amend with a price too large to send", () => {
+    const { rt, os } = runtime();
+    act(() =>
+      os.push({ type: "exec_report", kind: "ack", order_id: 7, client_order_id: 99, side: "sell", price: 10_010, last_qty: 0, leaves_qty: 10, reason: null, engine_seq: 5 }),
+    );
+    const { rerender } = render(<Slip rt={rt} now={0} />);
+    fireEvent.click(screen.getByRole("button", { name: "Amend order 7" }));
+    rerender(<Slip rt={rt} now={1} />);
+    fireEvent.change(screen.getByLabelText("Price"), { target: { value: "9".repeat(400) } });
+    fireEvent.change(screen.getByLabelText("Quantity"), { target: { value: "5" } });
+    os.sent.length = 0;
+    fireEvent.submit(document.querySelector("form")!);
+    expect(os.sent).toEqual([]);
+    expect((document.querySelector(".tf-submit") as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("will not send without a quantity", () => {
     const { rt, os } = runtime();
     render(<Slip rt={rt} now={0} />);
