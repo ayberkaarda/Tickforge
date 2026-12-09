@@ -18,28 +18,40 @@ wait_for() {
   return 1
 }
 
-# Top-level `status` of a JSON body on stdin, empty if it is not a JSON object
-# (jq where installed, else node).
-json_status() {
-  if command -v jq >/dev/null 2>&1; then
-    jq -r 'if type == "object" and (.status | type) == "string" then .status else empty end' 2>/dev/null || true
-  else
-    node -e '
+# Succeeds when stdin is exactly one JSON object whose top-level `status` is
+# the string "ok". The parser decides and answers with its exit status; JQ /
+# NODE name the binaries (jq is used where installed, else node).
+health_ok() {
+  local jq="${JQ:-jq}" node="${NODE:-node}"
+  if command -v "$jq" >/dev/null 2>&1; then
+    "$jq" -e -s 'length == 1 and (.[0] | type == "object" and .status == "ok")' >/dev/null 2>&1
+  elif command -v "$node" >/dev/null 2>&1; then
+    "$node" -e '
       let s = "";
       process.stdin.on("data", (d) => (s += d)).on("end", () => {
+        let v;
         try {
-          const v = JSON.parse(s);
-          if (v && typeof v === "object" && typeof v.status === "string") console.log(v.status);
-        } catch {}
-      });' 2>/dev/null || true
+          v = JSON.parse(s);
+        } catch {
+          process.exit(1);
+        }
+        const ok = v !== null && typeof v === "object" && !Array.isArray(v) && v.status === "ok";
+        process.exit(ok ? 0 : 1);
+      });' 2>/dev/null
+  else
+    echo "FAIL: the health check needs jq or node to read JSON" >&2
+    return 2
   fi
 }
 
 expect_ok_status() {
-  local name="$1" url="$2" body
+  local name="$1" url="$2" body status=0
   wait_for "$url"
   body="$(curl -fsS "$url")"
-  if [[ "$(json_status <<<"$body")" != "ok" ]]; then
+  printf '%s' "$body" | health_ok || status=$?
+  if ((status == 2)); then
+    return 1
+  elif ((status != 0)); then
     echo "FAIL: $name health returned: $body" >&2
     return 1
   fi
