@@ -272,6 +272,14 @@ fn compare_state(name: &str, book: &dyn Book, reference: &ReferenceBook) -> Resu
             book.depth(usize::MAX)
         ));
     }
+    // The snapshot listing (M1) must be the reference's, order for order.
+    let resting = Book::resting_orders(reference);
+    if book.resting_orders() != resting {
+        return Err(format!(
+            "{name} resting orders {:?} != reference {resting:?}",
+            book.resting_orders()
+        ));
+    }
     for (side, levels) in [(Side::Buy, &depth.bids), (Side::Sell, &depth.asks)] {
         for l in levels {
             let (got, want) = (book.queue(side, l.price), reference.queue(side, l.price));
