@@ -564,36 +564,6 @@ fn a_journal_directory_has_one_owner_at_a_time() {
 }
 
 #[test]
-fn dropping_the_tap_wakes_a_parked_writer() {
-    let dir = temp_dir("dropwake");
-    let cfg = JournalConfig {
-        fsync_interval: Duration::from_secs(20),
-        ..config(&dir, 1_000_000)
-    };
-    let (_recovery, mut tap, writer) =
-        journal::open::<DenseBook>(&cfg, Limits::default()).expect("open");
-    let status = writer.status();
-    tap.record(1, &stream(1)[0]);
-    tap.batch_end();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while status.written_seq() < 1 {
-        assert!(Instant::now() < deadline, "writer did not write");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    // The writer now parks until its sync is due, 20 s away.
-    std::thread::sleep(Duration::from_millis(100));
-    let start = Instant::now();
-    drop(tap);
-    writer.join().expect("journal writer");
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "shutdown waited {:?} for the fsync interval",
-        start.elapsed()
-    );
-    assert_eq!(status.durable_seq(), 1);
-}
-
-#[test]
 fn retention_never_counts_a_damaged_snapshot() {
     let dir = temp_dir("retain");
     let commands = stream(300);

@@ -847,6 +847,9 @@ struct WriterWake {
     /// Times the writer parked, for tests.
     #[cfg(test)]
     parks: AtomicU64,
+    /// Timeout of the writer's latest park in milliseconds, for tests.
+    #[cfg(test)]
+    last_park_ms: AtomicU64,
 }
 
 /// The [`CommandTap`] that feeds the journal writer. Pass it to
@@ -1105,6 +1108,9 @@ impl Writer {
                 } else {
                     IDLE_PARK
                 };
+                #[cfg(test)]
+                wake.last_park_ms
+                    .store(timeout.as_millis() as u64, Ordering::SeqCst);
                 thread::park_timeout(timeout);
             }
             wake.sleeping.store(false, Ordering::Relaxed);
@@ -1384,6 +1390,41 @@ mod tests {
             parks <= 20,
             "an idle failed writer woke {parks} times in 500 ms"
         );
+    }
+
+    #[test]
+    fn dropping_the_tap_wakes_a_parked_writer() {
+        let dir =
+            std::env::temp_dir().join(format!("tickforge-journal-dropwake-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let config = JournalConfig {
+            fsync_interval: Duration::from_secs(30),
+            ring_capacity: 16,
+            ..JournalConfig::new(&dir)
+        };
+        let (_recovery, mut tap, writer) =
+            open::<OrderBook>(&config, Limits::default()).expect("open");
+        let status = writer.status();
+        tap.record(1, &limit(1, Side::Buy, 100, 5));
+        tap.batch_end();
+        // Wait until the writer has written the command and is parked until
+        // its sync falls due, 30 s away.
+        let wake = Arc::clone(&tap.wake);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status.written_seq() < 1 || wake.last_park_ms.load(Ordering::SeqCst) < 1_000 {
+            assert!(Instant::now() < deadline, "writer did not park");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let start = Instant::now();
+        drop(tap);
+        writer.join().expect("journal writer");
+        let waited = start.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            waited < Duration::from_secs(5),
+            "shutdown waited {waited:?}"
+        );
+        assert_eq!(status.durable_seq(), 1);
     }
 
     #[test]
