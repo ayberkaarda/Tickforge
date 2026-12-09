@@ -265,6 +265,121 @@ async fn t5_single_account_cannot_walk_the_mid_past_the_reference() {
     srv.stop().await;
 }
 
+/// Band half-width around `price` under the default risk settings.
+fn default_band(price: i64) -> i64 {
+    (price * 500 / 10_000).max(50)
+}
+
+/// Sends an order and returns its id if it was acked, `None` if rejected.
+async fn try_rest(ws: &mut Ws, msg: Value) -> Option<u64> {
+    ws.send_json(msg).await;
+    let r = report(ws).await;
+    match r.kind {
+        ReportKind::Ack => r.order_id,
+        ReportKind::Rejected => None,
+        _ => panic!("unexpected report {r:?}"),
+    }
+}
+
+/// One round of an anchor walk from `anchor`: `walker` quotes at the top of
+/// the band, `quoter` (if any) holds a bid and a higher ask, then `walker`
+/// pushes its ask one band further and `lifter` lifts it. Returns the trade
+/// price, or `None` once the gateway refuses one of the quotes.
+async fn walk_round(
+    walker: &mut Ws,
+    lifter: &mut Ws,
+    mut quoter: Option<&mut Ws>,
+    anchor: i64,
+    cid: &mut u64,
+) -> Option<i64> {
+    let mut next = || {
+        *cid += 1;
+        *cid
+    };
+    let ask1_price = anchor + default_band(anchor);
+    let ask1 = try_rest(walker, limit(next(), "sell", ask1_price, 1)).await?;
+    let bid_price = ask1_price - 1;
+    let top = bid_price + default_band(bid_price);
+    let (bid, cover) = match quoter.as_deref_mut() {
+        Some(q) => {
+            let bid = try_rest(q, limit(next(), "buy", bid_price, 1)).await?;
+            let cover = try_rest(q, limit(next(), "sell", top, 1)).await?;
+            (bid, Some(cover))
+        }
+        None => (
+            try_rest(walker, limit(next(), "buy", bid_price, 1)).await?,
+            None,
+        ),
+    };
+    let ask2 = top - 1;
+    try_rest(walker, limit(next(), "sell", ask2, 1)).await?;
+    cancel(walker, ask1).await;
+    assert!(try_rest(lifter, limit(next(), "buy", ask2, 1)).await.is_some());
+    let fill = report(lifter).await;
+    assert_eq!((fill.kind, fill.price), (ReportKind::Fill, Some(ask2)));
+    assert_eq!(report(walker).await.kind, ReportKind::Fill);
+    match quoter {
+        Some(q) => {
+            cancel(q, bid).await;
+            cancel(q, cover.unwrap()).await;
+        }
+        None => cancel(walker, bid).await,
+    }
+    Some(ask2)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn colluding_accounts_cannot_walk_the_anchor_on_an_empty_book() {
+    let srv = start(config(RiskConfig {
+        reference_price: Some(10_000),
+        ..RiskConfig::default()
+    }))
+    .await;
+    let mut x = srv.ws("/ws").await;
+    let mut y = srv.ws("/ws").await;
+    let (mut anchor, mut cid) = (10_000, 0);
+    for _ in 0..3 {
+        match walk_round(&mut x, &mut y, None, anchor, &mut cid).await {
+            Some(price) => anchor = price,
+            None => break,
+        }
+    }
+
+    // The book is empty again: the band is still the opening one.
+    let mut honest = srv.ws("/ws").await;
+    rest_on(&mut honest, limit(1, "buy", 10_000, 1)).await;
+    rejected(&mut honest, limit(2, "sell", 10_501, 1), Reason::PriceBand).await;
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trades_cannot_walk_the_anchor_past_the_reference_collar() {
+    let srv = start(config(RiskConfig {
+        reference_price: Some(10_000),
+        ..RiskConfig::default()
+    }))
+    .await;
+    let mut h = srv.ws("/ws").await;
+    let mut x = srv.ws("/ws").await;
+    let mut y = srv.ws("/ws").await;
+    // With a third account quoting both sides, the trades qualify.
+    let (mut anchor, mut cid) = (10_000, 0);
+    for _ in 0..3 {
+        match walk_round(&mut x, &mut y, Some(&mut h), anchor, &mut cid).await {
+            Some(price) => anchor = price,
+            None => break,
+        }
+    }
+    assert!(anchor > 11_000, "the first round's trade qualified");
+
+    // The default collar is 20% of 10,000: the anchor stops at 12,000, whose
+    // band reaches 12,600.
+    let mut honest = srv.ws("/ws").await;
+    rejected(&mut honest, limit(1, "buy", 12_601, 1), Reason::PriceBand).await;
+    rest_on(&mut honest, limit(2, "buy", 12_600, 1)).await;
+    srv.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_trade_falls_back_to_configured_reference() {
     for configured in [false, true] {
