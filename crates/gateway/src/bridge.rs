@@ -262,6 +262,14 @@ const BATCH: usize = 1024;
 /// are rejected `overloaded`.
 const MAX_WAITING_AMENDS: usize = 64;
 
+/// Waiting amends of one owner, over all its orders. The bridge as a whole
+/// keeps at most `command_queue` waiting.
+const MAX_WAITING_PER_OWNER: usize = 256;
+
+/// Waiting amends handled per pass before the inbox is read again, so a long
+/// run of them does not hold back other owners' requests.
+const READY_PER_PASS: usize = 64;
+
 /// A running engine and where its sequence and order ids continue.
 struct StartedEngine {
     sender: CommandSender,
@@ -360,6 +368,11 @@ struct Bridge {
     amending: HashMap<u64, VecDeque<Submission>>,
     /// Waiting amends whose turn has come, handled before the inbox.
     ready: VecDeque<Submission>,
+    /// Amends waiting in `amending`, per owner and in all.
+    waiting_by_owner: HashMap<u64, usize>,
+    waiting: usize,
+    /// Cap on `waiting` (`command_queue`).
+    max_waiting: usize,
     /// `Shutdown` received: nothing new is sent; waiting amends are rejected.
     stopping: bool,
     /// Commands not yet accepted by a full inbound ring, in order. Input is
@@ -455,6 +468,9 @@ impl Bridge {
             in_flight: VecDeque::new(),
             amending: HashMap::new(),
             ready: VecDeque::new(),
+            waiting_by_owner: HashMap::new(),
+            waiting: 0,
+            max_waiting: config.command_queue.max(1),
             stopping: false,
             backlog: VecDeque::new(),
             scratch: Vec::with_capacity(BATCH),
@@ -619,14 +635,15 @@ impl Bridge {
 
     /// Handles the waiting amends whose turn has come (sends them, or once
     /// stopping rejects them: nothing new reaches the engine after
-    /// `Shutdown`). Returns whether there were any.
+    /// `Shutdown`), at most [`READY_PER_PASS`]. Returns whether there were
+    /// any.
     fn take_ready(&mut self) -> bool {
-        let mut taken = false;
-        while self.backlog.is_empty() {
+        let mut taken = 0;
+        while self.backlog.is_empty() && taken < READY_PER_PASS {
             let Some(sub) = self.ready.pop_front() else {
                 break;
             };
-            taken = true;
+            taken += 1;
             if self.stopping {
                 if let Request::Amend { order_id, .. } = sub.request {
                     self.release(order_id);
@@ -636,7 +653,7 @@ impl Bridge {
                 self.submit(sub, true);
             }
         }
-        taken
+        taken > 0
     }
 
     /// True once the journal writer has failed; logs the error once.
@@ -728,12 +745,19 @@ impl Bridge {
                 .orders
                 .get(&id)
                 .is_some_and(|info| info.owner.id == sub.owner.id);
-            if let Some(waiting) = self.amending.get_mut(&id).filter(|_| owned) {
-                if waiting.len() >= MAX_WAITING_AMENDS {
-                    let report = self.local_reject(&sub.request, Reason::Overloaded);
-                    reply_now(&self.stats, &sub.owner, sub.reply, report);
+            if owned && self.amending.contains_key(&id) {
+                let owner = sub.owner.id;
+                let of_owner = self.waiting_by_owner.get(&owner).copied().unwrap_or(0);
+                let queue = self.amending.get_mut(&id).expect("checked");
+                if queue.len() >= MAX_WAITING_AMENDS
+                    || of_owner >= MAX_WAITING_PER_OWNER
+                    || self.waiting >= self.max_waiting
+                {
+                    self.refuse(sub, Reason::Overloaded);
                 } else {
-                    waiting.push_back(sub);
+                    queue.push_back(sub);
+                    *self.waiting_by_owner.entry(owner).or_default() += 1;
+                    self.waiting += 1;
                 }
                 return;
             }
@@ -749,7 +773,16 @@ impl Bridge {
     /// next one waiting for it gets its turn.
     fn release(&mut self, id: u64) {
         match self.amending.get_mut(&id).and_then(VecDeque::pop_front) {
-            Some(next) => self.ready.push_back(next),
+            Some(next) => {
+                self.waiting -= 1;
+                if let Some(n) = self.waiting_by_owner.get_mut(&next.owner.id) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.waiting_by_owner.remove(&next.owner.id);
+                    }
+                }
+                self.ready.push_back(next);
+            }
             None => {
                 self.amending.remove(&id);
             }
@@ -1482,6 +1515,54 @@ mod tests {
         a.owner.ended.cancel();
         b.put(&a, amend(id, None, 10));
         assert_eq!(rejects(&mut a), vec![(7, Some(Reason::ShuttingDown))]);
+        b.settle();
+    }
+
+    /// `n` new orders of `client`.
+    fn place(b: &mut Bridge, client: &mut Client, n: u64) -> Vec<u64> {
+        (1..=n)
+            .map(|cid| {
+                b.put(client, limit(cid, Side::Sell, 100, 10));
+                b.settle();
+                client.acked()
+            })
+            .collect()
+    }
+
+    /// One amend in flight on each order in `ids`, then `per_order` more on
+    /// each, which wait.
+    fn queue_amends(b: &mut Bridge, client: &Client, ids: &[u64], per_order: usize) {
+        for _ in 0..=per_order {
+            for &id in ids {
+                b.put(client, amend(id, None, 10));
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_amends_are_capped_per_owner_and_in_total() {
+        let mut b = bridge(RiskConfig::disabled());
+        let mut a = Client::new(1);
+        let ids = place(&mut b, &mut a, 5);
+        queue_amends(&mut b, &a, &ids, 64);
+        let overloaded = rejects(&mut a)
+            .iter()
+            .filter(|r| r.1 == Some(Reason::Overloaded))
+            .count();
+        assert_eq!(overloaded, 5 * 64 - MAX_WAITING_PER_OWNER);
+        b.settle();
+
+        let mut b = bridge_with(GatewayConfig {
+            command_queue: 100,
+            risk: RiskConfig::disabled(),
+            ..GatewayConfig::default()
+        });
+        let (mut c, mut d) = (Client::new(1), Client::new(2));
+        let (ci, di) = (place(&mut b, &mut c, 1), place(&mut b, &mut d, 1));
+        queue_amends(&mut b, &c, &ci, 64);
+        queue_amends(&mut b, &d, &di, 64);
+        let overloaded = rejects(&mut c).len() + rejects(&mut d).len();
+        assert_eq!(overloaded, 2 * 64 - 100);
         b.settle();
     }
 }

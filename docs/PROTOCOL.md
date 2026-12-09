@@ -240,8 +240,10 @@ earlier amend of the same order is still in flight waits until the engine has
 answered that one, and is then checked against the price and quantity it left
 (the engine applies an amend without `price` at the order's current price).
 Cancels and new orders do not wait, so a cancel sent after an amend can reach
-the engine first. At most 64 amends can wait per order; beyond that an amend is
-rejected `overloaded`.
+the engine first. At most 64 amends can wait per order, 256 per owner over all
+its orders and `command_queue` in the whole gateway; beyond that an amend is
+rejected `overloaded`. Amends still waiting at shutdown are rejected
+`shutting_down`, never sent.
 
 An ephemeral account's state goes away with its session once its last order
 has left the book; a named account keeps its position across reconnects and
