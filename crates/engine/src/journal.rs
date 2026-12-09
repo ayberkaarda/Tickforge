@@ -85,10 +85,10 @@
 //! [`recover`] loads the newest snapshot whose checksum holds (falling back to
 //! older ones), then replays every journaled command after it, in sequence.
 //! A torn record at the end of the newest segment (a crash mid-write) is cut
-//! off: the bytes after the last good record are shorter than one record, or
-//! the frame there is followed by nothing but zeros, and no intact record of
-//! the next command or later starts anywhere after it (a damaged length field
-//! can make a frame seem to run over the next record). Damage anywhere else,
+//! off: the frame after the last good record runs past the end of the file,
+//! or it is zeros, or it is a complete bad frame followed by nothing but
+//! zeros, and no intact record starts anywhere after it (a damaged length
+//! field can make a frame seem to run over the next record). Damage anywhere else,
 //! a gap in the sequence or a journal written with different [`Limits`] is
 //! an error, never silently skipped. Older snapshots than the one loaded only
 //! have their checksum checked: damaged ones are deleted, unreadable ones or
