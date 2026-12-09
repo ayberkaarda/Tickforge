@@ -653,8 +653,10 @@ connections (ADR 0005). What a client sees:
 - `orders_per_sec` is commands sent to the engine per second over the last 1 s.
 - `journal_written_seq` (only with a journal) is the last engine command the
   input journal has handed to the operating system: a crash of the process
-  does not lose it (ADR 0005). It trails `engine_seq` by the commands still in
-  the journal ring.
+  does not lose it (ADR 0005). It is not ordered against `engine_seq`, which
+  comes from the last market data update: after a restart it can report the
+  recovered sequence before any new update, so the difference of the two is
+  not the number of commands still in the journal ring.
 - `rejects` counts rejected requests since start per reject reason (every
   reason is listed, zeros included): gateway validation, rate limits, order
   cap, pre-trade risk and engine rejects.
