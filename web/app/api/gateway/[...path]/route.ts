@@ -1,12 +1,13 @@
 // Same-origin, read-only proxy to the gateway, so the browser needs no CORS. The terminal
-// only reads /stats (and /book, /health for checks); orders go over the WebSocket. Nothing
+// only reads /stats and the latency lab /latency (and /book, /health for checks); orders go
+// over the WebSocket. Nothing
 // from the client is forwarded except a capped `depth` on /book: no body, no headers.
 
 import type { NextRequest } from "next/server";
 
 export const dynamic = "force-dynamic";
 
-const READABLE = new Set(["health", "stats", "book"]);
+const READABLE = new Set(["health", "stats", "latency", "book"]);
 const MAX_DEPTH = 100;
 
 function gatewayBase(): string {

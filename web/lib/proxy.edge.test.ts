@@ -53,6 +53,17 @@ describe("gateway proxy route", () => {
     expect(u.searchParams.get("depth")).toBe("5");
   });
 
+  it("passes the latency lab's read through, without its query", async () => {
+    const r = await call("GET", ["latency"], { query: "?x=1" });
+    expect(r.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    const u = new URL(calls[0].url);
+    expect(u.pathname).toBe("/latency");
+    expect(u.search).toBe("");
+    expect((await call("POST", ["latency"])).status).toBe(405);
+    expect(calls).toHaveLength(1);
+  });
+
   it("caps the book depth it asks the gateway for", async () => {
     await call("GET", ["book"], { query: "?depth=100000" });
     expect(new URL(calls[0].url).searchParams.get("depth")).toBe("100");
