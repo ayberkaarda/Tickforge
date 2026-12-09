@@ -565,3 +565,25 @@ connections (ADR 0005). What a client sees:
   stalls the same way. These figures are service time under the offered load,
   not response time to an open-loop arrival schedule. The P5 load harness
   measures from intended send times to avoid this.
+
+### `GET /latency`
+
+The latency lab's live data, measured like `/stats` (t0 to t1, the same
+service time, not open-loop response time). Polled once a second by the web
+terminal's Latency page.
+
+- `window` (the last completed `window_s` = 10 s) and `cumulative` (since
+  start) are histograms: `count`, `min_us`, `mean_us`, `buckets` and
+  `ladder`.
+- `buckets` lists only non-empty buckets. They are log2 spaced,
+  `buckets_per_octave` (5) per doubling: bucket `index` holds latencies from
+  `lo_us = 2^(index/5)` ns to `hi_us = 2^((index+1)/5)` ns.
+- `ladder` lists `p50`, `p90`, `p99`, `p99.9`, `p99.99` and `max`, each with
+  its latency and the number of commands slower than it (`slower`). It is
+  empty when `count` is 0.
+- `series` holds one point per second (`t_ms` at its end, `count`, `p50_us`,
+  `p99_us`, `p999_us`, `max_us`), oldest first, covering the last 120 s.
+  Seconds without commands have `count` 0.
+- `rings.inbound` and `rings.outbound` give each engine ring's `capacity`,
+  its highest occupancy over the last whole second (`peak_1s`) and since start
+  (`high_water`). Outbound occupancy is what the bridge sees when it polls.

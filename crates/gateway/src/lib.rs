@@ -51,7 +51,7 @@ pub use crate::limits::ClientIp;
 use crate::limits::IpLimits;
 use crate::md::MarketData;
 use crate::protocol::{
-    AccountResponse, AmendBody, AmendReq, ErrorCode, ErrorMsg, ExecReport, NewOrderMsg,
+    AccountResponse, AmendBody, AmendReq, ErrorCode, ErrorMsg, ExecReport, LatencyLab, NewOrderMsg,
     OrderResponse, Reason, ReportKind, SessionRequest, SessionResponse, StatsResponse,
 };
 pub use crate::risk::RiskConfig;
@@ -300,6 +300,7 @@ pub fn router(state: AppState) -> Router {
         .route("/orders/{id}", delete(delete_order).patch(patch_order))
         .route("/book", get(get_book))
         .route("/stats", get(get_stats))
+        .route("/latency", get(get_latency))
         .route("/ws", get(ws_json))
         .route("/ws/bin", get(ws_binary))
         .route_layer(middleware::from_fn_with_state(state.clone(), ip_rate_limit))
@@ -643,6 +644,17 @@ async fn get_stats(State(state): State<AppState>) -> Json<StatsResponse> {
             .map(|r| (r.as_str().to_owned(), state.stats.rejects(r)))
             .collect(),
     })
+}
+
+/// The latency lab's live data: histograms, percentile ladder, per-second
+/// series and ring occupancy.
+async fn get_latency(State(state): State<AppState>) -> Json<LatencyLab> {
+    let engine = state.config.engine;
+    let capacities = (
+        engine.inbound_capacity.max(2).next_power_of_two(),
+        engine.outbound_capacity.max(2).next_power_of_two(),
+    );
+    Json(state.stats.lab(capacities))
 }
 
 /// Query of `/ws` and `/ws/bin`.

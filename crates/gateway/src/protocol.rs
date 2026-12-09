@@ -442,6 +442,96 @@ pub struct LatencyStats {
     pub max_us: f64,
 }
 
+/// One bucket of a latency histogram: samples with `lo_us <= latency < hi_us`.
+///
+/// Buckets are log2 spaced, [`LATENCY_BUCKETS_PER_OCTAVE`] per doubling:
+/// bucket `i` spans `2^(i/5)` to `2^((i+1)/5)` nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LatencyBucket {
+    pub index: u32,
+    pub lo_us: f64,
+    pub hi_us: f64,
+    pub count: u64,
+}
+
+/// Buckets per doubling of latency in [`LatencyHistogram`].
+pub const LATENCY_BUCKETS_PER_OCTAVE: u32 = 5;
+
+/// One rank of the percentile ladder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LatencyRank {
+    /// `p50`, `p90`, `p99`, `p99.9`, `p99.99` or `max`.
+    pub label: String,
+    /// The quantile, 0 to 1 (`1` for `max`).
+    pub quantile: f64,
+    pub us: f64,
+    /// Samples slower than `us`.
+    pub slower: u64,
+}
+
+/// A latency histogram with its percentile ladder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LatencyHistogram {
+    pub count: u64,
+    pub min_us: f64,
+    pub mean_us: f64,
+    /// Non-empty buckets only, in increasing latency order.
+    pub buckets: Vec<LatencyBucket>,
+    /// Empty when `count` is 0.
+    pub ladder: Vec<LatencyRank>,
+}
+
+/// Percentiles of one second.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LatencyPoint {
+    /// End of the second, milliseconds since the Unix epoch.
+    pub t_ms: u64,
+    pub count: u64,
+    pub p50_us: f64,
+    pub p99_us: f64,
+    pub p999_us: f64,
+    pub max_us: f64,
+}
+
+/// Occupancy of one engine ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingOccupancy {
+    pub capacity: usize,
+    /// Highest occupancy seen in the last second.
+    pub peak_1s: usize,
+    /// Highest occupancy seen since the gateway started.
+    pub high_water: usize,
+}
+
+/// Both engine rings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rings {
+    /// Gateway to engine (commands).
+    pub inbound: RingOccupancy,
+    /// Engine to gateway (events), as seen by the bridge.
+    pub outbound: RingOccupancy,
+}
+
+/// Body of `GET /latency`: the latency lab's live data. Same t0 to t1
+/// service time as `/stats` (see `docs/PROTOCOL.md`, "Latency and `/stats`").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LatencyLab {
+    pub buckets_per_octave: u32,
+    /// Length of `window` in seconds.
+    pub window_s: u64,
+    /// The most recent completed window.
+    pub window: LatencyHistogram,
+    /// Every command since the gateway started.
+    pub cumulative: LatencyHistogram,
+    /// One point per second, oldest first, at most [`LATENCY_SERIES_LEN`].
+    pub series: Vec<LatencyPoint>,
+    pub rings: Rings,
+    pub orders_per_sec: f64,
+}
+
+/// Seconds of history in [`LatencyLab::series`].
+pub const LATENCY_SERIES_LEN: usize = 120;
+
 /// Body of `GET /stats`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatsResponse {

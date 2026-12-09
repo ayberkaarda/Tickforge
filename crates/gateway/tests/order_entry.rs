@@ -240,3 +240,35 @@ async fn rest_order_entry_and_book_snapshot() {
     );
     srv.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn latency_lab_reports_buckets_ladder_and_rings() {
+    let srv = start(GatewayConfig::default()).await;
+    for cid in 1..=20 {
+        let (status, _) = srv
+            .rest(
+                "POST",
+                "/orders",
+                Some(json!({"client_order_id": cid, "side": "buy", "order_type": "limit", "price": 100 + cid, "qty": 1})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, lab) = srv.rest("GET", "/latency", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lab["buckets_per_octave"], 5);
+    let cumulative = &lab["cumulative"];
+    assert_eq!(cumulative["count"], 20);
+    let in_buckets: u64 = cumulative["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(in_buckets, 20);
+    assert_eq!(cumulative["ladder"].as_array().unwrap().len(), 6);
+    assert!(lab["rings"]["inbound"]["capacity"].as_u64().unwrap() >= 1024);
+    assert!(lab["rings"]["inbound"]["high_water"].as_u64().unwrap() >= 1);
+    assert!(lab["series"].is_array());
+    srv.stop().await;
+}
