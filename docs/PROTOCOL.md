@@ -232,8 +232,8 @@ trade or after the trade anchor expires when the opening reference is unset.
 **Reference collar.** When `TICKFORGE_RISK_REFERENCE_PRICE` is set, the anchor
 and the reference the band is centred on never leave the configured reference
 price plus or minus `TICKFORGE_RISK_REFERENCE_COLLAR_BPS` basis points of it
-(default `2000`, that is 20%; it must be a positive integer, and `0` or an
-invalid value is refused). The collar has no effect without a configured
+(default `2000`, that is 20%; it must be an integer from 1 to 10,000, and
+any other value is refused). The collar has no effect without a configured
 reference price. It is a hard bound: however many qualifying trades happen,
 limit prices and market sweeps beyond one band outside the collar are
 rejected with `price_band`. Three or more cooperating accounts, one of them
