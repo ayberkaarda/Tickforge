@@ -15,6 +15,15 @@ use gateway::protocol::{ExecReport, OrderResponse, ReportKind};
 use gateway::GatewayConfig;
 use serde_json::{json, Value};
 
+/// Removes the journal directory when the test ends, pass or fail.
+struct Cleanup(PathBuf);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn reports(body: Value) -> Vec<ExecReport> {
     serde_json::from_value::<OrderResponse>(body)
         .expect("order response")
@@ -40,6 +49,7 @@ fn journaled(dir: &PathBuf) -> GatewayConfig {
 async fn restart_recovers_the_journal_and_continues_ids_and_sequence() {
     let dir = std::env::temp_dir().join(format!("tickforge-gw-journal-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let _cleanup = Cleanup(dir.clone());
     let limits = GatewayConfig::default().engine.limits;
 
     // First run: a few resting orders, one trade, one cancel.
@@ -105,5 +115,4 @@ async fn restart_recovers_the_journal_and_continues_ids_and_sequence() {
     let resting = recovered.engine.book().resting_orders();
     assert_eq!(resting.len(), 1);
     assert_eq!(resting[0].id.0, new_id);
-    let _ = std::fs::remove_dir_all(&dir);
 }

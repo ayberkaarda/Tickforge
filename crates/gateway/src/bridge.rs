@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use engine::journal::{self, JournalWriter};
+use engine::journal::{self, JournalStatus, JournalWriter};
 use engine::{
     AccountId, CancelReason, Command, CommandSender, CommandTap, EngineThread, Event,
     EventReceiver, OrderBook, OrderId, OrderKind, RejectReason, SendError, SeqEvent, Side,
@@ -243,7 +243,9 @@ pub(crate) fn start(
         busy_poll: config.bridge_busy_poll,
         next_order_id: started.max_order_id + 1,
         next_engine_seq: started.last_seq + 1,
+        journal_status: started.journal.as_ref().map(JournalWriter::status),
         journal: started.journal,
+        journal_failure_logged: false,
         orders: HashMap::new(),
         by_owner: HashMap::new(),
         in_flight: VecDeque::new(),
@@ -312,6 +314,14 @@ fn start_engine(config: &GatewayConfig) -> io::Result<StartedEngine> {
         "engine recovered from the journal"
     );
     let last_seq = engine.last_seq();
+    // A crash may have lost the last few acknowledged commands (ADR 0005),
+    // so the journal's highest id may be below ids clients have seen. Skip
+    // past every id that could have been issued.
+    let max_order_id = if report.last_seq == 0 {
+        0
+    } else {
+        report.max_order_id + journal_config.max_lost_on_crash()
+    };
     let (sender, events, engine) = engine::spawn_engine(config.engine, engine, tap)?;
     Ok(StartedEngine {
         sender,
@@ -319,7 +329,7 @@ fn start_engine(config: &GatewayConfig) -> io::Result<StartedEngine> {
         engine,
         journal: Some(writer),
         last_seq,
-        max_order_id: report.max_order_id,
+        max_order_id,
     })
 }
 
@@ -339,6 +349,8 @@ struct Bridge {
     /// The journal writer, when the engine is journaled; joined after the
     /// engine on shutdown.
     journal: Option<JournalWriter>,
+    journal_status: Option<Arc<JournalStatus>>,
+    journal_failure_logged: bool,
     orders: HashMap<u64, OrderInfo>,
     /// Live order ids per owner id.
     by_owner: HashMap<u64, HashSet<u64>>,
@@ -548,6 +560,25 @@ impl Bridge {
         }
     }
 
+    /// True once the journal writer has failed; logs the error once.
+    fn journal_failed(&mut self) -> bool {
+        let Some(status) = &self.journal_status else {
+            return false;
+        };
+        if !status.failed() {
+            return false;
+        }
+        if !self.journal_failure_logged {
+            self.journal_failure_logged = true;
+            tracing::error!(
+                error = status.error().unwrap_or_default(),
+                durable_seq = status.durable_seq(),
+                "journal writer failed; rejecting new orders and amends until restart"
+            );
+        }
+        true
+    }
+
     fn handle(&mut self, msg: BridgeMsg) {
         match msg {
             BridgeMsg::Submit(sub) => self.submit(sub),
@@ -607,6 +638,14 @@ impl Bridge {
             reply,
             span,
         } = sub;
+        // Fail closed: once the journal cannot record commands, new orders
+        // and amends would be acknowledged and then forgotten by the next
+        // restart. Cancels still go through (they only reduce risk).
+        if !matches!(request, Request::Cancel { .. }) && self.journal_failed() {
+            let report = Self::local_reject(&request, Reason::ShuttingDown);
+            reply_now(&self.stats, &owner, reply, report);
+            return;
+        }
         let mut flight = InFlight::new(owner, t0, reply, span);
         let cmd = match request {
             Request::New {
