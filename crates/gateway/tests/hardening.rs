@@ -239,6 +239,29 @@ async fn websocket_byte_budget_is_shared_by_sockets_from_one_ip() {
     srv.stop().await;
 }
 
+#[tokio::test]
+async fn websocket_byte_rejections_preserve_the_shared_request_budget() {
+    let payload = r#"{"type":"ping"}"#;
+    // Trip each byte bucket independently. The only two IP request tokens
+    // should be charged to the two upgrades.
+    for (local_burst, ip_burst) in [(1, 4096), (4096, 1)] {
+        let srv = start(GatewayConfig {
+            ip_rate_per_sec: 0,
+            ip_rate_burst: 2,
+            ws_byte_burst: local_burst,
+            ip_ws_byte_burst: ip_burst,
+            ..GatewayConfig::default()
+        })
+        .await;
+        let mut a = srv.ws("/ws").await;
+        a.send_text(payload.into()).await;
+        expect_error(&mut a, ErrorCode::RateLimited).await;
+        expect_policy_close(&mut a).await;
+        let _b = srv.ws("/ws").await;
+        srv.stop().await;
+    }
+}
+
 async fn expect_policy_close(ws: &mut Ws) {
     match ws.next_frame(common::TIMEOUT).await {
         Some(Message::Close(Some(frame))) => assert_eq!(u16::from(frame.code), 1008),
@@ -247,12 +270,10 @@ async fn expect_policy_close(ws: &mut Ws) {
 }
 
 #[tokio::test]
-async fn default_subscription_share_requires_64_ips() {
-    let config = GatewayConfig::default();
-    let cap = config.max_md_subscribers;
-    let srv = start(config).await;
+async fn default_subscription_share_allows_32_feeds_from_one_ip() {
+    let srv = start(GatewayConfig::default()).await;
     let mut subscriptions = Vec::new();
-    for _ in 0..cap / 64 {
+    for _ in 0..32 {
         let mut ws = srv.ws("/ws").await;
         ws.subscribe(None).await;
         subscriptions.push(ws);
@@ -264,26 +285,29 @@ async fn default_subscription_share_requires_64_ips() {
 }
 
 #[tokio::test]
-async fn subscriptions_are_capped_per_ip_and_slots_are_reusable() {
-    let srv = start(GatewayConfig {
-        max_md_subscribers: 3,
-        max_md_subscribers_per_ip: 1,
-        ..GatewayConfig::default()
-    })
-    .await;
+async fn subscription_ip_cap_from_env_preserves_slot_reuse() {
+    let mut config = GatewayConfig::default();
+    config.apply_transport_env(|key| match key {
+        "TICKFORGE_MAX_MD_SUBSCRIBERS" => Some("3".to_owned()),
+        "TICKFORGE_MAX_MD_SUBSCRIBERS_PER_IP" => Some("2".to_owned()),
+        _ => None,
+    });
+    let srv = start(config).await;
     let mut a = srv.ws("/ws").await;
     let mut b = srv.ws("/ws").await;
+    let mut c = srv.ws("/ws").await;
     a.subscribe(None).await;
     a.subscribe(Some(20)).await;
-    b.send_json(json!({"type": "subscribe"})).await;
-    expect_error(&mut b, ErrorCode::SubscriptionLimit).await;
+    b.subscribe(None).await;
+    c.send_json(json!({"type": "subscribe"})).await;
+    expect_error(&mut c, ErrorCode::SubscriptionLimit).await;
 
     a.send_json(json!({"type": "unsubscribe"})).await;
     assert_eq!(a.recv().await, ServerMsg::Unsubscribed);
-    b.subscribe(None).await;
+    c.subscribe(None).await;
     drop(b);
     tokio::time::timeout(common::TIMEOUT, async {
-        while srv.rest("GET", "/stats", None).await.1["md_subscribers"] != 0 {
+        while srv.rest("GET", "/stats", None).await.1["md_subscribers"] != 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -294,13 +318,14 @@ async fn subscriptions_are_capped_per_ip_and_slots_are_reusable() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn connection_and_subscription_caps_are_enforced() {
-    let srv = start(GatewayConfig {
+async fn connection_and_global_subscription_caps_are_enforced() {
+    let mut config = GatewayConfig {
         max_connections: 2,
-        max_md_subscribers: 1,
         ..GatewayConfig::default()
-    })
-    .await;
+    };
+    config
+        .apply_transport_env(|key| (key == "TICKFORGE_MAX_MD_SUBSCRIBERS").then(|| "1".to_owned()));
+    let srv = start(config).await;
     let mut a = srv.ws("/ws").await;
     let mut b = srv.ws("/ws").await;
     let url = format!("ws://{}/ws", srv.addr);

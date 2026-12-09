@@ -14,8 +14,11 @@ use tower::ServiceExt;
 async fn websocket_origin_allow_list_covers_both_encodings() {
     let mut config = GatewayConfig::default();
     config.apply_origin_env(|key| match key {
-        "TICKFORGE_ALLOWED_ORIGINS" => Some("https://terminal.example.test".to_owned()),
-        "TICKFORGE_PUBLIC_WS" => Some("wss://gateway.example.test:8443/ws".to_owned()),
+        "TICKFORGE_ALLOWED_ORIGINS" => {
+            Some("https://terminal.example.test,http://mybox.lan:3000".to_owned())
+        }
+        "TICKFORGE_PUBLIC_WS" => Some("wss://192.0.2.10:8443/ws".to_owned()),
+        "TICKFORGE_WEB_PORT" => Some("3100".to_owned()),
         _ => None,
     });
     let srv = start(config).await;
@@ -44,10 +47,12 @@ async fn websocket_origin_allow_list_covers_both_encodings() {
         }
         for origin in [
             "http://localhost:3000",
+            "http://localhost:3100",
             "http://127.0.0.1:3000",
+            "http://mybox.lan:3000",
             "https://terminal.example.test",
-            "https://gateway.example.test:8443",
-            "https://gateway.example.test:3000",
+            "https://192.0.2.10:8443",
+            "https://192.0.2.10:3100",
         ] {
             let mut req = request();
             req.headers_mut()
@@ -77,26 +82,64 @@ async fn websocket_origin_allow_list_covers_both_encodings() {
 }
 
 #[tokio::test]
-async fn websocket_lan_same_host_origin_is_allowed_and_foreign_host_is_rejected() {
+async fn websocket_same_host_requires_a_non_loopback_ip_literal() {
     let mut config = GatewayConfig::default();
     config.apply_origin_env(|key| match key {
         "TICKFORGE_PUBLISH_IP" => Some("0.0.0.0".to_owned()),
-        "TICKFORGE_PUBLIC_WS" => Some(String::new()),
+        "TICKFORGE_PUBLIC_WS" => Some("ws://mybox.lan:8080/ws".to_owned()),
         _ => None,
     });
     let srv = start(config).await;
 
     for path in ["/ws", "/ws/bin"] {
-        for (origin, expected) in [
-            ("http://mybox.lan:3000", StatusCode::SWITCHING_PROTOCOLS),
-            ("http://mybox.lan.other:3000", StatusCode::FORBIDDEN),
-            ("http://mybox.lan:3000/path", StatusCode::FORBIDDEN),
+        for (host, origin, expected) in [
             (
-                "http://foreign.example@mybox.lan:3000",
+                "Rebound.example.test",
+                "http://rebound.example.test:3000",
+                StatusCode::FORBIDDEN,
+            ),
+            ("mybox.lan", "http://mybox.lan:3000", StatusCode::FORBIDDEN),
+            ("mybox.lan", "http://mybox.lan:8080", StatusCode::FORBIDDEN),
+            ("localhost", "http://localhost:3001", StatusCode::FORBIDDEN),
+            (
+                "localhost",
+                "http://localhost:3000",
+                StatusCode::SWITCHING_PROTOCOLS,
+            ),
+            ("127.0.0.1", "http://127.0.0.1:3001", StatusCode::FORBIDDEN),
+            ("[::1]", "http://[::1]:3001", StatusCode::FORBIDDEN),
+            (
+                "[::ffff:7f00:1]",
+                "http://[::ffff:7f00:1]:3001",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "192.0.2.10",
+                "http://192.0.2.10:3000",
+                StatusCode::SWITCHING_PROTOCOLS,
+            ),
+            (
+                "[2001:DB8::10]",
+                "http://[2001:db8::10]:3000",
+                StatusCode::SWITCHING_PROTOCOLS,
+            ),
+            (
+                "192.0.2.10",
+                "http://192.0.2.11:3000",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "192.0.2.10",
+                "http://192.0.2.10:3000/path",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "192.0.2.10",
+                "http://foreign.example@192.0.2.10:3000",
                 StatusCode::FORBIDDEN,
             ),
         ] {
-            let mut req = format!("ws://MyBox.lan:{}{path}", srv.addr.port())
+            let mut req = format!("ws://{host}:{}{path}", srv.addr.port())
                 .into_client_request()
                 .unwrap();
             req.headers_mut()
@@ -111,7 +154,7 @@ async fn websocket_lan_same_host_origin_is_allowed_and_foreign_host_is_rejected(
                 Err(Error::Http(response)) => response.status(),
                 Err(other) => panic!("unexpected WebSocket error: {other:?}"),
             };
-            assert_eq!(status, expected, "{path} Origin {origin}");
+            assert_eq!(status, expected, "{path} Host {host} Origin {origin}");
         }
     }
     srv.stop().await;
