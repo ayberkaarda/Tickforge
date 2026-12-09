@@ -397,6 +397,7 @@ async fn serve_socket_inner(
     }
     drop(sub);
     drop(socket);
+    conn.session.ended.cancel();
     if !conn.state.sockets_closing.is_cancelled() {
         let ended = Ended {
             owner: conn.session.id,
@@ -415,6 +416,7 @@ impl Conn {
             id: self.session.id,
             account: self.account.id,
             session: Some(self.session.clone()),
+            ended: self.session.ended.clone(),
         }
     }
 
