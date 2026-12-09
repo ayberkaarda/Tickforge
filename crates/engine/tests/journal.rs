@@ -779,3 +779,57 @@ fn recovery_of_a_journal_it_cannot_write_changes_nothing() {
         "a read-only recovery wrote"
     );
 }
+
+#[test]
+fn order_id_exhaustion_fails_the_start() {
+    let dir = temp_dir("idmax");
+    fs::write(
+        snap_path(&dir, 0),
+        empty_snapshot(0, Limits::default(), u64::MAX - 10),
+    )
+    .unwrap();
+    let err = journal::open::<DenseBook>(&config(&dir, 1_000_000), Limits::default())
+        .expect_err("no ids left to reserve");
+    assert!(err.to_string().contains("order ids"), "{err}");
+}
+
+#[test]
+fn the_reservation_survives_a_damaged_snapshot() {
+    let dir = temp_dir("idsnap");
+    let cfg = config(&dir, 1_000_000);
+    let lost = cfg.max_lost_on_crash();
+    let mut floors = Vec::new();
+    for run in 0..3 {
+        if run == 2 {
+            // The only snapshot, holding the last reservation, is lost.
+            flip(&snap_path(&dir, 0), 30);
+        }
+        let (recovery, tap, writer) =
+            journal::open::<DenseBook>(&cfg, Limits::default()).expect("open");
+        floors.push(recovery.report.max_order_id);
+        drop(tap);
+        writer.join().expect("journal writer");
+    }
+    assert_eq!(floors, [0, lost, 2 * lost]);
+}
+
+#[test]
+fn the_reservation_covers_a_larger_ring_of_the_previous_run() {
+    let dir = temp_dir("idring");
+    let big = JournalConfig {
+        ring_capacity: 1 << 16,
+        ..config(&dir, 1_000_000)
+    };
+    let small = config(&dir, 1_000_000);
+    let mut floors = Vec::new();
+    for cfg in [&big, &big, &small] {
+        let (recovery, tap, writer) =
+            journal::open::<DenseBook>(cfg, Limits::default()).expect("open");
+        floors.push(recovery.report.max_order_id);
+        drop(tap);
+        writer.join().expect("journal writer");
+    }
+    // The second run may have issued ids up to its own (larger) bound.
+    let lost = big.max_lost_on_crash();
+    assert_eq!(floors, [0, lost, 2 * lost]);
+}

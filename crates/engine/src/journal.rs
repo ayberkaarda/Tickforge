@@ -108,6 +108,13 @@ const MAX_COMMAND_LEN: usize = 64;
 /// Longest possible record: `len:u32 seq:u64`, the command, `check:u64`.
 const MAX_RECORD_LEN: usize = 4 + 8 + MAX_COMMAND_LEN + 8;
 const SNAPSHOT_ORDER_LEN: usize = 8 + 1 + 8 + 8 + 4 + 1;
+/// Magic bytes and format version of the order-id reservation file.
+pub const IDS_MAGIC: [u8; 8] = *b"TFIDSv1\0";
+/// The order-id reservation file written by every start ([`open`]):
+/// `TFIDSv1\0`, `reserved:u64` (the run hands out ids above it), `bound:u64`
+/// (that run's [`JournalConfig::max_lost_on_crash`]), `check:u64` over the
+/// bytes before.
+pub const IDS_FILE: &str = "order-ids.tfr";
 /// File in the journal directory that its owner holds an exclusive lock on.
 pub const LOCK_FILE: &str = "journal.lock";
 
@@ -450,6 +457,44 @@ fn decode_snapshot(bytes: &[u8]) -> Option<Snapshot> {
     })
 }
 
+/// The last start's reservation and loss bound, `None` if there is no valid
+/// reservation file.
+fn read_ids(dir: &Path) -> io::Result<Option<(u64, u64)>> {
+    let bytes = match fs::read(dir.join(IDS_FILE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if bytes.len() != 32 {
+        return Ok(None);
+    }
+    let mut check = Fnv1a::new();
+    check.write(&bytes[..24]);
+    if check.finish().to_le_bytes() != bytes[24..] || bytes[..8] != IDS_MAGIC {
+        return Ok(None);
+    }
+    let mut r = Reader::new(&bytes[8..24]);
+    Ok(r.u64().zip(r.u64()))
+}
+
+/// Writes the reservation file atomically, like a snapshot.
+fn write_ids(dir: &Path, reserved: u64, bound: u64) -> io::Result<()> {
+    let mut bytes = IDS_MAGIC.to_vec();
+    bytes.extend_from_slice(&reserved.to_le_bytes());
+    bytes.extend_from_slice(&bound.to_le_bytes());
+    let mut check = Fnv1a::new();
+    check.write(&bytes);
+    bytes.extend_from_slice(&check.finish().to_le_bytes());
+    let tmp = dir.join(format!("{IDS_FILE}.tmp"));
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, dir.join(IDS_FILE))?;
+    sync_dir(dir)
+}
+
 /// Sequence number and limits of a snapshot whose checksum holds, without
 /// decoding its orders.
 fn snapshot_header(bytes: &[u8]) -> Option<(u64, Limits)> {
@@ -731,6 +776,8 @@ struct Recovered<B> {
     /// Snapshots that can serve as backups (checksum and limits hold),
     /// sorted; retention counts only these.
     snapshots: Vec<u64>,
+    /// The loss bound the last start recorded, if it recorded one.
+    previous_bound: Option<u64>,
 }
 
 /// [`recover`] for a caller that holds the directory's lock. Changes nothing
@@ -738,7 +785,9 @@ struct Recovered<B> {
 fn recover_locked<B: Book>(dir: &Path, limits: Limits, repair: bool) -> io::Result<Recovered<B>> {
     let mut report = RecoveryReport::default();
     let listing = list(dir)?;
-    let had_journal = !listing.segments.is_empty() || !listing.snapshots.is_empty();
+    let ids = read_ids(dir)?;
+    let had_journal =
+        !listing.segments.is_empty() || !listing.snapshots.is_empty() || ids.is_some();
 
     let mut base: Option<(u64, B)> = None;
     let mut bad = Vec::new();
@@ -851,11 +900,17 @@ fn recover_locked<B: Book>(dir: &Path, limits: Limits, repair: bool) -> io::Resu
         report.truncated_bytes = fs::metadata(path)?.len() - good_len;
     }
     report.last_seq = engine.last_seq();
+    // The reservation file keeps the last reservation even if the snapshot
+    // that recorded it is lost.
+    if let Some((reserved, _)) = ids {
+        report.max_order_id = report.max_order_id.max(reserved);
+    }
     usable.reverse();
     let recovered = Recovered {
         recovery: Recovery { engine, report },
         had_journal,
         snapshots: usable,
+        previous_bound: ids.map(|(_, bound)| bound),
     };
     if !repair {
         return Ok(recovered);
@@ -1089,13 +1144,28 @@ pub fn open<B: Book>(
         mut recovery,
         had_journal,
         snapshots,
+        previous_bound,
     } = recover_locked::<B>(&config.dir, limits, true)?;
+    let bound = config.max_lost_on_crash();
     if had_journal {
+        // The previous run may have used a larger ring than this one.
+        let skip = previous_bound.map_or(bound, |b| b.max(bound));
         let report = &mut recovery.report;
         report.max_order_id = report
             .max_order_id
-            .saturating_add(config.max_lost_on_crash());
+            .checked_add(skip)
+            .filter(|&id| id < u64::MAX)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "order ids are exhausted: the journal has handed out ids up to {}, \
+                     and a restart must skip {skip} more",
+                    report.max_order_id
+                ))
+            })?;
     }
+    // Durable before any id above the previous reservation is handed out;
+    // the start snapshot records it too.
+    write_ids(&config.dir, recovery.report.max_order_id, bound)?;
     let (tap, writer) = start(
         config,
         limits,
