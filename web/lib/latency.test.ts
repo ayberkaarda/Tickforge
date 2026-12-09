@@ -15,7 +15,6 @@ import {
   octaveLabel,
   octaveTicks,
   outlineRuns,
-  sameHistogram,
   seriesAxis,
   seriesRuns,
   seriesSpan,
@@ -131,14 +130,6 @@ describe("previous-window outline", () => {
     expect(b).toHaveLength(4);
     expect(outlineRuns([], ax, 2)).toEqual([]);
   });
-
-  it("knows when the window turned over", () => {
-    const a = hist([bucket(50, 10)]);
-    expect(sameHistogram(a, { ...a, buckets: [...a.buckets] })).toBe(true);
-    expect(sameHistogram(a, hist([bucket(50, 11)]))).toBe(false);
-    expect(sameHistogram(a, hist([bucket(51, 10)]))).toBe(false);
-    expect(sameHistogram(empty, { ...empty })).toBe(true);
-  });
 });
 
 describe("percentile ladder", () => {
@@ -240,17 +231,63 @@ describe("lead", () => {
 describe("lab poller", () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it("keeps the window a new one replaced", () => {
+  it("compares no windows from a gateway that does not number them", () => {
     const p = new LabPoller();
     const a = hist([bucket(50, 3)]);
     const b = hist([bucket(52, 4)]);
     p.accept(lab({ window: a }));
-    expect(p.previous).toBeNull();
-    p.accept(lab({ window: a }));
-    expect(p.previous).toBeNull();
     p.accept(lab({ window: b }));
-    expect(p.previous).toBe(a);
+    expect(p.previous).toBeNull();
     expect(p.state).toBe("live");
+  });
+
+  it("drops the previous window when the gateway restarted with the same window numbers", () => {
+    const p = new LabPoller();
+    const a = hist([bucket(50, 3)]);
+    const b = hist([bucket(52, 4)]);
+    p.accept(lab({ window: a, window_index: 4, started_ms: 1000 }));
+    p.accept(lab({ window: b, window_index: 5, started_ms: 1000 }));
+    expect(p.previous).toBe(a);
+    // A new process that happens to be at window 5 too, then 6.
+    p.accept(lab({ window: a, window_index: 5, started_ms: 9000 }));
+    expect(p.previous).toBeNull();
+    p.accept(lab({ window: b, window_index: 6, started_ms: 9000 }));
+    expect(p.previous).toBe(a);
+    // Window 4 of the old run followed by window 5 of a new one is no pair.
+    const q = new LabPoller();
+    q.accept(lab({ window: a, window_index: 4, started_ms: 1000 }));
+    q.accept(lab({ window: b, window_index: 5, started_ms: 9000 }));
+    expect(q.previous).toBeNull();
+  });
+
+  it("keeps the window just before the current one, by the gateway's window number", () => {
+    const p = new LabPoller();
+    const full = hist([bucket(50, 5)]);
+    p.accept(lab({ window: full, window_index: 4, started_ms: 1 }));
+    p.accept(lab({ window: full, window_index: 4, started_ms: 1 }));
+    expect(p.previous).toBeNull();
+    p.accept(lab({ window: { ...empty }, window_index: 5, started_ms: 1 }));
+    expect(p.previous).toBe(full);
+    // The next idle window looks the same as the last one but is a new window.
+    const idle = { ...empty };
+    p.accept(lab({ window: idle, window_index: 6, started_ms: 1 }));
+    expect(p.previous?.count).toBe(0);
+  });
+
+  it("drops the previous window when windows were skipped or the gateway restarted", () => {
+    const p = new LabPoller();
+    const a = hist([bucket(50, 3)]);
+    const b = hist([bucket(52, 4)]);
+    p.accept(lab({ window: a, window_index: 4, started_ms: 1 }));
+    p.accept(lab({ window: b, window_index: 5, started_ms: 1 }));
+    expect(p.previous).toBe(a);
+    // The tab slept through windows 6 to 8: window 9's predecessor was never seen.
+    p.accept(lab({ window: a, window_index: 9, started_ms: 1 }));
+    expect(p.previous).toBeNull();
+    p.accept(lab({ window: b, window_index: 10, started_ms: 1 }));
+    expect(p.previous).toBe(a);
+    p.accept(lab({ window: a, window_index: 1, started_ms: 1 }));
+    expect(p.previous).toBeNull();
   });
 
   it("goes offline on a failed request and reports through onChange", async () => {

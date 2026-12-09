@@ -17,13 +17,16 @@ const PRICE_RE = new RegExp(String.raw`^\d+(?:\.\d{1,${PRICE_DECIMALS}})?$`);
 
 /**
  * Parse a display price ("101.34") to ticks. Strict: digits with at most the tick's
- * decimals, above zero; anything else (signs, exponents, extra decimals) is null.
+ * decimals, above zero and a safe integer of ticks; anything else (signs, exponents,
+ * extra decimals, a number too large to send exactly) is null.
  */
 export function parsePx(text: string): number | null {
   const t = text.trim();
   if (!PRICE_RE.test(t)) return null;
-  const ticks = Math.round(Number.parseFloat(t) / TICK_SIZE);
-  return ticks > 0 ? ticks : null;
+  // Digits to ticks as a string, so no float rounding gets in the way.
+  const [whole, frac = ""] = t.split(".");
+  const ticks = Number(whole + frac.padEnd(PRICE_DECIMALS, "0"));
+  return ticks > 0 && Number.isSafeInteger(ticks) ? ticks : null;
 }
 
 /** Parse a size in lots. Strict: a positive whole number of digits; anything else is null. */

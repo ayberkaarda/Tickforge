@@ -128,7 +128,7 @@ docker compose -f deploy/docker-compose.yml --profile demo --profile observabili
 | Prometheus | 9090 | observability | `TICKFORGE_PROMETHEUS_PORT` |
 | OTLP/HTTP (collector) | 4318 | observability | `TICKFORGE_OTLP_PORT` |
 
-The bots have no published port. Metrics, traces, logs and their settings are described in [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
+Ports are published on `127.0.0.1`; `TICKFORGE_PUBLISH_IP` exposes them, except the unauthenticated OTLP receiver, which moves only with `TICKFORGE_OTLP_PUBLISH_IP`. The terminal's browser WebSockets follow `TICKFORGE_GATEWAY_PORT`. The bots have no published port. Metrics, traces, logs and their settings are described in [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
 
 To work on the Rust side directly:
 

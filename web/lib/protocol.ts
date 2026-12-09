@@ -161,6 +161,13 @@ export interface LatencyLab {
   window_s: number;
   /** The most recent completed window. */
   window: LatencyHistogram;
+  /**
+   * Number of `window` since the gateway started; the next window is one more, a bigger
+   * step means windows were skipped. Absent from older gateways.
+   */
+  window_index?: number;
+  /** When the gateway process started (ms since the Unix epoch); window numbers compare only within one. */
+  started_ms?: number;
   /** Every command since the gateway started. */
   cumulative: LatencyHistogram;
   /** One point per second, oldest first, at most 120. */

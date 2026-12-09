@@ -43,9 +43,11 @@ services:
     environment:
       # Server side: REST proxy (/api/gateway/*) reaches the gateway by service name.
       GATEWAY_HTTP: http://gateway:8080
-      # Browser side: the market-data and order WebSockets. Empty means port 8080 on
-      # the host that served the page, which is where this file publishes the gateway.
+      # Browser side: the market-data and order WebSockets. Empty means the gateway's
+      # published port (GATEWAY_WS_PORT, the same value as its mapping above) on the
+      # host that served the page; the page CSP allows exactly that origin.
       GATEWAY_WS_URL: ${TICKFORGE_PUBLIC_WS:-}
+      GATEWAY_WS_PORT: ${TICKFORGE_GATEWAY_PORT:-8080}
     ports:
       - "${TICKFORGE_PUBLISH_IP:-127.0.0.1}:${TICKFORGE_WEB_PORT:-3000}:3000"
     depends_on:
@@ -126,8 +128,10 @@ services:
       - ./observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
       - healthtools:/tools:ro
     ports:
-      # For a gateway running outside compose.
-      - "${TICKFORGE_PUBLISH_IP:-127.0.0.1}:${TICKFORGE_OTLP_PORT:-4318}:4318"
+      # For a gateway running outside compose. The receiver has no authentication,
+      # so it stays on loopback even when TICKFORGE_PUBLISH_IP exposes the app;
+      # TICKFORGE_OTLP_PUBLISH_IP moves it deliberately.
+      - "${TICKFORGE_OTLP_PUBLISH_IP:-127.0.0.1}:${TICKFORGE_OTLP_PORT:-4318}:4318"
     depends_on:
       healthtools:
         condition: service_completed_successfully

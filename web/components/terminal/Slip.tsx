@@ -89,7 +89,10 @@ export function Slip({ rt, now }: { rt: Runtime; now: number }) {
   const [editing, setEditing] = useState<number | null>(null);
 
   const editOrder: OwnOrder | undefined = editing !== null ? session.orders.get(editing) : undefined;
-  const amend = !!editOrder;
+  // The form stays an amend form until the user leaves it, even when the order is gone
+  // (filled or cancelled meanwhile): submitting it must never send a new order instead.
+  const amend = editing !== null;
+  const gone = amend && !editOrder;
   const effSide = editOrder ? editOrder.side : side;
   const effType: OrderType = amend ? "limit" : type;
 
@@ -101,11 +104,14 @@ export function Slip({ rt, now }: { rt: Runtime; now: number }) {
   const qty = parseQty(qtyText);
   const est = estimate(book, effSide, effType, limit, qty);
   const live = session.state === "live";
-  const valid = !!qty && (effType === "market" || limit !== null);
+  const valid = !gone && !!qty && (effType === "market" || limit !== null);
 
   let hint = "";
   let warn = false;
-  if (!live) {
+  if (gone) {
+    hint = `Order #${editing} is no longer open (filled or cancelled). Go back to a new order.`;
+    warn = true;
+  } else if (!live) {
     hint = session.state === "offline" ? "Order session offline; retrying." : "Opening the order session…";
     warn = true;
   } else if (!qty) {
@@ -114,7 +120,7 @@ export function Slip({ rt, now }: { rt: Runtime; now: number }) {
   } else if (effType === "limit" && limit === null) {
     hint = shownPrice.trim() === "" ? "Enter a limit price." : "Price takes at most two decimals, above zero.";
     warn = true;
-  } else if (amend) {
+  } else if (editOrder) {
     hint = `Amending #${editOrder.orderId}: new open size and price.`;
   } else if (effType === "limit" && limit !== null && qty) {
     hint = est.crosses ? "Crosses the spread and fills now." : "Rests on the book.";
@@ -122,13 +128,16 @@ export function Slip({ rt, now }: { rt: Runtime; now: number }) {
     hint = "Takes liquidity now; no remainder rests.";
   }
 
-  const label = amend
-    ? `Amend #${editOrder.orderId} to ${qty ? fmt(qty) : "…"}${limit !== null ? ` @ ${px(limit)}` : ""}`
-    : `${effSide === "buy" ? "Buy" : "Sell"} ${qty ? fmt(qty) : ""}${effType === "market" ? " at market" : limit !== null ? ` limit ${px(limit)}` : " limit"}`;
+  const label = gone
+    ? `Order #${editing} closed`
+    : editOrder
+      ? `Amend #${editOrder.orderId} to ${qty ? fmt(qty) : "…"}${limit !== null ? ` @ ${px(limit)}` : ""}`
+      : `${effSide === "buy" ? "Buy" : "Sell"} ${qty ? fmt(qty) : ""}${effType === "market" ? " at market" : limit !== null ? ` limit ${px(limit)}` : " limit"}`;
 
   const submit = () => {
     if (!live || !valid || !qty) return;
-    if (editOrder) {
+    if (amend) {
+      if (!editOrder) return;
       session.amend(editOrder.orderId, limit !== editOrder.price ? limit : null, qty);
       setEditing(null);
       setPriceText(null);

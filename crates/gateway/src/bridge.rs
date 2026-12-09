@@ -438,6 +438,9 @@ impl Bridge {
         inbox: mpsc::Receiver<BridgeMsg>,
     ) -> io::Result<Self> {
         let started = start_engine(config)?;
+        if let Some(journal) = &started.journal {
+            stats.set_journal(journal.status());
+        }
         let (sender, events, engine) = (started.sender, started.events, started.engine);
         Ok(Self {
             sender: Some(sender),

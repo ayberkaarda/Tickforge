@@ -588,6 +588,10 @@ connections (ADR 0005). What a client sees:
   window had no commands. `latency` stays cumulative since start, so one slow
   minute keeps showing in its p99.9 and max; use `latency_window` for a live view.
 - `orders_per_sec` is commands sent to the engine per second over the last 1 s.
+- `journal_written_seq` (only with a journal) is the last engine command the
+  input journal has handed to the operating system: a crash of the process
+  does not lose it (ADR 0005). It trails `engine_seq` by the commands still in
+  the journal ring.
 - `rejects` counts rejected requests since start per reject reason (every
   reason is listed, zeros included): gateway validation, rate limits, order
   cap, pre-trade risk and engine rejects.
@@ -607,6 +611,11 @@ terminal's Latency page.
 - `window` (the last completed `window_s` = 10 s) and `cumulative` (since
   start) are histograms: `count`, `min_us`, `mean_us`, `buckets` and
   `ladder`.
+- `window_index` numbers `window` since the gateway started (0 until the
+  first window completes). The next window has the next number; a jump of
+  more than 1 means windows went by unreported. Numbers compare only within
+  one `started_ms` (when the gateway process started, ms since the Unix
+  epoch); a new value means the gateway restarted.
 - `buckets` lists only non-empty buckets. They are log2 spaced,
   `buckets_per_octave` (5) per doubling: bucket `index` holds latencies from
   `lo_us = 2^(index/5)` ns to `hi_us = 2^((index+1)/5)` ns.
