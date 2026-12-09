@@ -94,6 +94,23 @@ describe("OrderSession", () => {
     expect([92, 93, 94].map((q) => s.isOwnEngineSeq(q))).toEqual([true, true, true]);
   });
 
+  it("second amend on the same order keeps its sweep as own", () => {
+    const { s, ws } = setup();
+    s.place({ side: "buy", type: "limit", price: 99, qty: 6 });
+    ws.push(report("ack", { price: 99, leaves_qty: 6, engine_seq: 5 }));
+    // Two amends in flight on one order: each report answers one of them, in order.
+    s.amend(17, 98, 6);
+    s.amend(17, 103, 6);
+    ws.push(report("amended", { price: 98, leaves_qty: 6, engine_seq: 6 }));
+    // The second amend crosses the spread and sweeps; its fills share its engine_seq.
+    ws.push(report("amended", { price: 103, leaves_qty: 6, engine_seq: 7 }));
+    ws.push(report("fill", { price: 101, last_qty: 6, leaves_qty: 0, engine_seq: 7 }));
+    expect(s.isOwnEngineSeq(6)).toBe(true);
+    expect(s.isOwnEngineSeq(7)).toBe(true);
+    expect(s.executions.find((e) => e.kind === "amended" && e.engineSeq === 7)?.rttMs).toBeGreaterThan(0);
+    expect(s.pendingCount()).toBe(0);
+  });
+
   it("forgets which commands were its own when the session reconnects", () => {
     const { s, ws } = setup();
     s.place({ side: "buy", type: "limit", price: 100, qty: 10 });
