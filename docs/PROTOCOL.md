@@ -179,17 +179,18 @@ band, notional, position; the first failure is reported. `qty_too_large` (the
 protocol cap `max_order_qty`, 1,000,000) is checked earlier and is not a risk
 limit.
 
-**Price band.** The reference price is the mid of the best bid and best ask
-(rounded down) when the book is two-sided. With a one-sided or empty book,
-the gateway uses the most recent eligible trade until it expires. A trade is
-eligible if it is between different accounts and its price is within the band
-of the two-sided book as the gateway sees it at the trade event. The trade
-expires `TICKFORGE_RISK_REFERENCE_TRADE_TTL_S` seconds after the gateway observes
-it (default `60`, `0` disables the trade fallback). Without either reference,
-the gateway skips the band check for limit prices. The band's half-width is
-the larger of `price_band_bps` of the reference and `price_band_ticks`. The
-gateway rejects limit prices further than that from the reference on either
-side. See below for how the band applies to amends.
+**Price band.** The gateway first uses the two-sided book's mid (rounded down),
+then the most recent eligible trade, then `TICKFORGE_RISK_REFERENCE_PRICE`
+(positive ticks, unset by default). A trade qualifies when it is between
+different accounts and inside the two-sided band observed at the trade event.
+It expires after
+`TICKFORGE_RISK_REFERENCE_TRADE_TTL_S` seconds (default `60`, `0` disables the
+trade fallback). The band extends by the larger of `price_band_bps` of the
+reference and `price_band_ticks` in either direction, including for the first
+quote on either side. With no reference, limit prices skip the band and the
+market band uses the best opposite price in the estimated sweep. A market
+order on a one-sided book can therefore fill at an extreme price before the
+first eligible trade or after the trade fallback expires.
 
 **Market orders.** A market order has no price, so the gateway estimates its
 sweep on the book as of the last engine event it has processed: it walks the
@@ -199,12 +200,10 @@ self-trade prevention the walk skips the account's own resting orders, which
 the engine cancels instead of trading with. The order is rejected with
 `price_band` if that walk would reach a level outside the band, and with
 `max_notional` if the estimated cost (sum of level price x quantity taken)
-exceeds the limit. Without a reference price the band is anchored at the best
-opposite price; with an empty opposite side there is nothing to check (the
-engine cancels the order `no_liquidity`). The estimate does not see commands
-still queued in the engine ahead of the order, so for market orders the band is
-a guard on the visible book rather than a hard price limit; limit orders are
-checked exactly.
+exceeds the limit. With an empty opposite side the engine cancels the order
+`no_liquidity`. The estimate does not see commands still queued in the engine
+ahead of the order, so for market orders the band is a guard on the visible
+book rather than a hard price limit; limit orders are checked exactly.
 
 **Position.** Per account the gateway tracks the net position from fills
 only, and the open quantity of every live order per side, counted from the
