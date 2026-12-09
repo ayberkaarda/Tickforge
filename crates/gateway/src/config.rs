@@ -402,8 +402,8 @@ impl GatewayConfig {
     /// settings from `get` (the
     /// process environment in the binary): see [`RISK_ENV`]. Numbers are
     /// non-negative integers (`0` disables a limit). An opening reference
-    /// price must be positive and at most `max_price`; its collar is a positive
-    /// number of basis points. The STP mode is `none`,
+    /// price must be positive and at most `max_price`; its collar is 1 to 10,000
+    /// basis points. The STP mode is `none`,
     /// `cancel_newest`, `cancel_oldest` or `cancel_both`. Invalid values are
     /// logged and keep the current setting.
     pub fn apply_risk_env(&mut self, get: impl Fn(&str) -> Option<String>) {
@@ -441,7 +441,7 @@ impl GatewayConfig {
         let key = RISK_ENV[10];
         if let Some(raw) = get(key) {
             match raw.trim().parse::<u32>() {
-                Ok(bps) if bps > 0 => self.risk.reference_collar_bps = bps,
+                Ok(bps @ 1..=10_000) => self.risk.reference_collar_bps = bps,
                 _ => tracing::warn!(key, value = %raw, "invalid value, keeping the default"),
             }
         }
@@ -626,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn risk_reference_collar_env_accepts_only_positive_bps() {
+    fn risk_reference_collar_env_accepts_1_to_10000_bps() {
         let key = "TICKFORGE_RISK_REFERENCE_COLLAR_BPS";
         assert!(RISK_ENV.contains(&key));
         let mut c = GatewayConfig::default();

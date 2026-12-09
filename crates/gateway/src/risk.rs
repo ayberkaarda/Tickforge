@@ -76,7 +76,7 @@ pub struct RiskConfig {
     /// Unset by default.
     pub reference_price: Option<i64>,
     /// Hard limit, in basis points of `reference_price`, on how far the anchor
-    /// and the band's reference may move from `reference_price`. Must be > 0;
+    /// and the band's reference may move from `reference_price`, 1 to 10,000;
     /// no effect without a `reference_price`.
     pub reference_collar_bps: u32,
     /// Largest long or short exposure of an account in lots (position plus
@@ -119,7 +119,7 @@ impl RiskConfig {
 
     /// Checks that risk limits are non-negative, an enabled band has a tick
     /// floor of at least 1, any configured reference price is positive and
-    /// the reference collar is positive.
+    /// the reference collar is 1 to 10,000 basis points.
     ///
     /// # Errors
     /// A description of the invalid setting.
@@ -134,8 +134,11 @@ impl RiskConfig {
         if let Some(price) = self.reference_price.filter(|&price| price <= 0) {
             return Err(format!("reference_price must be > 0 (got {price})"));
         }
-        if self.reference_collar_bps == 0 {
-            return Err("reference_collar_bps must be > 0".to_owned());
+        if !(1..=10_000).contains(&self.reference_collar_bps) {
+            return Err(format!(
+                "reference_collar_bps must be in 1..=10000 (got {})",
+                self.reference_collar_bps
+            ));
         }
         for (name, v) in [
             ("max_order_size", self.max_order_size),
@@ -515,6 +518,14 @@ impl Risk {
         }
         if let Some((price, qty)) = new {
             a.show(side, Some(price), qty);
+        }
+    }
+
+    /// A gone order's `(price, lots)` left the book. Unlike [`Self::reshow`],
+    /// this never brings back an account that was already dropped.
+    pub(crate) fn unshow(&mut self, owner: u64, side: Side, (price, qty): (i64, i64)) {
+        if let Some(a) = self.accounts.get_mut(&owner) {
+            a.show(side, Some(price), -qty);
         }
     }
 
