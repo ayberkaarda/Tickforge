@@ -168,9 +168,12 @@ struct Account {
     position: i64,
     open: [i64; 2],
     held: [i64; 2],
-    /// Open quantity of live limit orders per side and price: liquidity a
-    /// market order of the account would not trade with under
-    /// `cancel_oldest` self-trade prevention.
+    /// Open quantity of live limit orders per side and price, as far as the
+    /// book the bridge has processed shows them: liquidity a market order of
+    /// the account would not trade with under `cancel_oldest` self-trade
+    /// prevention. An order counts here from the engine event that put it
+    /// in the book, not from its send, so this never holds more than the
+    /// book's level does.
     resting: [BTreeMap<i64, i64>; 2],
     /// The owner is gone; drop the account once nothing is open or held.
     closed: bool,
@@ -190,9 +193,15 @@ impl Account {
         self.open == [0, 0] && self.held == [0, 0]
     }
 
-    /// `qty` more (or fewer) lots of an order on `side` at `price` are open.
+    /// `qty` more (or fewer) lots of an order on `side` are open, shown in
+    /// the book at `price` (`None`: not in the book).
     fn open_at(&mut self, side: Side, price: Option<i64>, qty: i64) {
         self.open[idx(side)] += qty;
+        self.show(side, price, qty);
+    }
+
+    /// `qty` more (or fewer) open lots on `side` are shown at `price`.
+    fn show(&mut self, side: Side, price: Option<i64>, qty: i64) {
         if let Some(price) = price {
             let level = &mut self.resting[idx(side)];
             let left = level.entry(price).or_default();
@@ -412,9 +421,17 @@ impl Risk {
         }
     }
 
-    /// An order of `qty` (limit `price`, `None` for market) was sent.
+    /// An order of `qty` was sent, shown in the book at `price` (`None` until
+    /// the engine has put it there, see [`Self::shown`]). The `price` of the
+    /// calls below is likewise where the order is shown, if it is.
     pub(crate) fn opened(&mut self, owner: u64, side: Side, price: Option<i64>, qty: i64) {
         self.account(owner).open_at(side, price, qty);
+    }
+
+    /// The `qty` lots of an order already open now show in the book at
+    /// `price`.
+    pub(crate) fn shown(&mut self, owner: u64, side: Side, price: i64, qty: i64) {
+        self.account(owner).show(side, Some(price), qty);
     }
 
     /// An amend applied: a live order's (price, open quantity) went from

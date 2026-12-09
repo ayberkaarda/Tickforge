@@ -185,6 +185,17 @@ struct OrderInfo {
     side: Side,
     price: Option<i64>,
     leaves: i64,
+    /// The engine has put the order in the book (as the bridge's mirror of
+    /// it shows): from then on it counts as the account's own liquidity for
+    /// self-trade prevention estimates.
+    shown: bool,
+}
+
+impl OrderInfo {
+    /// Where the order shows in the book, if it does.
+    fn shown_at(&self) -> Option<i64> {
+        self.price.filter(|_| self.shown)
+    }
 }
 
 #[derive(Debug)]
@@ -633,7 +644,7 @@ impl Bridge {
 
     fn insert_order(&mut self, id: u64, info: OrderInfo) {
         self.risk
-            .opened(info.owner.account, info.side, info.price, info.leaves);
+            .opened(info.owner.account, info.side, info.shown_at(), info.leaves);
         self.by_owner.entry(info.owner.id).or_default().insert(id);
         self.orders.insert(id, info);
     }
@@ -647,7 +658,7 @@ impl Bridge {
             }
         }
         self.risk
-            .released(info.owner.account, info.side, info.price, info.leaves);
+            .released(info.owner.account, info.side, info.shown_at(), info.leaves);
         Some(info)
     }
 
@@ -779,6 +790,7 @@ impl Bridge {
                         side,
                         price,
                         leaves: qty.0,
+                        shown: false,
                     },
                 );
                 flight.is_new = true;
@@ -938,7 +950,28 @@ impl Bridge {
         }
     }
 
+    /// Order `id`'s open quantity is now in the book (at `at`, if given:
+    /// only when it rests there). Counted once.
+    fn show(&mut self, id: u64, at: Option<(Side, i64)>) {
+        let Some(info) = self.orders.get_mut(&id) else {
+            return;
+        };
+        let Some(price) = info.price else {
+            return;
+        };
+        if info.shown || info.leaves <= 0 || at.is_some_and(|a| a != (info.side, price)) {
+            return;
+        }
+        info.shown = true;
+        self.risk
+            .shown(info.owner.account, info.side, price, info.leaves);
+    }
+
     fn finish(&mut self, done: InFlight) {
+        // A limit order still live once its command has completed rests.
+        if done.is_new {
+            self.show(done.order_id, None);
+        }
         if let Some((side, qty)) = done.hold {
             self.risk.unhold(done.owner.account, side, qty);
         }
@@ -1049,7 +1082,7 @@ impl Bridge {
                     };
                     info.leaves -= qty.0;
                     self.risk
-                        .filled(info.owner.account, info.side, info.price, qty.0);
+                        .filled(info.owner.account, info.side, info.shown_at(), qty.0);
                     let kind = if info.leaves > 0 {
                         ReportKind::PartialFill
                     } else {
@@ -1097,8 +1130,8 @@ impl Bridge {
                     self.risk.resized(
                         info.owner.account,
                         info.side,
-                        (info.price, info.leaves),
-                        (Some(price.0), qty.0),
+                        (info.shown_at(), info.leaves),
+                        (info.shown.then_some(price.0), qty.0),
                     );
                     info.price = Some(price.0);
                     info.leaves = qty.0;
@@ -1109,6 +1142,10 @@ impl Bridge {
             }
             Event::BookDelta { side, price, qty } => {
                 self.risk.on_level(side, price.0, qty.0);
+                // A new order's remainder entering the book.
+                if let Some(cur) = self.in_flight.front().filter(|f| f.is_new) {
+                    self.show(cur.order_id, Some((side, price.0)));
+                }
                 self.md_buf.push((
                     seq,
                     MdUpdate::Level {
@@ -1168,10 +1205,13 @@ mod tests {
     }
 
     fn bridge(risk: RiskConfig) -> Bridge {
-        let config = GatewayConfig {
+        bridge_with(GatewayConfig {
             risk,
             ..GatewayConfig::default()
-        };
+        })
+    }
+
+    fn bridge_with(config: GatewayConfig) -> Bridge {
         let (_tx, inbox) = mpsc::channel(1);
         let md = Arc::new(MarketData::new(config.md_buffer));
         Bridge::new(&config, md, Arc::new(Stats::new()), inbox).unwrap()
@@ -1331,6 +1371,42 @@ mod tests {
             .reports()
             .into_iter()
             .find(|r| r.client_order_id == 3)
+            .map(|r| (r.kind, r.reason));
+        assert_eq!(
+            first,
+            Some((ReportKind::Rejected, Some(Reason::MaxNotional)))
+        );
+    }
+
+    /// The account's own limit order is sent but its events are not read
+    /// yet: the book the estimate walks does not show it, so the estimate
+    /// must not take it out of the level it shares with another account.
+    #[test]
+    fn market_estimate_ignores_own_orders_the_book_does_not_show_yet() {
+        let mut b = bridge(RiskConfig {
+            max_notional: 150,
+            ..RiskConfig::disabled()
+        });
+        let (mut a, e) = (Client::new(1), Client::new(2));
+        b.put(&e, limit(1, Side::Sell, 110, 1));
+        b.settle();
+        b.put(&a, limit(1, Side::Sell, 110, 1));
+        // 1 lot visible at 110, the rest priced there too: 2 x 110 > 150.
+        b.put(
+            &a,
+            Request::New {
+                client_order_id: 2,
+                side: Side::Buy,
+                kind: OrderKind::Market,
+                qty: Qty(2),
+                stp: StpMode::CancelOldest,
+            },
+        );
+        b.settle();
+        let first = a
+            .reports()
+            .into_iter()
+            .find(|r| r.client_order_id == 2)
             .map(|r| (r.kind, r.reason));
         assert_eq!(
             first,
