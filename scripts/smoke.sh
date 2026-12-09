@@ -18,11 +18,28 @@ wait_for() {
   return 1
 }
 
+# Top-level `status` of a JSON body on stdin, empty if it is not a JSON object
+# (jq where installed, else node).
+json_status() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -r 'if type == "object" and (.status | type) == "string" then .status else empty end' 2>/dev/null || true
+  else
+    node -e '
+      let s = "";
+      process.stdin.on("data", (d) => (s += d)).on("end", () => {
+        try {
+          const v = JSON.parse(s);
+          if (v && typeof v === "object" && typeof v.status === "string") console.log(v.status);
+        } catch {}
+      });' 2>/dev/null || true
+  fi
+}
+
 expect_ok_status() {
   local name="$1" url="$2" body
   wait_for "$url"
   body="$(curl -fsS "$url")"
-  if [[ "$(tr -d '[:space:]' <<<"$body")" != *'"status":"ok"'* ]]; then
+  if [[ "$(json_status <<<"$body")" != "ok" ]]; then
     echo "FAIL: $name health returned: $body" >&2
     return 1
   fi
