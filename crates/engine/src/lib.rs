@@ -12,10 +12,12 @@
 //!
 //! [`runtime`] runs the book on a dedicated thread behind SPSC rings with a
 //! sequencer; [`replay`] and [`codec`] provide seeded command streams, a stable
-//! binary log format and output hashing for determinism checks.
+//! binary log format and output hashing for determinism checks; [`journal`]
+//! makes the engine durable with an input journal, snapshots and recovery.
 
 pub mod book;
 pub mod codec;
+pub mod journal;
 pub mod messages;
 pub mod replay;
 pub mod runtime;
