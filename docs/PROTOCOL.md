@@ -213,15 +213,17 @@ to one band on either side of the anchor when present. A one-sided or empty
 book uses the anchor directly. A trade qualifies when it is between different
 accounts and inside the band around the two-sided reference at the trade
 event. The trade anchor expires only on a one-sided or empty book, once
-`TICKFORGE_RISK_REFERENCE_TRADE_TTL_S` seconds have elapsed since the trade
-(default `60`, `0` disables the trade anchor). A two-sided book keeps its trade
-anchor through quiet periods. Each band extends in either direction by the
-larger of `price_band_bps` of its center and `price_band_ticks`, and order
-checks apply to the first quote on either side. With no reference, limit
-prices skip the band and the market band uses the best opposite price in the
-estimated sweep. A market order on a one-sided book can therefore fill at an
-extreme price before the first eligible trade or after the trade anchor
-expires when the opening reference is unset.
+`TICKFORGE_RISK_REFERENCE_TRADE_TTL_S` seconds have elapsed since the later of
+the trade and the moment the book stopped being two-sided (default `60`, `0`
+disables the trade anchor). A two-sided book keeps its trade anchor through
+quiet periods, and the clock restarts each time the book is two-sided again, so
+a cancel and replace that leaves one side empty for a moment keeps the anchor.
+Each band extends in either direction by the larger of `price_band_bps` of its
+center and `price_band_ticks`, and order checks apply to the first quote on
+either side. With no reference, limit prices skip the band and the market band
+uses the best opposite price in the estimated sweep. A market order on a
+one-sided book can therefore fill at an extreme price before the first eligible
+trade or after the trade anchor expires when the opening reference is unset.
 
 Two colluding accounts can move the anchor up to one band from the reference
 that qualifies each crossing trade. The movement is cumulative because each
