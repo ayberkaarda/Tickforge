@@ -11,7 +11,9 @@ mod reference;
 
 use std::collections::BTreeMap;
 
-use engine::{Command, DenseBook, DenseConfig, Event, OrderId, OrderKind, Price, Qty};
+use engine::{
+    CancelReason, Command, DenseBook, DenseConfig, Event, OrderId, OrderKind, Price, Qty,
+};
 use generator::{scenario, Resolver, Scenario};
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -49,6 +51,10 @@ struct Stats {
     amend_down_not_tail: u64,
     amend_up_not_tail: u64,
     level_overflow: u64,
+    stp_makers_cancelled: u64,
+    stp_aggressors_stopped: u64,
+    stp_amend_events: u64,
+    stp_trades_after_cancel: u64,
 }
 
 fn record(s: &Scenario, st: &mut Stats) {
@@ -74,6 +80,33 @@ fn record(s: &Scenario, st: &mut Stats) {
             book.process(cmd, &mut ev);
             let mut scratch = Vec::new();
             dense.process(cmd, &mut scratch);
+            let mut stp_seen = false;
+            for e in &ev {
+                match *e {
+                    Event::Cancelled {
+                        id,
+                        reason: CancelReason::SelfTrade,
+                        ..
+                    } => {
+                        stp_seen = true;
+                        let incoming = match cmd {
+                            Command::NewOrder { id, .. }
+                            | Command::Amend { id, .. }
+                            | Command::Cancel { id } => id,
+                        };
+                        if id == incoming {
+                            st.stp_aggressors_stopped += 1;
+                        } else {
+                            st.stp_makers_cancelled += 1;
+                        }
+                        if matches!(cmd, Command::Amend { .. }) {
+                            st.stp_amend_events += 1;
+                        }
+                    }
+                    Event::Trade { .. } if stp_seen => st.stp_trades_after_cancel += 1,
+                    _ => {}
+                }
+            }
             let trades = ev
                 .iter()
                 .filter(|e| matches!(e, Event::Trade { .. }))
@@ -106,6 +139,7 @@ fn record(s: &Scenario, st: &mut Stats) {
                     side,
                     kind,
                     qty,
+                    ..
                 } => {
                     if let OrderKind::Limit { price } = kind {
                         let bad_qty = qty.0 <= 0 || qty > resolver.limits.max_qty;
@@ -285,6 +319,32 @@ fn generator_reaches_interesting_regions() {
         st.recentres_total,
         pct(st.scenarios_with_recentre, st.scenarios)
     );
+
+    println!(
+        "self-trade: makers cancelled {}  aggressors stopped {}  during amends {}  trades after a cancel {}",
+        st.stp_makers_cancelled,
+        st.stp_aggressors_stopped,
+        st.stp_amend_events,
+        st.stp_trades_after_cancel
+    );
+    // Self-trade prevention must be reached on every path: makers cancelled,
+    // aggressors stopped, through amends, and matching that continues past a
+    // cancelled maker (CancelOldest).
+    for (what, n) in [
+        ("makers cancelled", st.stp_makers_cancelled),
+        ("aggressors stopped", st.stp_aggressors_stopped),
+        ("amend self-trades", st.stp_amend_events),
+        (
+            "trades after a self-trade cancel",
+            st.stp_trades_after_cancel,
+        ),
+    ] {
+        assert!(
+            n * 1000 >= st.commands,
+            "{what}: only {n} in {} commands",
+            st.commands
+        );
+    }
 
     // Amends of an order with others queued behind it are the ones where a
     // priority bug is observable; both directions must be common. Measured at

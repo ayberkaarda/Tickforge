@@ -99,3 +99,22 @@ fn dense_book_hot_path_does_not_allocate_after_warmup() {
     );
     assert_eq!(dense_allocs, 0, "dense book allocated on the hot path");
 }
+
+/// Self-trade prevention cancels makers and aggressors through the same slab
+/// and index paths as ordinary cancels: still no allocation.
+#[test]
+fn dense_book_self_trade_path_does_not_allocate_after_warmup() {
+    let commands: Vec<Command> = CommandGen::new(0x7f4a_7c15_7469_636b)
+        .with_self_trade(4)
+        .take(WARMUP + MEASURED)
+        .collect();
+    let (warmup, measured) = commands.split_at(WARMUP);
+    let dense_allocs = allocations(DenseBook::new(), warmup, measured);
+    println!(
+        "allocations over {MEASURED} self-trade commands after {WARMUP} warm-up: {dense_allocs}"
+    );
+    assert_eq!(
+        dense_allocs, 0,
+        "dense book allocated on the self-trade path"
+    );
+}

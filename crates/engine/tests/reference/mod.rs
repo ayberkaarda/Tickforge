@@ -1,7 +1,8 @@
 //! A deliberately naive reference matching engine, written from the "Matching
 //! rules" section of `docs/PROTOCOL.md` rather than from either production book.
 //! Comments below cite those rules (validation rules 1-4, then matching,
-//! remainders, cancel and amend).
+//! remainders, cancel and amend), and the "Self-trade prevention" rules of
+//! ADR 0004.
 //!
 //! State is one flat `Vec` of resting orders, each stamped with an arrival
 //! sequence number. Every question is answered by a linear scan: the best price
@@ -18,8 +19,8 @@
 #![allow(dead_code)]
 
 use engine::{
-    Book, CancelReason, Command, Depth, Event, InvariantViolation, LevelView, Limits, OrderId,
-    OrderKind, OrderView, Price, Qty, RejectReason, Side,
+    AccountId, Book, CancelReason, Command, Depth, Event, InvariantViolation, LevelView, Limits,
+    OrderId, OrderKind, OrderView, Price, Qty, RejectReason, Side, StpMode,
 };
 
 /// One resting order of the reference book.
@@ -31,6 +32,24 @@ pub struct RefOrder {
     pub qty: Qty,
     /// Arrival sequence number: lower is earlier in the queue.
     pub seq: u64,
+    pub account: AccountId,
+    /// The order's own self-trade mode, used if an amend makes it cross.
+    pub stp: StpMode,
+}
+
+/// Who is trading as the aggressor, for self-trade prevention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owner {
+    pub account: AccountId,
+    pub stp: StpMode,
+}
+
+/// How one aggressor's pass over the book ended.
+enum MatchEnd {
+    /// Filled, out of crossing liquidity, or out of liquidity: `Qty` is left.
+    Done(Qty),
+    /// Self-trade prevention stopped it with `Qty` left; that is cancelled.
+    SelfTrade(Qty),
 }
 
 /// The naive reference book. See the module docs for the rules.
@@ -167,7 +186,9 @@ impl ReferenceBook {
                 side,
                 kind,
                 qty,
-            } => self.new_order(id, side, kind, qty, out),
+                account,
+                stp,
+            } => self.new_order(id, side, kind, qty, Owner { account, stp }, out),
             Command::Cancel { id } => self.cancel(id, out),
             Command::Amend {
                 id,
@@ -183,6 +204,7 @@ impl ReferenceBook {
         side: Side,
         kind: OrderKind,
         qty: Qty,
+        owner: Owner,
         out: &mut Vec<Event>,
     ) {
         let limit = match kind {
@@ -207,16 +229,21 @@ impl ReferenceBook {
             kind,
             qty,
         });
-        let remaining = self.match_against_book(id, side, limit, qty, out);
-        if remaining.0 > 0 {
-            match limit {
-                Some(price) => self.rest(id, side, price, remaining, out),
+        match self.match_against_book(id, side, limit, qty, owner, out) {
+            MatchEnd::SelfTrade(remaining) => out.push(Event::Cancelled {
+                id,
+                remaining,
+                reason: CancelReason::SelfTrade,
+            }),
+            MatchEnd::Done(remaining) if remaining.0 > 0 => match limit {
+                Some(price) => self.rest(id, side, price, remaining, owner, out),
                 None => out.push(Event::Cancelled {
                     id,
                     remaining,
                     reason: CancelReason::NoLiquidity,
                 }),
-            }
+            },
+            MatchEnd::Done(_) => {}
         }
     }
 
@@ -282,10 +309,22 @@ impl ReferenceBook {
             qty: new_qty,
             priority_kept: false,
         });
+        // The amended order is the aggressor, under its own account and mode.
         self.remove(i, out);
-        let remaining = self.match_against_book(id, order.side, Some(price), new_qty, out);
-        if remaining.0 > 0 {
-            self.rest(id, order.side, price, remaining, out);
+        let owner = Owner {
+            account: order.account,
+            stp: order.stp,
+        };
+        match self.match_against_book(id, order.side, Some(price), new_qty, owner, out) {
+            MatchEnd::SelfTrade(remaining) => out.push(Event::Cancelled {
+                id,
+                remaining,
+                reason: CancelReason::SelfTrade,
+            }),
+            MatchEnd::Done(remaining) if remaining.0 > 0 => {
+                self.rest(id, order.side, price, remaining, owner, out);
+            }
+            MatchEnd::Done(_) => {}
         }
     }
 
@@ -326,15 +365,17 @@ impl ReferenceBook {
         None
     }
 
-    /// Trade `qty` against the opposite side; returns what is left unfilled.
+    /// Trade `qty` against the opposite side; reports what is left unfilled and
+    /// whether self-trade prevention stopped the aggressor.
     fn match_against_book(
         &mut self,
         taker: OrderId,
         side: Side,
         limit: Option<Price>,
         mut qty: Qty,
+        owner: Owner,
         out: &mut Vec<Event>,
-    ) -> Qty {
+    ) -> MatchEnd {
         let maker_side = side.opposite();
         while qty.0 > 0 {
             let Some(price) = self.best_price(maker_side) else {
@@ -348,10 +389,37 @@ impl ReferenceBook {
             if !crosses {
                 break;
             }
+            let before = self.level_total(maker_side, price);
+            let mut stopped = false;
             while qty.0 > 0 {
                 let Some(i) = self.earliest_at(maker_side, price) else {
                     break;
                 };
+                // Self-trade prevention: the aggressor's mode decides, and only
+                // when the next maker belongs to the aggressor's account.
+                if self.orders[i].account == owner.account {
+                    let (cancel_maker, stop) = match owner.stp {
+                        StpMode::None => (false, false),
+                        StpMode::CancelNewest => (false, true),
+                        StpMode::CancelOldest => (true, false),
+                        StpMode::CancelBoth => (true, true),
+                    };
+                    if cancel_maker {
+                        let maker = self.orders.remove(i);
+                        out.push(Event::Cancelled {
+                            id: maker.id,
+                            remaining: maker.qty,
+                            reason: CancelReason::SelfTrade,
+                        });
+                    }
+                    if stop {
+                        stopped = true;
+                        break;
+                    }
+                    if cancel_maker {
+                        continue;
+                    }
+                }
                 let fill = Qty(qty.0.min(self.orders[i].qty.0));
                 self.orders[i].qty.0 -= fill.0;
                 qty.0 -= fill.0;
@@ -366,12 +434,28 @@ impl ReferenceBook {
                     self.orders.remove(i);
                 }
             }
-            out.push(self.delta(maker_side, price));
+            // One delta per level the aggressor changed; a level it stopped at
+            // without touching (its first maker was its own) gets none.
+            let untouched = stopped_unchanged(stopped, before, self.level_total(maker_side, price));
+            if !untouched {
+                out.push(self.delta(maker_side, price));
+            }
+            if stopped {
+                return MatchEnd::SelfTrade(qty);
+            }
         }
-        qty
+        MatchEnd::Done(qty)
     }
 
-    fn rest(&mut self, id: OrderId, side: Side, price: Price, qty: Qty, out: &mut Vec<Event>) {
+    fn rest(
+        &mut self,
+        id: OrderId,
+        side: Side,
+        price: Price,
+        qty: Qty,
+        owner: Owner,
+        out: &mut Vec<Event>,
+    ) {
         let seq = self.take_seq();
         self.orders.push(RefOrder {
             id,
@@ -379,6 +463,8 @@ impl ReferenceBook {
             price,
             qty,
             seq,
+            account: owner.account,
+            stp: owner.stp,
         });
         out.push(self.delta(side, price));
     }
@@ -445,6 +531,13 @@ impl ReferenceBook {
             .map(|p| self.level_view(side, p))
             .collect()
     }
+}
+
+/// True when the aggressor stopped at a level whose total it did not change.
+/// Every other visited level changed: a trade or a cancelled maker took
+/// quantity out of it.
+fn stopped_unchanged(stopped: bool, before: Qty, after: Qty) -> bool {
+    stopped && before == after
 }
 
 fn view(o: &RefOrder) -> OrderView {

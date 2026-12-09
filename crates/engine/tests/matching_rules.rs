@@ -10,8 +10,8 @@
 mod reference;
 
 use engine::{
-    BaselineBook, Book, Command, DenseBook, DenseConfig, Event, Limits, OrderId, OrderKind, Price,
-    Qty, RejectReason, Side,
+    AccountId, BaselineBook, Book, Command, DenseBook, DenseConfig, Event, Limits, OrderId,
+    OrderKind, Price, Qty, RejectReason, Side, StpMode,
 };
 use reference::ReferenceBook;
 
@@ -30,6 +30,8 @@ fn limit(id: u64, side: Side, price: i64, qty: i64) -> Command {
             price: Price(price),
         },
         qty: Qty(qty),
+        account: AccountId(0),
+        stp: StpMode::None,
     }
 }
 
@@ -39,6 +41,8 @@ fn market(id: u64, side: Side, qty: i64) -> Command {
         side,
         kind: OrderKind::Market,
         qty: Qty(qty),
+        account: AccountId(0),
+        stp: StpMode::None,
     }
 }
 

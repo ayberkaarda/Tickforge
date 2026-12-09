@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use engine::{
-    spawn, Command, CommandSender, EngineConfig, EngineExit, EngineThread, EventReceiver,
-    IdleStrategy, OrderId, OrderKind, Price, Qty, SeqEvent, Side,
+    spawn, AccountId, Command, CommandSender, EngineConfig, EngineExit, EngineThread,
+    EventReceiver, IdleStrategy, OrderId, OrderKind, Price, Qty, SeqEvent, Side, StpMode,
 };
 
 /// Long enough to only ever trip on a lost wake-up, never on a slow machine.
@@ -31,6 +31,8 @@ fn limit(id: u64, side: Side, price: i64) -> Command {
             price: Price(price),
         },
         qty: Qty(1),
+        account: AccountId(0),
+        stp: StpMode::None,
     }
 }
 

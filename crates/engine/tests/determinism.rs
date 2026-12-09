@@ -18,8 +18,8 @@ use std::time::Instant;
 use engine::codec::{read_log, write_log, OutputHasher};
 use engine::replay::CommandGen;
 use engine::{
-    spawn_with, BaselineBook, Book, Command, DenseBook, DenseConfig, Depth, EngineConfig, Event,
-    Limits, SeqEvent,
+    spawn_with, BaselineBook, Book, CancelReason, Command, DenseBook, DenseConfig, Depth,
+    EngineConfig, Event, Limits, SeqEvent,
 };
 
 const SEED: u64 = 0x7f4a_7c15_7469_636b;
@@ -231,6 +231,75 @@ fn determinism_books_are_event_identical() {
         assert_eq!(baseline_hash, PINNED_OUTPUT_HASH);
     }
 }
+
+/// The same seed with orders spread over four accounts and random self-trade
+/// modes (ADR 0004): the log round-trips, and the threaded dense book, the
+/// direct baseline book and a 64-tick dense book agree on every event.
+#[test]
+fn determinism_self_trade_stream_is_identical_across_books() {
+    let generated: Vec<Command> = CommandGen::new(SEED)
+        .with_self_trade(4)
+        .take(COMMANDS)
+        .collect();
+    let mut bytes = Vec::new();
+    write_log(&mut bytes, &generated).expect("write log");
+    let commands = read_log(bytes.as_slice()).expect("read log");
+    assert_eq!(commands, generated, "log round trip changed the stream");
+
+    let threaded = run_threaded::<DenseBook>(&commands);
+    let baseline = run_direct(BaselineBook::new(), &commands);
+    let narrow = run_direct(
+        DenseBook::with_config(
+            Limits::default(),
+            DenseConfig {
+                window_ticks: 64,
+                order_capacity: 16,
+            },
+        ),
+        &commands,
+    );
+    let mut book = DenseBook::new();
+    let mut events = Vec::new();
+    for &cmd in &commands {
+        book.process(cmd, &mut events);
+    }
+    let self_trades = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Event::Cancelled {
+                    reason: CancelReason::SelfTrade,
+                    ..
+                }
+            )
+        })
+        .count();
+    println!(
+        "self-trade stream: {} commands -> {} events, {} trades, {self_trades} self-trade cancels; \
+         hash {:#018x}",
+        commands.len(),
+        threaded.events,
+        threaded.trades,
+        threaded.hash,
+    );
+    assert!(self_trades > commands.len() / 200, "too few self-trades");
+    assert_eq!(
+        threaded, baseline,
+        "threaded dense and direct baseline diverged"
+    );
+    assert_eq!(threaded, narrow, "narrow dense book diverged");
+    if COMMANDS == 1_000_000 {
+        assert_eq!(
+            threaded.hash, PINNED_SELF_TRADE_HASH,
+            "got {:#018x}",
+            threaded.hash
+        );
+    }
+}
+
+/// Output hash of the 1M-command self-trade stream.
+const PINNED_SELF_TRADE_HASH: u64 = 0xcdc8_8bd3_34aa_b686;
 
 /// Output hash of the 1M-command stream, recorded with the baseline book in P2.
 const PINNED_OUTPUT_HASH: u64 = 0x9b98_f41b_573b_c4c5;

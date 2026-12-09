@@ -23,7 +23,10 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use engine::{BaselineBook, Book, Command, DenseBook, Event, OrderId, OrderKind, Price, Qty, Side};
+use engine::{
+    AccountId, BaselineBook, Book, Command, DenseBook, Event, OrderId, OrderKind, Price, Qty, Side,
+    StpMode,
+};
 
 const MID: i64 = 100_000;
 const CYCLES: u64 = 2_000;
@@ -36,6 +39,8 @@ fn limit(id: u64, side: Side, price: i64) -> Command {
             price: Price(price),
         },
         qty: Qty(1),
+        account: AccountId(0),
+        stp: StpMode::None,
     }
 }
 
