@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Status.** Phases P0 to P5 are built: the engine with a baseline and an optimised book, the threaded runtime with deterministic replay, the gateway with a sequenced market-data feed, the bots, the web terminal with its Engine page, and an observability profile. What remains are optional modules. See [Project status](#project-status).
+> **Status.** Phases P0 to P5 are built: the engine with a baseline and an optimised book, the threaded runtime with deterministic replay, the gateway with a sequenced market-data feed, the bots, the web terminal with its Engine page, and an observability profile. The optional modules M6 (property tests), M3 (self-trade prevention and risk), M1 (journal and snapshots) and M4 (latency lab) are built too. See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -40,6 +40,10 @@ The image at the top is the terminal during a whale sweep with the demo bots run
   </tr>
 </table>
 
+![Latency lab page: live latency histogram with the percentile ladder, latency over time, ring occupancy, before and after comparisons and flamegraphs of both books](docs/images/latency.png)
+
+*Latency lab (`/latency`): live service-time histogram and percentile ladder, per-second percentiles, ring occupancy, recorded before/after and coordinated-omission comparisons, and CPU flamegraphs per release.*
+
 ## Features
 
 Status of each item is marked: **built** or **planned**.
@@ -55,7 +59,7 @@ Status of each item is marked: **built** or **planned**.
 - **Property-based tests** that drive random order streams through both books and a naive reference engine: built (M6).
 - **Self-trade prevention and pre-trade risk** (STP modes, order size, notional, price bands, position limits, per-account): built (M3).
 - **Event-sourced journal with snapshots:** every command journaled off the engine thread with group-commit fsync, periodic book snapshots, and recovery to the exact same book after a crash (tested by killing a process mid-stream): built (M1).
-- **Next optional module:** a latency lab page (M4): planned.
+- **Latency lab page:** a live HDR histogram with a percentile ladder, per-second p50/p99/p99.9, engine ring occupancy, before/after and closed/open-loop comparisons from the load harness, and CPU flamegraphs of both books recorded per release (`scripts/flamegraph.sh`): built (M4).
 - **Further ideas:** advanced order types, more bot strategies, historical replay and multi-symbol sharding: not scheduled.
 
 ## Architecture
@@ -186,7 +190,7 @@ Pull requests and pushes to `main` run these gates in CI, and a pull request is 
 | M6 | Property-based tests against a reference engine | Built |
 | M3 | Self-trade prevention and pre-trade risk | Built |
 | M1 | Event-sourced journal and snapshots | Built |
-| M4 | Latency lab page | Planned, next |
+| M4 | Latency lab page | Built |
 
 The current state is tracked in [docs/STATUS.md](docs/STATUS.md).
 
