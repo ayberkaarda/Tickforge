@@ -280,9 +280,11 @@ impl Risk {
             }
             OrderKind::Market => match self.sweep(side, qty) {
                 // Without a last trade or a two-sided book, the band is
-                // anchored at the best opposite price.
+                // anchored at the best opposite price. The levels reached lie
+                // between `best` and `worst`, so checking both checks them all.
                 Some((cost, worst, best)) => {
-                    if self.outside_band(self.reference().or(Some(best)), worst) {
+                    let reference = self.reference().or(Some(best));
+                    if self.outside_band(reference, best) || self.outside_band(reference, worst) {
                         return Err(Reason::PriceBand);
                     }
                     cost
@@ -579,6 +581,22 @@ mod tests {
             Err(Reason::MaxNotional)
         );
         assert_eq!(t.check_new(1, Side::Buy, OrderKind::Market, 9), Ok(()));
+    }
+
+    #[test]
+    fn market_orders_are_banded_on_every_level_they_reach() {
+        let mut r = Risk::new(cfg());
+        r.on_trade(100, false); // one-sided book: reference 100, band 90..=110
+        r.on_level(Side::Sell, 85, 1);
+        r.on_level(Side::Sell, 100, 1);
+        assert_eq!(
+            r.check_new(1, Side::Buy, OrderKind::Market, 1),
+            Err(Reason::PriceBand)
+        );
+        assert_eq!(
+            r.check_new(1, Side::Buy, OrderKind::Market, 2),
+            Err(Reason::PriceBand)
+        );
     }
 
     #[test]
