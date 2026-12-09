@@ -1141,8 +1141,8 @@ impl Bridge {
                 aggressor,
             } => {
                 let account = |id: OrderId| self.orders.get(&id.0).map(|o| o.owner.account);
-                let same = account(maker_id).is_some_and(|m| Some(m) == account(taker_id));
-                self.risk.on_trade(price.0, same);
+                self.risk
+                    .on_trade(price.0, account(maker_id), account(taker_id));
                 self.md_buf.push((
                     seq,
                     MdUpdate::Trade {

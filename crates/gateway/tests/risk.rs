@@ -159,14 +159,16 @@ async fn price_band_follows_mid_then_last_trade_and_guards_market_sweeps() {
     .await;
     let mut a = srv.ws("/ws").await;
     let mut b = srv.ws("/ws").await;
+    // A third account quotes both sides, so trades between a and b qualify.
+    let mut c = srv.ws("/ws").await;
 
     // Empty book, no trade: no reference, no band. Then a one-sided book:
     // still no reference.
-    rest_on(&mut a, limit(1, "sell", 5_000, 1)).await;
+    rest_on(&mut c, limit(1, "sell", 5_000, 1)).await;
     rest_on(&mut a, limit(2, "sell", 105, 5)).await;
 
     // Two-sided book 95 / 105: reference is the mid, 100 (band 90..=110).
-    let bid = rest_on(&mut a, limit(3, "buy", 95, 5)).await;
+    let bid = rest_on(&mut c, limit(3, "buy", 95, 5)).await;
     rejected(&mut b, limit(4, "buy", 89, 1), Reason::PriceBand).await;
     rejected(&mut b, limit(5, "sell", 111, 1), Reason::PriceBand).await;
     let low = rest_on(&mut b, limit(6, "buy", 90, 1)).await;
@@ -198,7 +200,7 @@ async fn price_band_follows_mid_then_last_trade_and_guards_market_sweeps() {
 
     assert_eq!(report(&mut a).await.kind, ReportKind::Fill);
     // One-sided book again: the reference is the last trade, 105 (95..=115).
-    cancel(&mut a, bid).await;
+    cancel(&mut c, bid).await;
     rejected(&mut b, limit(11, "buy", 94, 1), Reason::PriceBand).await;
     rest_on(&mut b, limit(12, "buy", 95, 1)).await;
     srv.stop().await;
@@ -393,15 +395,19 @@ async fn expired_trade_falls_back_to_configured_reference() {
         let srv = start(c).await;
         let mut maker = srv.ws("/ws").await;
         let mut taker = srv.ws("/ws").await;
+        let mut bidder = srv.ws("/ws").await;
 
-        let bid = rest_on(&mut maker, limit(1, "buy", 10_499, 1)).await;
-        rest_on(&mut maker, limit(2, "sell", 10_500, 1)).await;
+        // A third account quotes both sides, so the trade qualifies.
+        let bid = rest_on(&mut bidder, limit(1, "buy", 10_449, 1)).await;
+        rest_on(&mut maker, limit(2, "sell", 10_450, 1)).await;
+        let ask = rest_on(&mut bidder, limit(7, "sell", 10_500, 1)).await;
         taker.send_json(market(3, "buy", 1)).await;
         assert_eq!(report(&mut taker).await.kind, ReportKind::Ack);
         let fill = report(&mut taker).await;
-        assert_eq!((fill.kind, fill.price), (ReportKind::Fill, Some(10_500)));
+        assert_eq!((fill.kind, fill.price), (ReportKind::Fill, Some(10_450)));
         assert_eq!(report(&mut maker).await.kind, ReportKind::Fill);
-        cancel(&mut maker, bid).await;
+        cancel(&mut bidder, bid).await;
+        cancel(&mut bidder, ask).await;
         // The gateway records the trade before it sends the fill reports.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
@@ -419,7 +425,7 @@ async fn expired_trade_falls_back_to_configured_reference() {
                 (outcome.kind, outcome.reason),
                 (ReportKind::Cancelled, Some(Reason::NoLiquidity))
             );
-            // 11,000 is 500 ticks above the trade and 1,000 above the opening reference.
+            // 11,000 is 550 ticks above the trade and 1,000 above the opening reference.
             rejected(&mut taker, limit(6, "buy", 11_000, 1), Reason::PriceBand).await;
         } else {
             assert_eq!(
