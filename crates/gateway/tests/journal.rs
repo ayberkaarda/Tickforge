@@ -117,6 +117,47 @@ async fn restart_recovers_the_journal_and_continues_ids_and_sequence() {
     assert_eq!(resting[0].id.0, new_id);
 }
 
+/// Places one resting order and returns the id the gateway gave it.
+async fn first_order_id(srv: &common::TestServer) -> u64 {
+    let (status, body) = srv
+        .rest("POST", "/orders", Some(order(1, "buy", 90, 1)))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    reports(body)[0].order_id.expect("an ack with an order id")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn order_ids_are_never_reissued_after_runs_that_journaled_nothing() {
+    let dir = std::env::temp_dir().join(format!("tickforge-gw-ids-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _cleanup = Cleanup(dir.clone());
+    let config = journaled(&dir);
+    let lost = config.journal.as_ref().unwrap().max_lost_on_crash();
+
+    // A run on a fresh journal could have handed out ids from 1 and lost
+    // them all in a crash before anything reached the disk.
+    start(journaled(&dir)).await.stop().await;
+    let srv = start(journaled(&dir)).await;
+    let first = first_order_id(&srv).await;
+    assert!(
+        first > lost,
+        "id {first} may have been issued by the previous run"
+    );
+    srv.stop().await;
+
+    // The same after a run with history: a run that journals nothing may
+    // still have issued ids above the reservation it started from, so the
+    // next start must reserve past those too.
+    start(journaled(&dir)).await.stop().await;
+    let srv = start(journaled(&dir)).await;
+    let next = first_order_id(&srv).await;
+    assert!(
+        next > first + 2 * lost,
+        "id {next} may have been issued by the run before (first was {first})"
+    );
+    srv.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stats_report_how_far_the_journal_has_written() {
     let dir = std::env::temp_dir().join(format!("tickforge-gw-written-{}", std::process::id()));

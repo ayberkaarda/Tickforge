@@ -20,8 +20,8 @@ use engine::codec::OutputHasher;
 use engine::journal::{self, JournalConfig, RecoveryReport};
 use engine::replay::CommandGen;
 use engine::{
-    spawn_engine, BaselineBook, Command, DenseBook, EngineConfig, Limits, NoTap, RestingOrder,
-    SendError, SeqEvent,
+    spawn_engine, BaselineBook, Command, CommandTap, DenseBook, EngineConfig, Limits, NoTap,
+    RestingOrder, SendError, SeqEvent,
 };
 
 const SEED: u64 = 0x6a6f_7572_6e61_6c31;
@@ -195,7 +195,9 @@ fn restart_in_pieces_matches_an_uninterrupted_run() {
             _ => None,
         })
         .max();
-    assert_eq!(Some(recovery.report.max_order_id), max_id);
+    // Above every journaled id, and above the ids each restart reserved.
+    assert!(Some(recovery.report.max_order_id) >= max_id);
+    assert!(recovery.report.max_order_id >= 4 * cfg.max_lost_on_crash());
     assert_eq!(
         recovery.engine.book().resting_orders(),
         reference_state(&commands, 12_000)
@@ -485,4 +487,492 @@ fn process_crash_recovers_the_exact_state() {
         final_state.engine.book().resting_orders(),
         reference_state(&more, more.len())
     );
+}
+
+/// Byte offset of every record in a segment, plus the file length.
+fn record_bounds(segment: &[u8]) -> Vec<usize> {
+    let mut bounds = vec![32];
+    let mut pos = 32;
+    while pos < segment.len() {
+        let len = u32::from_le_bytes(segment[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4 + 8 + len + 8;
+        bounds.push(pos);
+    }
+    assert_eq!(pos, segment.len(), "segment does not end on a record");
+    bounds
+}
+
+#[test]
+fn a_bad_complete_record_with_a_good_one_after_it_is_refused() {
+    let dir = temp_dir("badrecord");
+    let commands = stream(2_000);
+    run_journaled(&config(&dir, 1_000_000), &commands);
+    fs::remove_file(files(&dir, "snap-").last().unwrap()).unwrap();
+    let segment = files(&dir, "seg-").last().unwrap().clone();
+    let full = fs::read(&segment).unwrap();
+    let bounds = record_bounds(&full);
+    // Two adjacent records shorter together than the longest record (a
+    // cancel and a limit order), so the bytes from the bad one to the end of
+    // the file look short enough to be a torn write.
+    let k = (0..bounds.len() - 2)
+        .find(|&k| bounds[k + 2] - bounds[k] < 84)
+        .expect("a short pair of records");
+    let mut bad = full[..bounds[k + 2]].to_vec();
+    bad[bounds[k] + 12] ^= 0x40;
+    fs::write(&segment, &bad).unwrap();
+    let err = journal::recover::<DenseBook>(&dir, Limits::default())
+        .expect_err("a good record after a bad one is not a torn write");
+    assert!(
+        err.to_string().contains("not an interrupted write"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(&segment).unwrap(),
+        bad,
+        "a refused recovery repaired"
+    );
+
+    // The same damage in the final record, with nothing after it, is the
+    // trace of an interrupted write and is cut off.
+    let mut torn = full[..bounds[k + 2]].to_vec();
+    torn[bounds[k + 1] + 12] ^= 0x40;
+    fs::write(&segment, &torn).unwrap();
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("torn final record");
+    assert_eq!(
+        r.report.truncated_bytes,
+        (bounds[k + 2] - bounds[k + 1]) as u64
+    );
+}
+
+#[test]
+fn a_journal_directory_has_one_owner_at_a_time() {
+    let dir = temp_dir("lock");
+    let cfg = config(&dir, 1_000_000);
+    let (_recovery, tap, writer) =
+        journal::open::<DenseBook>(&cfg, Limits::default()).expect("first open");
+    let err = journal::open::<DenseBook>(&cfg, Limits::default()).expect_err("second open");
+    assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
+    let err = journal::recover::<DenseBook>(&dir, Limits::default()).expect_err("recover");
+    assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
+    drop(tap);
+    writer.join().expect("journal writer");
+    // Released once the writer has finished.
+    let (_recovery, tap, writer) =
+        journal::open::<DenseBook>(&cfg, Limits::default()).expect("open after the writer");
+    drop(tap);
+    writer.join().expect("journal writer");
+}
+
+#[test]
+fn retention_never_counts_a_damaged_snapshot() {
+    let dir = temp_dir("retain");
+    let commands = stream(300);
+    let keep_all = JournalConfig {
+        keep_snapshots: 10,
+        ..config(&dir, 1_000_000)
+    };
+    // Three clean runs: snapshots 0, 100, 200, 300 and a segment after each.
+    for part in commands.chunks(100) {
+        run_journaled(&keep_all, part);
+    }
+    let snap = |seq: u64| dir.join(format!("snap-{seq:020}.tfs"));
+    let damage = |path: &Path| {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[60] ^= 1;
+        fs::write(path, bytes).unwrap();
+    };
+    damage(&snap(200));
+    // A restart that keeps two snapshots must keep two good ones (100 and
+    // 300) and the segments the older one needs.
+    run_journaled(&config(&dir, 1_000_000), &[]);
+    damage(&snap(300));
+    let r = journal::recover::<DenseBook>(&dir, Limits::default())
+        .expect("recover from the older good snapshot");
+    assert_eq!(r.report.snapshot_seq, 100);
+    assert_eq!(r.report.last_seq, 300);
+    assert_eq!(
+        r.engine.book().resting_orders(),
+        reference_state(&commands, 300)
+    );
+}
+
+#[test]
+fn every_start_reserves_order_ids_durably() {
+    let dir = temp_dir("ids");
+    let cfg = config(&dir, 1_000_000);
+    let lost = cfg.max_lost_on_crash();
+    // Each run journals nothing, as if it crashed before its first write;
+    // each may still have handed out ids up to `lost` above the last floor.
+    let mut floors = Vec::new();
+    for _ in 0..3 {
+        let (recovery, tap, writer) =
+            journal::open::<DenseBook>(&cfg, Limits::default()).expect("open");
+        floors.push(recovery.report.max_order_id);
+        drop(tap);
+        writer.join().expect("journal writer");
+    }
+    // A fresh directory reserves nothing; after that every start skips past
+    // every id the previous run may have issued.
+    assert_eq!(floors, [0, lost, 2 * lost]);
+
+    // The reservation survives into the journal's own snapshots.
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("recover");
+    assert_eq!(r.report.max_order_id, 2 * lost);
+}
+
+#[test]
+fn recovery_only_removes_its_own_temp_files_and_only_when_it_succeeds() {
+    let dir = temp_dir("tmp");
+    run_journaled(&config(&dir, 1_000_000), &stream(100));
+    let notes = dir.join("snap-notes.tmp");
+    let unfinished = dir.join(format!("snap-{:020}.tfs.tmp", 100));
+    fs::write(&notes, b"not a journal file").unwrap();
+    fs::write(&unfinished, b"half a snapshot").unwrap();
+    let other = Limits {
+        max_qty: engine::Qty(5),
+        ..Limits::default()
+    };
+    journal::recover::<DenseBook>(&dir, other).expect_err("limits mismatch");
+    assert!(
+        notes.exists() && unfinished.exists(),
+        "a refused recovery repaired"
+    );
+    journal::recover::<DenseBook>(&dir, Limits::default()).expect("recover");
+    assert!(notes.exists(), "deleted a file the journal does not own");
+    assert!(!unfinished.exists(), "left an unfinished snapshot");
+}
+
+#[test]
+fn a_failed_final_snapshot_shows_in_the_status() {
+    let dir = temp_dir("finalerr");
+    let (_recovery, mut tap, writer) =
+        journal::open::<DenseBook>(&config(&dir, 1_000_000), Limits::default()).expect("open");
+    let status = writer.status();
+    tap.record(1, &stream(1)[0]);
+    tap.batch_end();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while status.written_seq() < 1 {
+        assert!(Instant::now() < deadline, "writer did not write");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The final snapshot's temp file cannot be created.
+    fs::create_dir(dir.join(format!("snap-{:020}.tfs.tmp", 1))).unwrap();
+    drop(tap);
+    writer.join().expect_err("final snapshot failed");
+    assert!(status.failed());
+    assert!(status.error().is_some());
+}
+
+/// A snapshot file with no orders, as the journal writes one.
+fn empty_snapshot(seq: u64, limits: Limits, max_order_id: u64) -> Vec<u8> {
+    let mut out = b"TFSNPv1\0".to_vec();
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&limits.max_qty.0.to_le_bytes());
+    out.extend_from_slice(&limits.max_price.0.to_le_bytes());
+    out.extend_from_slice(&max_order_id.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    let mut check = engine::codec::Fnv1a::new();
+    check.write(&out);
+    out.extend_from_slice(&check.finish().to_le_bytes());
+    out
+}
+
+fn snap_path(dir: &Path, seq: u64) -> PathBuf {
+    dir.join(format!("snap-{seq:020}.tfs"))
+}
+
+fn flip(path: &Path, at: usize) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes[at] ^= 1;
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn a_corrupted_length_never_cuts_an_intact_record() {
+    let dir = temp_dir("badlen");
+    let commands = stream(3_000);
+    run_journaled(&config(&dir, 1_000_000), &commands);
+    fs::remove_file(files(&dir, "snap-").last().unwrap()).unwrap();
+    let segment = files(&dir, "seg-").last().unwrap().clone();
+    let full = fs::read(&segment).unwrap();
+    let bounds = record_bounds(&full);
+    // Two adjacent cancels (29 bytes each, payload length 9).
+    let k = (0..bounds.len() - 2)
+        .find(|&k| bounds[k + 1] - bounds[k] == 29 && bounds[k + 2] - bounds[k + 1] == 29)
+        .expect("two adjacent cancels");
+    let mut bad = full[..bounds[k + 2]].to_vec();
+    // One bit turns the first length 9 into 41: the frame now seems to run
+    // past the end of the file, but the second record is intact.
+    assert_eq!(bad[bounds[k]], 9);
+    bad[bounds[k]] ^= 0x20;
+    for zeros in [0, 30] {
+        let mut file = bad.clone();
+        file.extend(std::iter::repeat_n(0u8, zeros));
+        fs::write(&segment, &file).unwrap();
+        let err = journal::recover::<DenseBook>(&dir, Limits::default())
+            .expect_err("an intact record follows the damage");
+        assert!(
+            err.to_string().contains("not an interrupted write"),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read(&segment).unwrap(),
+            file,
+            "a refused recovery repaired"
+        );
+    }
+}
+
+#[test]
+fn unusable_older_snapshots_do_not_block_recovery() {
+    let dir = temp_dir("oldsnap");
+    let commands = stream(200);
+    let keep_all = JournalConfig {
+        keep_snapshots: 10,
+        ..config(&dir, 1_000_000)
+    };
+    for part in commands.chunks(100) {
+        run_journaled(&keep_all, part);
+    }
+    // Snapshot 0 written under other limits, and an unreadable "snapshot"
+    // 50; neither is needed, snapshot 200 is good.
+    let other = Limits {
+        max_qty: engine::Qty(5),
+        ..Limits::default()
+    };
+    fs::write(snap_path(&dir, 0), empty_snapshot(0, other, 0)).unwrap();
+    fs::create_dir(snap_path(&dir, 50)).unwrap();
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("recover");
+    assert_eq!((r.report.snapshot_seq, r.report.last_seq), (200, 200));
+    assert_eq!(r.report.unusable_snapshots, 2);
+    assert!(snap_path(&dir, 0).exists() && snap_path(&dir, 50).exists());
+    // Retention never counts them as backups: with two kept, 100 stays.
+    run_journaled(&config(&dir, 1_000_000), &[]);
+    flip(&snap_path(&dir, 200), 60);
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("fallback");
+    assert_eq!((r.report.snapshot_seq, r.report.last_seq), (100, 200));
+}
+
+#[test]
+fn recovery_of_a_journal_it_cannot_write_changes_nothing() {
+    let dir = temp_dir("readonly");
+    run_journaled(&config(&dir, 1_000_000), &stream(500));
+    fs::remove_file(files(&dir, "snap-").last().unwrap()).unwrap();
+    let segment = files(&dir, "seg-").last().unwrap().clone();
+    let mut torn = fs::read(&segment).unwrap();
+    torn.truncate(torn.len() - 5);
+    fs::write(&segment, &torn).unwrap();
+    // A lock file the caller may not write (as in a read-only archive).
+    let lock = dir.join(journal::LOCK_FILE);
+    let mut perms = fs::metadata(&lock).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&lock, perms.clone()).unwrap();
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("read-only recovery");
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(&lock, perms).unwrap();
+    assert!(r.report.last_seq > 0 && r.report.last_seq < 500);
+    assert!(r.report.truncated_bytes > 0);
+    assert_eq!(
+        fs::read(&segment).unwrap(),
+        torn,
+        "a read-only recovery wrote"
+    );
+}
+
+#[test]
+fn order_id_exhaustion_fails_the_start() {
+    let dir = temp_dir("idmax");
+    fs::write(
+        snap_path(&dir, 0),
+        empty_snapshot(0, Limits::default(), u64::MAX - 10),
+    )
+    .unwrap();
+    let err = journal::open::<DenseBook>(&config(&dir, 1_000_000), Limits::default())
+        .expect_err("no ids left to reserve");
+    assert!(err.to_string().contains("order ids"), "{err}");
+}
+
+#[test]
+fn the_reservation_survives_a_damaged_snapshot() {
+    let dir = temp_dir("idsnap");
+    let cfg = config(&dir, 1_000_000);
+    let lost = cfg.max_lost_on_crash();
+    let mut floors = Vec::new();
+    for run in 0..3 {
+        if run == 2 {
+            // The only snapshot, holding the last reservation, is lost.
+            flip(&snap_path(&dir, 0), 30);
+        }
+        let (recovery, tap, writer) =
+            journal::open::<DenseBook>(&cfg, Limits::default()).expect("open");
+        floors.push(recovery.report.max_order_id);
+        drop(tap);
+        writer.join().expect("journal writer");
+    }
+    assert_eq!(floors, [0, lost, 2 * lost]);
+}
+
+#[test]
+fn the_reservation_covers_a_larger_ring_of_the_previous_run() {
+    let dir = temp_dir("idring");
+    let big = JournalConfig {
+        ring_capacity: 1 << 16,
+        ..config(&dir, 1_000_000)
+    };
+    let small = config(&dir, 1_000_000);
+    let mut floors = Vec::new();
+    for cfg in [&big, &big, &small] {
+        let (recovery, tap, writer) =
+            journal::open::<DenseBook>(cfg, Limits::default()).expect("open");
+        floors.push(recovery.report.max_order_id);
+        drop(tap);
+        writer.join().expect("journal writer");
+    }
+    // The second run may have issued ids up to its own (larger) bound.
+    let lost = big.max_lost_on_crash();
+    assert_eq!(floors, [0, lost, 2 * lost]);
+}
+
+#[test]
+fn retention_rechecks_the_snapshot_it_keeps_as_the_backup() {
+    let dir = temp_dir("retainrun");
+    let commands = stream(300);
+    let keep_all = JournalConfig {
+        keep_snapshots: 10,
+        ..config(&dir, 1_000_000)
+    };
+    for part in commands[..200].chunks(100) {
+        run_journaled(&keep_all, part);
+    }
+    // Snapshots 0, 100, 200. A run keeping two damages 200 while running,
+    // then writes 300 at shutdown: it must keep 100 (and what 100 needs).
+    let (recovery, tap, writer) =
+        journal::open::<DenseBook>(&config(&dir, 1_000_000), Limits::default()).expect("open");
+    flip(&snap_path(&dir, 200), 60);
+    let (mut tx, mut rx, thread) =
+        spawn_engine(EngineConfig::default(), recovery.engine, tap).expect("spawn");
+    for &cmd in &commands[200..] {
+        let mut cmd = cmd;
+        while let Err(SendError::Full(back)) = tx.try_send(cmd) {
+            cmd = back;
+            rx.recv_batch(1024, |_| {});
+        }
+    }
+    tx.shutdown();
+    rx.drain_until_stopped(|_| {});
+    thread.join().expect("engine thread");
+    writer.join().expect("journal writer");
+    flip(&snap_path(&dir, 300), 60);
+    let r = journal::recover::<DenseBook>(&dir, Limits::default())
+        .expect("recover from the older good snapshot");
+    assert_eq!((r.report.snapshot_seq, r.report.last_seq), (100, 300));
+    assert_eq!(
+        r.engine.book().resting_orders(),
+        reference_state(&commands, 300)
+    );
+}
+
+#[test]
+fn a_bad_complete_record_with_any_data_after_it_is_refused() {
+    let dir = temp_dir("badshort");
+    let commands = stream(3_000);
+    run_journaled(&config(&dir, 1_000_000), &commands);
+    fs::remove_file(files(&dir, "snap-").last().unwrap()).unwrap();
+    let segment = files(&dir, "seg-").last().unwrap().clone();
+    let full = fs::read(&segment).unwrap();
+    let bounds = record_bounds(&full);
+    let cancel = |k: usize| bounds[k + 1] - bounds[k] == 29;
+
+    // A complete cancel failing its checksum, then the first 20 bytes of the
+    // next record: shorter than one record, but data after a bad frame.
+    // The second cancel, so an earlier one exists for the case below.
+    let k = (0..bounds.len() - 2)
+        .filter(|&k| cancel(k))
+        .nth(1)
+        .expect("two cancels");
+    let mut file = full[..bounds[k + 1] + 20].to_vec();
+    file[bounds[k] + 14] ^= 0x40;
+    fs::write(&segment, &file).unwrap();
+    let err = journal::recover::<DenseBook>(&dir, Limits::default())
+        .expect_err("data after a bad complete record");
+    assert!(
+        err.to_string().contains("not an interrupted write"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(&segment).unwrap(),
+        file,
+        "a refused recovery repaired"
+    );
+
+    // A cancel whose length now runs past the end of the file, over an
+    // intact copy of an earlier record (a lower sequence number): evidence
+    // of data, not a torn write.
+    let j = (0..k).find(|&j| cancel(j)).expect("an earlier cancel");
+    let mut file = full[..bounds[k + 1]].to_vec();
+    file[bounds[k]] ^= 0x20;
+    file.extend_from_slice(&full[bounds[j]..bounds[j + 1]]);
+    fs::write(&segment, &file).unwrap();
+    let err = journal::recover::<DenseBook>(&dir, Limits::default())
+        .expect_err("an intact earlier record after the damage");
+    assert!(
+        err.to_string().contains("not an interrupted write"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(&segment).unwrap(),
+        file,
+        "a refused recovery repaired"
+    );
+}
+
+#[test]
+fn open_never_reserves_an_id_the_allocator_cannot_use() {
+    let dir = temp_dir("idlast");
+    let cfg = config(&dir, 1_000_000);
+    // The reservation would be u64::MAX - 1: the first id, u64::MAX, would
+    // leave no next id for the allocator.
+    let max = u64::MAX - 1 - cfg.max_lost_on_crash();
+    fs::write(
+        snap_path(&dir, 0),
+        empty_snapshot(0, Limits::default(), max),
+    )
+    .unwrap();
+    let err = journal::open::<DenseBook>(&cfg, Limits::default()).expect_err("no usable id left");
+    assert!(err.to_string().contains("order ids"), "{err}");
+}
+
+#[test]
+fn a_damaged_or_unreadable_reservation_file_falls_back_to_the_default_bound() {
+    let dir = temp_dir("idsfile");
+    let cfg = config(&dir, 1_000_000);
+    let lost = cfg.max_lost_on_crash();
+    let default_lost = JournalConfig::new(&*dir).max_lost_on_crash();
+    assert!(default_lost > lost);
+    let ids = dir.join(journal::IDS_FILE);
+    let mut floors = Vec::new();
+    for run in 0..3 {
+        if run == 2 {
+            // Over-long: damaged, whatever its first bytes say.
+            let mut bytes = fs::read(&ids).unwrap();
+            bytes.extend_from_slice(&[7; 100]);
+            fs::write(&ids, bytes).unwrap();
+        }
+        let (recovery, tap, writer) =
+            journal::open::<DenseBook>(&cfg, Limits::default()).expect("open");
+        floors.push(recovery.report.max_order_id);
+        assert_eq!(recovery.report.reservation_file_unusable, run == 2);
+        drop(tap);
+        writer.join().expect("journal writer");
+    }
+    // Without the previous run's bound, assume the default ring.
+    assert_eq!(floors, [0, lost, lost + default_lost]);
+
+    // An unreadable reservation file does not stop recovery.
+    fs::remove_file(&ids).unwrap();
+    fs::create_dir(&ids).unwrap();
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("recover");
+    assert!(r.report.reservation_file_unusable);
+    fs::remove_dir(&ids).unwrap();
 }
