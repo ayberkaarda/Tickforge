@@ -270,7 +270,7 @@ async fn serve_socket_inner(
     _slot: ConnSlot,
     account: AccountLease,
 ) {
-    let config = *state.config;
+    let config = state.config.clone();
     let (session, mut reports) = Session::new(
         state.next_session_id(),
         config.session_queue,

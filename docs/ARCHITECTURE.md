@@ -65,6 +65,17 @@ No async and no allocation on the hot path after warm-up.
 - A pre-sized `HashMap<OrderId, SlabIndex>` for cancel lookup.
 - Prices and quantities are integer ticks and lots (`i64`), never floats.
 
+### journal (M1)
+
+Durability without I/O on the engine thread (ADR 0005). The engine thread hands every command, with its sequence number, to a `CommandTap` just before applying it; the journal's tap pushes it onto an SPSC ring to a writer thread. The writer appends checksummed records to the open segment, writes after every drained batch, fsyncs at most every 5 ms (group commit), and replays the commands into a shadow book of its own. Every 250 000 commands it writes a snapshot of that book's resting orders (atomically, by rename) and starts a new segment; two snapshots are kept.
+
+Recovery loads the newest valid snapshot and replays the journal after it through the normal engine, so a restarted engine has exactly the book and sequence number it had. A torn record at the end of the newest segment (a crash mid-write) is cut off; any other damage, a sequence gap or a change of book limits is an error. The gateway enables the journal with `TICKFORGE_JOURNAL_DIR`; after recovery it cancels the recovered orders (their sessions did not survive) and continues engine sequence numbers and order ids above the journaled ones.
+
+```text
+engine thread --tap--[SPSC ring]--> journal writer --> seg-<first seq>.tfj  (len, seq, command, check)
+                                         '--> shadow book --> snap-<seq>.tfs (resting orders, priority order)
+```
+
 ### ring
 
 An SPSC ring buffer with power-of-two capacity, cache-padded head and tail, and Acquire/Release ordering. An existing crate (`rtrb` or `crossbeam`) may be used instead, with an ADR recording the choice.

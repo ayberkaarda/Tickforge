@@ -52,7 +52,10 @@ Status of each item is marked: **built** or **planned**.
 - **Bots:** market makers that quote around a random-walk fair value and skew by inventory, Poisson takers, and an occasional "whale" that sweeps the book: built (P4).
 - **Web terminal:** depth chart, order ladder, trade tape, throughput counter, latency panel and an own-orders panel, plus an Engine page with the order path and the benchmark results: built (P4, P5).
 - **Performance pass and observability:** dense tick-array book next to the `BTreeMap` baseline, criterion benches and a load harness, OpenTelemetry metrics and traces to Prometheus, Tempo and a provisioned Grafana dashboard: built (P5).
-- **Next optional modules:** property-based tests against a reference engine (M6), self-trade prevention and pre-trade risk (M3), an event-sourced journal with snapshots (M1) and a latency lab page (M4): planned.
+- **Property-based tests** that drive random order streams through both books and a naive reference engine: built (M6).
+- **Self-trade prevention and pre-trade risk** (STP modes, order size, notional, price bands, position limits, per-account): built (M3).
+- **Event-sourced journal with snapshots:** every command journaled off the engine thread with group-commit fsync, periodic book snapshots, and recovery to the exact same book after a crash (tested by killing a process mid-stream): built (M1).
+- **Next optional module:** a latency lab page (M4): planned.
 - **Further ideas:** advanced order types, more bot strategies, historical replay and multi-symbol sharding: not scheduled.
 
 ## Architecture
@@ -180,10 +183,10 @@ Pull requests and pushes to `main` run these gates in CI, and a pull request is 
 | P3 | Gateway and market data, snapshot and delta feed, gap recovery | Built |
 | P4 | Bots and web terminal | Built |
 | P5 | Performance pass (dense book), benchmarks, Engine page, observability profile | Built |
-| M6 | Property-based tests against a reference engine | Planned, next |
-| M3 | Self-trade prevention and pre-trade risk | Planned |
-| M1 | Event-sourced journal and snapshots | Planned |
-| M4 | Latency lab page | Planned |
+| M6 | Property-based tests against a reference engine | Built |
+| M3 | Self-trade prevention and pre-trade risk | Built |
+| M1 | Event-sourced journal and snapshots | Built |
+| M4 | Latency lab page | Planned, next |
 
 The current state is tracked in [docs/STATUS.md](docs/STATUS.md).
 
@@ -194,6 +197,8 @@ Architecture decision records live in [docs/adr/](docs/adr/); the template is [d
 - [ADR 0001: Order book data structures](docs/adr/0001-order-book-data-structures.md)
 - [ADR 0002: SPSC ring buffer between gateway and engine](docs/adr/0002-spsc-ring-buffer.md)
 - [ADR 0003: Optimised order book](docs/adr/0003-optimised-book.md)
+- [ADR 0004: Self-trade prevention in the matching engine](docs/adr/0004-self-trade-prevention.md)
+- [ADR 0005: Input journal and book snapshots](docs/adr/0005-input-journal-and-snapshots.md)
 
 Planned topic: conflation.
 

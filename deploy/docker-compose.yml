@@ -18,6 +18,13 @@ services:
       TICKFORGE_TRACE_RATIO: ${TICKFORGE_TRACE_RATIO:-0.01}
       TICKFORGE_BRIDGE_BUSY_POLL_MS: ${TICKFORGE_BRIDGE_BUSY_POLL_MS:-0}
       TICKFORGE_ENGINE_IDLE: ${TICKFORGE_ENGINE_IDLE:-park}
+      # Input journal + snapshots (M1): the book survives a restart or crash
+      # of the container. Set TICKFORGE_JOURNAL_DIR to an empty value to run
+      # in memory only; `docker compose down -v` deletes the journal.
+      TICKFORGE_JOURNAL_DIR: ${TICKFORGE_JOURNAL_DIR-/var/lib/tickforge/journal}
+      TICKFORGE_JOURNAL_FSYNC_MS: ${TICKFORGE_JOURNAL_FSYNC_MS:-5}
+    volumes:
+      - journal:/var/lib/tickforge/journal
     ports:
       - "${TICKFORGE_PUBLISH_IP:-127.0.0.1}:${TICKFORGE_GATEWAY_PORT:-8080}:8080"
     healthcheck:
@@ -186,5 +193,6 @@ services:
       retries: 20
 
 volumes:
+  journal:
   healthtools:
   tempo-data:

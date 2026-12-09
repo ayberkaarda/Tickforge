@@ -20,7 +20,7 @@
 
 use engine::{
     AccountId, Book, CancelReason, Command, Depth, Event, InvariantViolation, LevelView, Limits,
-    OrderId, OrderKind, OrderView, Price, Qty, RejectReason, Side, StpMode,
+    OrderId, OrderKind, OrderView, Price, Qty, RejectReason, RestingOrder, Side, StpMode,
 };
 
 /// One resting order of the reference book.
@@ -603,6 +603,25 @@ impl Book for ReferenceBook {
     }
     fn order_count(&self) -> usize {
         self.orders.len()
+    }
+    fn resting_orders(&self) -> Vec<RestingOrder> {
+        // Bids best (highest) first, then asks best (lowest) first; arrival
+        // order within a price.
+        let mut all = self.orders.clone();
+        all.sort_by_key(|o| match o.side {
+            Side::Buy => (0, -o.price.0, o.seq),
+            Side::Sell => (1, o.price.0, o.seq),
+        });
+        all.iter()
+            .map(|o| RestingOrder {
+                id: o.id,
+                side: o.side,
+                price: o.price,
+                qty: o.qty,
+                account: o.account,
+                stp: o.stp,
+            })
+            .collect()
     }
     fn check_invariants(&self) -> Result<(), InvariantViolation> {
         ReferenceBook::check_invariants(self).map_err(InvariantViolation)

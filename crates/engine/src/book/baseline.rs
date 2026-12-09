@@ -7,12 +7,12 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use super::{reject, Depth, InvariantViolation, LevelView, Limits, OrderView};
+use super::{reject, Depth, InvariantViolation, LevelView, Limits, OrderView, RestingOrder};
 use crate::messages::{CancelReason, Command, Event, RejectReason};
 use crate::types::{AccountId, OrderId, OrderKind, Price, Qty, Side, StpMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RestingOrder {
+struct QueuedOrder {
     id: OrderId,
     qty: Qty,
     account: AccountId,
@@ -23,12 +23,12 @@ struct RestingOrder {
 /// FIFO queue of resting orders at one price, with its cached total.
 #[derive(Debug, Default)]
 struct Level {
-    orders: VecDeque<RestingOrder>,
+    orders: VecDeque<QueuedOrder>,
     total: Qty,
 }
 
 impl Level {
-    fn push_back(&mut self, order: RestingOrder) {
+    fn push_back(&mut self, order: QueuedOrder) {
         self.total = self
             .total
             .checked_add(order.qty)
@@ -40,7 +40,7 @@ impl Level {
         self.orders.iter().position(|o| o.id == id)
     }
 
-    fn remove_at(&mut self, pos: usize) -> RestingOrder {
+    fn remove_at(&mut self, pos: usize) -> QueuedOrder {
         let order = self
             .orders
             .remove(pos)
@@ -196,6 +196,31 @@ impl BaselineBook {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Every resting order in priority order: bids best price first, then
+    /// asks best price first, each level front to back (see
+    /// [`Book::resting_orders`](super::Book::resting_orders)).
+    #[must_use]
+    pub fn resting_orders(&self) -> Vec<RestingOrder> {
+        let mut out = Vec::with_capacity(self.index.len());
+        let mut push = |side: Side, price: Price, level: &Level| {
+            out.extend(level.orders.iter().map(|o| RestingOrder {
+                id: o.id,
+                side,
+                price,
+                qty: o.qty,
+                account: o.account,
+                stp: o.stp,
+            }));
+        };
+        for (&price, level) in self.bids.iter().rev() {
+            push(Side::Buy, price, level);
+        }
+        for (&price, level) in &self.asks {
+            push(Side::Sell, price, level);
+        }
+        out
     }
 
     /// Number of live resting orders.
@@ -375,7 +400,7 @@ impl BaselineBook {
                 level.total -= current - new_qty;
             } else {
                 let order = level.remove_at(pos);
-                level.push_back(RestingOrder {
+                level.push_back(QueuedOrder {
                     qty: new_qty,
                     ..order
                 });
@@ -559,7 +584,7 @@ impl BaselineBook {
             stp,
         } = taker;
         let level = self.side_mut(side).entry(price).or_default();
-        level.push_back(RestingOrder {
+        level.push_back(QueuedOrder {
             id,
             qty,
             account,
@@ -580,7 +605,7 @@ impl BaselineBook {
         &mut self,
         id: OrderId,
         out: &mut Vec<Event>,
-    ) -> Option<(Location, RestingOrder)> {
+    ) -> Option<(Location, QueuedOrder)> {
         let loc = self.index.remove(&id)?;
         let levels = self.side_mut(loc.side);
         let level = levels
@@ -668,7 +693,7 @@ mod tests {
     fn invariant_checker_detects_crossed_book() {
         let mut book = book_with_bid();
         let mut level = Level::default();
-        level.push_back(RestingOrder {
+        level.push_back(QueuedOrder {
             id: OrderId(2),
             qty: Qty(1),
             account: AccountId(0),

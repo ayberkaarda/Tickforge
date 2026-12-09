@@ -29,7 +29,7 @@ use std::fmt;
 
 use rustc_hash::FxHashMap;
 
-use super::{reject, Depth, InvariantViolation, LevelView, Limits, OrderView};
+use super::{reject, Depth, InvariantViolation, LevelView, Limits, OrderView, RestingOrder};
 use crate::messages::{CancelReason, Command, Event, RejectReason};
 use crate::types::{AccountId, OrderId, OrderKind, Price, Qty, Side, StpMode};
 
@@ -668,6 +668,33 @@ impl DenseBook {
                 qty: node.qty,
             });
             i = node.next;
+        }
+        out
+    }
+
+    /// Every resting order in priority order: bids best price first, then
+    /// asks best price first, each level front to back (see
+    /// [`Book::resting_orders`](super::Book::resting_orders)).
+    #[must_use]
+    pub fn resting_orders(&self) -> Vec<RestingOrder> {
+        let mut out = Vec::with_capacity(self.index.len());
+        for ladder in [&self.bids, &self.asks] {
+            ladder.visit_best_first(self.base, |price, level| {
+                let mut i = level.head;
+                while i != NIL {
+                    let node = self.slab.get(i);
+                    out.push(RestingOrder {
+                        id: node.id,
+                        side: node.side,
+                        price,
+                        qty: node.qty,
+                        account: node.account,
+                        stp: node.stp,
+                    });
+                    i = node.next;
+                }
+                true
+            });
         }
         out
     }

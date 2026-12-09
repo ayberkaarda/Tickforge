@@ -33,9 +33,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use engine::journal::{self, JournalStatus, JournalWriter};
 use engine::{
-    AccountId, CancelReason, Command, CommandSender, EngineThread, Event, EventReceiver, OrderId,
-    OrderKind, RejectReason, SendError, SeqEvent, Side,
+    AccountId, CancelReason, Command, CommandSender, CommandTap, EngineThread, Event,
+    EventReceiver, OrderBook, OrderId, OrderKind, RejectReason, SendError, SeqEvent, Side,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -227,7 +228,8 @@ pub(crate) fn start(
     md: Arc<MarketData>,
     stats: Arc<Stats>,
 ) -> io::Result<(mpsc::Sender<BridgeMsg>, JoinHandle<()>)> {
-    let (sender, events, engine) = engine::spawn(config.engine)?;
+    let started = start_engine(config)?;
+    let (sender, events, engine) = (started.sender, started.events, started.engine);
     let (tx, inbox) = mpsc::channel(config.command_queue.max(1));
     let bridge = Bridge {
         sender: Some(sender),
@@ -239,8 +241,11 @@ pub(crate) fn start(
         max_open_orders: config.max_open_orders,
         risk: Risk::new(config.risk),
         busy_poll: config.bridge_busy_poll,
-        next_order_id: 1,
-        next_engine_seq: 1,
+        next_order_id: started.max_order_id + 1,
+        next_engine_seq: started.last_seq + 1,
+        journal_status: started.journal.as_ref().map(JournalWriter::status),
+        journal: started.journal,
+        journal_failure_logged: false,
         orders: HashMap::new(),
         by_owner: HashMap::new(),
         in_flight: VecDeque::new(),
@@ -257,6 +262,77 @@ pub(crate) fn start(
 
 const BATCH: usize = 1024;
 
+/// A running engine and where its sequence and order ids continue.
+struct StartedEngine {
+    sender: CommandSender,
+    events: EventReceiver,
+    engine: EngineThread,
+    journal: Option<JournalWriter>,
+    last_seq: u64,
+    max_order_id: u64,
+}
+
+/// Starts the engine: in memory, or recovered from `config.journal` and
+/// journaling every command from then on.
+///
+/// Sessions, accounts and order ownership live in the gateway and do not
+/// survive a restart, so recovered resting orders have no owner to report
+/// to. They are cancelled before the engine starts, as a disconnect would
+/// cancel them (cancel-on-disconnect); the cancels go through the journal like
+/// any other command, so the journal stays a complete history.
+fn start_engine(config: &GatewayConfig) -> io::Result<StartedEngine> {
+    let Some(journal_config) = &config.journal else {
+        let (sender, events, engine) = engine::spawn(config.engine)?;
+        return Ok(StartedEngine {
+            sender,
+            events,
+            engine,
+            journal: None,
+            last_seq: 0,
+            max_order_id: 0,
+        });
+    };
+    let (recovery, mut tap, writer) =
+        journal::open::<OrderBook>(journal_config, config.engine.limits)?;
+    let report = recovery.report;
+    let mut engine = recovery.engine;
+    let orphans = engine.book().resting_orders();
+    for order in &orphans {
+        let cancel = Command::Cancel { id: order.id };
+        tap.record(engine.last_seq() + 1, &cancel);
+        engine.handle(cancel, |_| {});
+    }
+    tap.batch_end();
+    tracing::info!(
+        dir = %journal_config.dir.display(),
+        snapshot_seq = report.snapshot_seq,
+        replayed = report.replayed,
+        last_seq = report.last_seq,
+        truncated_bytes = report.truncated_bytes,
+        bad_snapshots = report.bad_snapshots,
+        cancelled_orphans = orphans.len(),
+        "engine recovered from the journal"
+    );
+    let last_seq = engine.last_seq();
+    // A crash may have lost the last few acknowledged commands (ADR 0005),
+    // so the journal's highest id may be below ids clients have seen. Skip
+    // past every id that could have been issued.
+    let max_order_id = if report.last_seq == 0 {
+        0
+    } else {
+        report.max_order_id + journal_config.max_lost_on_crash()
+    };
+    let (sender, events, engine) = engine::spawn_engine(config.engine, engine, tap)?;
+    Ok(StartedEngine {
+        sender,
+        events,
+        engine,
+        journal: Some(writer),
+        last_seq,
+        max_order_id,
+    })
+}
+
 struct Bridge {
     sender: Option<CommandSender>,
     events: EventReceiver,
@@ -270,6 +346,11 @@ struct Bridge {
     busy_poll: Duration,
     next_order_id: u64,
     next_engine_seq: u64,
+    /// The journal writer, when the engine is journaled; joined after the
+    /// engine on shutdown.
+    journal: Option<JournalWriter>,
+    journal_status: Option<Arc<JournalStatus>>,
+    journal_failure_logged: bool,
     orders: HashMap<u64, OrderInfo>,
     /// Live order ids per owner id.
     by_owner: HashMap<u64, HashSet<u64>>,
@@ -453,6 +534,19 @@ impl Bridge {
                 Err(_) => tracing::error!("engine thread panicked"),
             }
         }
+        // The writer finishes once the engine thread (which owned the tap) is
+        // gone: everything written, synced and snapshotted.
+        if let Some(journal) = self.journal.take() {
+            let status = journal.status();
+            match journal.join() {
+                Ok(()) => tracing::info!(
+                    durable_seq = status.durable_seq(),
+                    snapshot_seq = status.snapshot_seq(),
+                    "journal closed"
+                ),
+                Err(err) => tracing::error!(error = %err, "journal writer failed"),
+            }
+        }
     }
 
     fn local_reject(request: &Request, reason: Reason) -> ExecReport {
@@ -464,6 +558,25 @@ impl Bridge {
                 ExecReport::rejected(Some(order_id), 0, reason)
             }
         }
+    }
+
+    /// True once the journal writer has failed; logs the error once.
+    fn journal_failed(&mut self) -> bool {
+        let Some(status) = &self.journal_status else {
+            return false;
+        };
+        if !status.failed() {
+            return false;
+        }
+        if !self.journal_failure_logged {
+            self.journal_failure_logged = true;
+            tracing::error!(
+                error = status.error().unwrap_or_default(),
+                durable_seq = status.durable_seq(),
+                "journal writer failed; rejecting new orders and amends until restart"
+            );
+        }
+        true
     }
 
     fn handle(&mut self, msg: BridgeMsg) {
@@ -525,6 +638,14 @@ impl Bridge {
             reply,
             span,
         } = sub;
+        // Fail closed: once the journal cannot record commands, new orders
+        // and amends would be acknowledged and then forgotten by the next
+        // restart. Cancels still go through (they only reduce risk).
+        if !matches!(request, Request::Cancel { .. }) && self.journal_failed() {
+            let report = Self::local_reject(&request, Reason::ShuttingDown);
+            reply_now(&self.stats, &owner, reply, report);
+            return;
+        }
         let mut flight = InFlight::new(owner, t0, reply, span);
         let cmd = match request {
             Request::New {

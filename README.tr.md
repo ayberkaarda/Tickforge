@@ -52,7 +52,10 @@ Her maddenin durumu belirtilmiştir: **yapıldı** ya da **planlandı**.
 - **Botlar:** rastgele yürüyüş şeklindeki adil değer çevresinde fiyat veren ve envantere göre kayan piyasa yapıcılar, Poisson alıcılar ve defteri ara sıra süpüren bir "balina": yapıldı (P4).
 - **Web terminali:** derinlik grafiği, emir merdiveni, işlem şeridi, verim sayacı, gecikme paneli ve kendi emirlerim paneli; ayrıca emir yolunu ve kıyaslama sonuçlarını gösteren bir Engine sayfası: yapıldı (P4, P5).
 - **Performans turu ve gözlemlenebilirlik:** `BTreeMap` temel sürümün yanında yoğun tick dizili defter, criterion kıyaslamaları ve bir yük aracı, Prometheus, Tempo ve hazır kurulu bir Grafana panosuna giden OpenTelemetry metrik ve izleri: yapıldı (P5).
-- **Sıradaki isteğe bağlı modüller:** referans motora karşı özellik tabanlı testler (M6), kendi kendine işlem engelleme ve işlem öncesi risk (M3), anlık görüntülü olay kaynaklı günlük (M1) ve gecikme laboratuvarı sayfası (M4): planlandı.
+- **Özellik tabanlı testler:** rastgele emir akışlarını iki defterden ve basit bir referans motordan geçirir: yapıldı (M6).
+- **Kendi kendine işlem engelleme ve işlem öncesi risk** (STP modları, emir büyüklüğü, nominal tutar, fiyat bantları, pozisyon limitleri, hesap başına): yapıldı (M3).
+- **Anlık görüntülü olay kaynaklı günlük:** her komut motor iş parçacığının dışında, toplu fsync ile günlüğe yazılır; defterin düzenli anlık görüntüleri alınır ve bir çökmeden sonra defter birebir aynı duruma kurtarılır (akışın ortasında süreç öldürülerek test edilir): yapıldı (M1).
+- **Sıradaki isteğe bağlı modül:** gecikme laboratuvarı sayfası (M4): planlandı.
 - **Diğer fikirler:** gelişmiş emir türleri, daha fazla bot stratejisi, geçmiş veri tekrarı ve çoklu sembol parçalama: takvime alınmadı.
 
 ## Mimari
@@ -180,10 +183,10 @@ Pull request'ler ve `main` push'ları bu kapıları CI'da çalıştırır; bir p
 | P3 | Ağ geçidi ve piyasa verisi, anlık görüntü ve delta akışı, boşluk kurtarma | Yapıldı |
 | P4 | Botlar ve web terminali | Yapıldı |
 | P5 | Performans turu (yoğun defter), kıyaslamalar, Engine sayfası, gözlemlenebilirlik profili | Yapıldı |
-| M6 | Referans motora karşı özellik tabanlı testler | Planlandı, sıradaki |
-| M3 | Kendi kendine işlem engelleme ve işlem öncesi risk | Planlandı |
-| M1 | Olay kaynaklı günlük ve anlık görüntüler | Planlandı |
-| M4 | Gecikme laboratuvarı sayfası | Planlandı |
+| M6 | Referans motora karşı özellik tabanlı testler | Yapıldı |
+| M3 | Kendi kendine işlem engelleme ve işlem öncesi risk | Yapıldı |
+| M1 | Olay kaynaklı günlük ve anlık görüntüler | Yapıldı |
+| M4 | Gecikme laboratuvarı sayfası | Planlandı, sıradaki |
 
 Güncel durum [docs/STATUS.md](docs/STATUS.md) dosyasında izlenir.
 
@@ -194,6 +197,8 @@ Mimari karar kayıtları [docs/adr/](docs/adr/) altında tutulur; şablon [docs/
 - [ADR 0001: Emir defteri veri yapıları](docs/adr/0001-order-book-data-structures.md)
 - [ADR 0002: Geçit ile motor arasındaki SPSC halka tamponu](docs/adr/0002-spsc-ring-buffer.md)
 - [ADR 0003: Optimize edilmiş emir defteri](docs/adr/0003-optimised-book.md)
+- [ADR 0004: Eşleştirme motorunda kendi kendine işlem engelleme](docs/adr/0004-self-trade-prevention.md)
+- [ADR 0005: Girdi günlüğü ve defter anlık görüntüleri](docs/adr/0005-input-journal-and-snapshots.md)
 
 Planlanan konu: birleştirme.
 

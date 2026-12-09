@@ -12,10 +12,12 @@
 //!
 //! [`runtime`] runs the book on a dedicated thread behind SPSC rings with a
 //! sequencer; [`replay`] and [`codec`] provide seeded command streams, a stable
-//! binary log format and output hashing for determinism checks.
+//! binary log format and output hashing for determinism checks; [`journal`]
+//! makes the engine durable with an input journal, snapshots and recovery.
 
 pub mod book;
 pub mod codec;
+pub mod journal;
 pub mod messages;
 pub mod replay;
 pub mod runtime;
@@ -23,11 +25,11 @@ pub mod types;
 
 pub use book::{
     BaselineBook, Book, DenseBook, DenseConfig, Depth, InvariantViolation, LevelView, Limits,
-    OrderBook, OrderView,
+    OrderBook, OrderView, RestingOrder,
 };
 pub use messages::{CancelReason, Command, Event, RejectReason};
 pub use runtime::{
-    spawn, spawn_with, CommandSender, Engine, EngineConfig, EngineExit, EngineThread,
-    EventReceiver, IdleStrategy, SendError, SeqEvent, Sequencer,
+    spawn, spawn_engine, spawn_with, CommandSender, CommandTap, Engine, EngineConfig, EngineExit,
+    EngineThread, EventReceiver, IdleStrategy, NoTap, SendError, SeqEvent, Sequencer,
 };
 pub use types::{AccountId, OrderId, OrderKind, Price, Qty, Side, StpMode};

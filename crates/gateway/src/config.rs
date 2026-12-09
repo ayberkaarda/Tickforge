@@ -2,13 +2,14 @@
 
 use std::time::Duration;
 
+use engine::journal::JournalConfig;
 use engine::{EngineConfig, OrderKind, Price, Qty};
 
 use crate::protocol::{AmendReq, NewOrderReq, OrderType, Reason, StpMode};
 use crate::risk::RiskConfig;
 
 /// Every tunable limit of the gateway. [`Default`] is the production setting.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GatewayConfig {
     /// Engine rings, batch size and book limits.
     pub engine: EngineConfig,
@@ -101,6 +102,10 @@ pub struct GatewayConfig {
     pub risk: RiskConfig,
     /// Self-trade prevention mode of orders that do not choose one.
     pub default_stp: StpMode,
+    /// Input journal and snapshots (M1). `None` (the default) keeps the
+    /// engine in memory only; with a journal the gateway recovers the book
+    /// on start (see `docs/ARCHITECTURE.md`, "Durability").
+    pub journal: Option<JournalConfig>,
 }
 
 impl Default for GatewayConfig {
@@ -144,6 +149,7 @@ impl Default for GatewayConfig {
             latency_log_period: Duration::from_secs(10),
             risk: RiskConfig::default(),
             default_stp: StpMode::CancelNewest,
+            journal: None,
         }
     }
 }

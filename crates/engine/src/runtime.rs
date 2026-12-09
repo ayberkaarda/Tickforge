@@ -93,6 +93,17 @@ impl<B: Book> Engine<B> {
         }
     }
 
+    /// An engine over a recovered book whose last applied command had
+    /// sequence number `last_seq`; the next command gets `last_seq + 1`.
+    #[must_use]
+    pub fn resume(book: B, last_seq: u64) -> Self {
+        Self {
+            book,
+            sequencer: Sequencer::resume_after(last_seq),
+            scratch: Vec::with_capacity(Self::SCRATCH_CAPACITY),
+        }
+    }
+
     /// Sequences `cmd`, applies it to the book and passes every resulting event,
     /// tagged with the new sequence number, to `emit`. Returns that number.
     pub fn handle<F: FnMut(SeqEvent)>(&mut self, cmd: Command, mut emit: F) -> u64 {
@@ -256,6 +267,30 @@ impl Default for EngineConfig {
     }
 }
 
+/// Sees every command the engine thread takes, with its sequence number,
+/// just before the command is applied: the hook for an input journal.
+///
+/// `record` runs on the engine thread, in sequence order, once per command;
+/// it must be cheap (a ring push), since it adds to every command's latency.
+/// `batch_end` runs after each batch taken off the inbound ring, e.g. to wake
+/// a journal writer once per batch rather than per command.
+pub trait CommandTap: Send + 'static {
+    /// Command `seq` is about to be applied.
+    fn record(&mut self, seq: u64, cmd: &Command);
+
+    /// The engine finished a batch of at least one command.
+    fn batch_end(&mut self) {}
+}
+
+/// The tap that does nothing: the default engine has no journal.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoTap;
+
+impl CommandTap for NoTap {
+    #[inline(always)]
+    fn record(&mut self, _seq: u64, _cmd: &Command) {}
+}
+
 /// What travels on the inbound ring.
 #[derive(Debug, Clone, Copy)]
 enum Inbound {
@@ -282,9 +317,22 @@ pub fn spawn(config: EngineConfig) -> io::Result<(CommandSender, EventReceiver, 
 pub fn spawn_with<B: Book + Send + 'static>(
     config: EngineConfig,
 ) -> io::Result<(CommandSender, EventReceiver, EngineThread<B>)> {
+    spawn_engine(config, Engine::new(B::with_limits(config.limits)), NoTap)
+}
+
+/// Starts an existing engine (e.g. one recovered from a journal, see
+/// [`Engine::resume`]) on the engine thread, passing every command to `tap`
+/// before it is applied. `config.limits` is ignored: the book keeps its own.
+///
+/// # Errors
+/// If the OS refuses to create the thread.
+pub fn spawn_engine<B: Book + Send + 'static, T: CommandTap>(
+    config: EngineConfig,
+    engine: Engine<B>,
+    tap: T,
+) -> io::Result<(CommandSender, EventReceiver, EngineThread<B>)> {
     let (cmd_tx, cmd_rx) = channel::<Inbound>(config.inbound_capacity);
     let (evt_tx, evt_rx) = channel::<SeqEvent>(config.outbound_capacity);
-    let engine = Engine::new(B::with_limits(config.limits));
     let batch = config.batch.max(1);
     let pin_core = config.pin_core;
     let idle = config.idle;
@@ -302,6 +350,7 @@ pub fn spawn_with<B: Book + Send + 'static>(
             let mut parks = 0;
             let engine = run_loop(
                 engine,
+                tap,
                 cmd_rx,
                 evt_tx,
                 LoopSettings { batch, idle },
@@ -343,8 +392,9 @@ struct LoopSettings {
 
 /// The engine thread body. Exits on [`Inbound::Shutdown`] or when the sender is
 /// dropped and the inbound ring has been drained.
-fn run_loop<B: Book>(
+fn run_loop<B: Book, T: CommandTap>(
     mut engine: Engine<B>,
+    mut tap: T,
     mut inbound: Consumer<Inbound>,
     mut outbound: Producer<SeqEvent>,
     settings: LoopSettings,
@@ -361,11 +411,13 @@ fn run_loop<B: Book>(
     while running {
         let popped = inbound.pop_batch(batch, |msg| match msg {
             Inbound::Command(cmd) => {
+                tap.record(engine.last_seq() + 1, &cmd);
                 engine.handle(cmd, |event| publish(&mut outbound, event));
             }
             Inbound::Shutdown => running = false,
         });
         if popped > 0 {
+            tap.batch_end();
             idle.reset();
             empty_polls = 0;
         } else if inbound.is_abandoned() {

@@ -21,7 +21,9 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --no-create-home tickforge
+    && useradd --system --uid 10001 --no-create-home tickforge \
+    && mkdir -p /var/lib/tickforge/journal \
+    && chown -R tickforge /var/lib/tickforge
 USER tickforge
 
 FROM runtime AS gateway
