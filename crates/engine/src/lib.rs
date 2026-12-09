@@ -23,7 +23,7 @@ pub mod types;
 
 pub use book::{
     BaselineBook, Book, DenseBook, DenseConfig, Depth, InvariantViolation, LevelView, Limits,
-    OrderBook, OrderView,
+    OrderBook, OrderView, RestingOrder,
 };
 pub use messages::{CancelReason, Command, Event, RejectReason};
 pub use runtime::{

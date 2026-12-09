@@ -23,7 +23,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::messages::{Command, Event, RejectReason};
-use crate::types::{OrderId, Price, Qty, Side};
+use crate::types::{AccountId, OrderId, OrderKind, Price, Qty, Side, StpMode};
 
 pub use baseline::BaselineBook;
 pub use dense::{DenseBook, DenseConfig};
@@ -53,6 +53,21 @@ pub struct OrderView {
     pub side: Side,
     pub price: Price,
     pub qty: Qty,
+}
+
+/// A resting order with everything needed to rebuild it: what a book
+/// snapshot holds per order (see [`Book::resting_orders`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RestingOrder {
+    pub id: OrderId,
+    pub side: Side,
+    pub price: Price,
+    /// Open (remaining) quantity.
+    pub qty: Qty,
+    pub account: AccountId,
+    /// The order's own self-trade mode; it applies if the order is amended
+    /// into a crossing price.
+    pub stp: StpMode,
 }
 
 /// Description of a broken book invariant.
@@ -141,6 +156,65 @@ pub trait Book: fmt::Debug {
     /// Number of live resting orders.
     fn order_count(&self) -> usize;
 
+    /// Every resting order in priority order: bids best price first, then asks
+    /// best price first, each level front to back (time priority).
+    ///
+    /// This is the complete matching state of a book: two books with equal
+    /// limits and equal `resting_orders()` produce the same events for every
+    /// later command, whatever their implementation or internal layout.
+    fn resting_orders(&self) -> Vec<RestingOrder>;
+
+    /// A book holding exactly `orders`, which must be in the order
+    /// [`Book::resting_orders`] returns them (as from a snapshot of any book
+    /// implementation).
+    ///
+    /// The orders are entered as limit orders in that order: the book they
+    /// came from was not crossed, so none of them matches, and entering each
+    /// level front to back recreates its time priority.
+    ///
+    /// # Errors
+    /// If an order is refused or would match (the input was not a valid,
+    /// uncrossed book), or the rebuilt book does not list the same orders.
+    fn from_resting(limits: Limits, orders: &[RestingOrder]) -> Result<Self, InvariantViolation>
+    where
+        Self: Sized,
+    {
+        let mut book = Self::with_limits(limits);
+        let mut out = Vec::with_capacity(4);
+        for o in orders {
+            out.clear();
+            book.process(
+                Command::NewOrder {
+                    id: o.id,
+                    side: o.side,
+                    kind: OrderKind::Limit { price: o.price },
+                    qty: o.qty,
+                    account: o.account,
+                    stp: o.stp,
+                },
+                &mut out,
+            );
+            if let Some(bad) = out.iter().find(|e| {
+                matches!(
+                    e,
+                    Event::Trade { .. } | Event::Rejected { .. } | Event::Cancelled { .. }
+                )
+            }) {
+                return Err(InvariantViolation(format!(
+                    "restoring order {} produced {bad:?}",
+                    o.id.0
+                )));
+            }
+        }
+        if book.resting_orders() != orders {
+            return Err(InvariantViolation(
+                "restored book does not list the snapshot orders in the same order".into(),
+            ));
+        }
+        book.check_invariants()?;
+        Ok(book)
+    }
+
     /// True when no order rests on either side.
     fn is_empty(&self) -> bool {
         self.order_count() == 0
@@ -192,6 +266,9 @@ macro_rules! forward_book_impl {
             }
             fn order_count(&self) -> usize {
                 <$ty>::order_count(self)
+            }
+            fn resting_orders(&self) -> Vec<$crate::book::RestingOrder> {
+                <$ty>::resting_orders(self)
             }
             fn is_empty(&self) -> bool {
                 <$ty>::is_empty(self)
