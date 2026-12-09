@@ -501,6 +501,32 @@ does every socket flush its remaining reports and get a close frame
 `1001 going away`; the HTTP server then finishes in-flight requests and exits.
 Cancel-on-disconnect does not run during shutdown (the engine is gone).
 
+### Restart with a journal
+
+With `TICKFORGE_JOURNAL_DIR` set (the Compose stack sets it), every command
+the engine applies is journaled, and a restarted gateway, after a clean stop
+or a crash, recovers the engine from the journal before it accepts
+connections (ADR 0005). What a client sees:
+
+- Sessions, REST tokens and accounts do not survive a restart: reconnect,
+  create a new session and, for a named account, a new account key.
+- Orders that were resting are cancelled at start-up, as cancel-on-disconnect
+  would have cancelled them; no report is sent for them (their sessions are
+  gone). The book starts empty.
+- `engine_seq` continues above the last journaled command, and new
+  `order_id`s are above every id issued before, so ids are never reused
+  across restarts. The market-data feed `seq` starts again at 0: take a fresh
+  snapshot after reconnecting, as after any gap.
+- Durability is asynchronous: execution reports are sent before the command
+  is fsynced. A process crash loses no journaled command; power loss can lose
+  the last few milliseconds (`TICKFORGE_JOURNAL_FSYNC_MS`, default 5).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TICKFORGE_JOURNAL_DIR` | unset (no journal) | Directory of segments and snapshots |
+| `TICKFORGE_JOURNAL_FSYNC_MS` | `5` | Longest time journaled commands stay unsynced |
+| `TICKFORGE_JOURNAL_SNAPSHOT_EVERY` | `250000` | Commands between snapshots (bounds replay at start-up) |
+
 ## 8. Latency and `/stats`
 
 ```json
