@@ -332,9 +332,12 @@ impl Rolling {
             self.index += 1;
         } else {
             // Idle for more than a whole window: the last window was empty.
+            // Skip whole windows only, so boundaries stay on the grid.
             self.last.reset();
-            self.started = now;
-            let windows = elapsed.as_nanos() / ROLLING_WINDOW.as_nanos();
+            let window = ROLLING_WINDOW.as_nanos();
+            let into = u64::try_from(elapsed.as_nanos() % window).expect("less than one window");
+            self.started = now - Duration::from_nanos(into);
+            let windows = elapsed.as_nanos() / window;
             self.index = self
                 .index
                 .saturating_add(u64::try_from(windows).unwrap_or(u64::MAX));
@@ -848,6 +851,20 @@ mod tests {
         assert_eq!(Stats::new().lab((2, 2)).window_index, 0);
         let lab = Stats::new().lab((2, 2));
         assert!(lab.started_ms > 1_600_000_000_000, "{}", lab.started_ms);
+    }
+
+    #[test]
+    fn rolling_window_keeps_boundaries_after_idle() {
+        let mut r = Rolling::new();
+        let t0 = r.started;
+        // Idle for two and a half windows: the window containing t0+25 s is
+        // [t0+20 s, t0+30 s), so t0+30 s starts the next one.
+        r.rotate(t0 + 2 * ROLLING_WINDOW + ROLLING_WINDOW / 2);
+        assert_eq!(r.last_index(), 2);
+        assert_eq!(r.started, t0 + 2 * ROLLING_WINDOW);
+        r.rotate(t0 + 3 * ROLLING_WINDOW);
+        assert_eq!(r.last_index(), 3);
+        assert_eq!(r.started, t0 + 3 * ROLLING_WINDOW);
     }
 
     #[test]
