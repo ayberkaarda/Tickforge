@@ -303,6 +303,63 @@ fn damage_that_is_not_a_torn_tail_is_an_error() {
 }
 
 #[test]
+fn newest_segment_damage_is_only_cut_when_it_looks_like_a_torn_write() {
+    let dir = temp_dir("newest");
+    let commands = stream(3_000);
+    run_journaled(&config(&dir, 1_000_000), &commands);
+    // Only the start snapshot (0) and the final one (3000) exist; drop the
+    // final one so the whole stream must be replayed from the segment.
+    let snaps = files(&dir, "snap-");
+    fs::remove_file(snaps.last().unwrap()).unwrap();
+    let segment = files(&dir, "seg-").last().unwrap().clone();
+    let good = fs::read(&segment).unwrap();
+
+    // A flipped byte early in the newest segment, with thousands of good
+    // records after it, is damage, not an interrupted write: refused, and
+    // the file is left untouched.
+    let mut bad = good.clone();
+    bad[32 + 300] ^= 0xff;
+    fs::write(&segment, &bad).unwrap();
+    let err = journal::recover::<DenseBook>(&dir, Limits::default()).expect_err("refused");
+    assert!(
+        err.to_string().contains("not an interrupted write"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(&segment).unwrap(),
+        bad,
+        "a refused recovery repaired"
+    );
+
+    // A zero-filled tail (a file extended but never written, as power loss
+    // can leave it) is an interrupted write: cut off.
+    let mut zeros = good.clone();
+    zeros.extend(std::iter::repeat_n(0u8, 4096));
+    fs::write(&segment, &zeros).unwrap();
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("zero tail");
+    assert_eq!(r.report.last_seq, 3_000);
+    assert_eq!(r.report.truncated_bytes, 4096);
+    assert_eq!(fs::read(&segment).unwrap(), good);
+}
+
+#[test]
+fn damaged_snapshots_are_removed_once_the_replay_passed_them() {
+    let dir = temp_dir("badsnap");
+    let commands = stream(2_000);
+    run_journaled(&config(&dir, 1_000_000), &commands);
+    let snaps = files(&dir, "snap-");
+    let newest = snaps.last().unwrap().clone();
+    let mut bytes = fs::read(&newest).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 1;
+    fs::write(&newest, &bytes).unwrap();
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("fallback");
+    assert_eq!(r.report.bad_snapshots, 1);
+    assert_eq!(r.report.last_seq, 2_000);
+    assert!(!newest.exists(), "damaged snapshot left behind");
+}
+
+#[test]
 fn missing_journal_or_empty_directory_starts_fresh() {
     let dir = temp_dir("fresh");
     let r = journal::recover::<DenseBook>(&dir.join("absent"), Limits::default()).unwrap();
