@@ -192,6 +192,10 @@ pub struct RecoveryReport {
     /// Older snapshots left alone and not counted as backups: unreadable, or
     /// written under other [`Limits`]. Recovery did not need them.
     pub unusable_snapshots: usize,
+    /// The directory held a journal but no usable order-id reservation file
+    /// (missing, damaged or unreadable): [`open`] then assumes the previous
+    /// run's loss bound was the larger of its own and the default one.
+    pub reservation_file_unusable: bool,
     /// Commands replayed after the snapshot.
     pub replayed: u64,
     /// Sequence number of the last command applied: the engine continues at
@@ -472,22 +476,25 @@ fn decode_snapshot(bytes: &[u8]) -> Option<Snapshot> {
 
 /// The last start's reservation and loss bound, `None` if there is no valid
 /// reservation file.
-fn read_ids(dir: &Path) -> io::Result<Option<(u64, u64)>> {
-    let bytes = match fs::read(dir.join(IDS_FILE)) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
+///
+/// The file is read with a bounded read; an over-long, damaged or unreadable
+/// file counts as missing (the snapshots and segments still recover, and
+/// [`open`] then assumes the larger default loss bound).
+fn read_ids(dir: &Path) -> Option<(u64, u64)> {
+    let mut bytes = Vec::with_capacity(33);
+    File::open(dir.join(IDS_FILE))
+        .and_then(|file| file.take(33).read_to_end(&mut bytes))
+        .ok()?;
     if bytes.len() != 32 {
-        return Ok(None);
+        return None;
     }
     let mut check = Fnv1a::new();
     check.write(&bytes[..24]);
     if check.finish().to_le_bytes() != bytes[24..] || bytes[..8] != IDS_MAGIC {
-        return Ok(None);
+        return None;
     }
     let mut r = Reader::new(&bytes[8..24]);
-    Ok(r.u64().zip(r.u64()))
+    r.u64().zip(r.u64())
 }
 
 /// Writes the reservation file atomically, like a snapshot.
@@ -802,9 +809,12 @@ struct Recovered<B> {
 fn recover_locked<B: Book>(dir: &Path, limits: Limits, repair: bool) -> io::Result<Recovered<B>> {
     let mut report = RecoveryReport::default();
     let listing = list(dir)?;
-    let ids = read_ids(dir)?;
-    let had_journal =
-        !listing.segments.is_empty() || !listing.snapshots.is_empty() || ids.is_some();
+    let ids = read_ids(dir);
+    let had_journal = !listing.segments.is_empty()
+        || !listing.snapshots.is_empty()
+        || ids.is_some()
+        || dir.join(IDS_FILE).exists();
+    report.reservation_file_unusable = had_journal && ids.is_none();
 
     let mut base: Option<(u64, B)> = None;
     let mut bad = Vec::new();
@@ -1165,8 +1175,11 @@ pub fn open<B: Book>(
     } = recover_locked::<B>(&config.dir, limits, true)?;
     let bound = config.max_lost_on_crash();
     if had_journal {
-        // The previous run may have used a larger ring than this one.
-        let skip = previous_bound.map_or(bound, |b| b.max(bound));
+        // The previous run may have used a larger ring than this one; if its
+        // bound is unknown, assume at least the default ring.
+        let previous =
+            previous_bound.unwrap_or_else(|| JournalConfig::new(&config.dir).max_lost_on_crash());
+        let skip = previous.max(bound);
         let report = &mut recovery.report;
         report.max_order_id = report
             .max_order_id

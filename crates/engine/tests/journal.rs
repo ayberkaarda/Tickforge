@@ -942,3 +942,37 @@ fn open_never_reserves_an_id_the_allocator_cannot_use() {
     let err = journal::open::<DenseBook>(&cfg, Limits::default()).expect_err("no usable id left");
     assert!(err.to_string().contains("order ids"), "{err}");
 }
+
+#[test]
+fn a_damaged_or_unreadable_reservation_file_falls_back_to_the_default_bound() {
+    let dir = temp_dir("idsfile");
+    let cfg = config(&dir, 1_000_000);
+    let lost = cfg.max_lost_on_crash();
+    let default_lost = JournalConfig::new(&*dir).max_lost_on_crash();
+    assert!(default_lost > lost);
+    let ids = dir.join(journal::IDS_FILE);
+    let mut floors = Vec::new();
+    for run in 0..3 {
+        if run == 2 {
+            // Over-long: damaged, whatever its first bytes say.
+            let mut bytes = fs::read(&ids).unwrap();
+            bytes.extend_from_slice(&[7; 100]);
+            fs::write(&ids, bytes).unwrap();
+        }
+        let (recovery, tap, writer) =
+            journal::open::<DenseBook>(&cfg, Limits::default()).expect("open");
+        floors.push(recovery.report.max_order_id);
+        assert_eq!(recovery.report.reservation_file_unusable, run == 2);
+        drop(tap);
+        writer.join().expect("journal writer");
+    }
+    // Without the previous run's bound, assume the default ring.
+    assert_eq!(floors, [0, lost, lost + default_lost]);
+
+    // An unreadable reservation file does not stop recovery.
+    fs::remove_file(&ids).unwrap();
+    fs::create_dir(&ids).unwrap();
+    let r = journal::recover::<DenseBook>(&dir, Limits::default()).expect("recover");
+    assert!(r.report.reservation_file_unusable);
+    fs::remove_dir(&ids).unwrap();
+}
