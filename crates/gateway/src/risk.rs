@@ -67,11 +67,11 @@ pub struct RiskConfig {
     /// and `price_band_bps`. With both `0` there is no band. Reject:
     /// `price_band`.
     pub price_band_ticks: i64,
-    /// How long in seconds an eligible trade can anchor the band without a
-    /// two-sided book. Zero disables the trade fallback.
+    /// How long in seconds an eligible trade can anchor the band.
+    /// Zero disables the trade anchor.
     pub reference_trade_ttl_s: u64,
-    /// Opening and fallback reference in ticks when neither a two-sided
-    /// mid nor a fresh eligible trade is available. Unset by default.
+    /// Opening and fallback anchor in ticks when no fresh eligible trade is
+    /// available. Unset by default.
     pub reference_price: Option<i64>,
     /// Largest long or short exposure of an account in lots (position plus
     /// open orders on the side that would grow it). Reject: `position_limit`.
@@ -258,12 +258,20 @@ impl Risk {
             .then_some(price)
     }
 
-    /// The two-sided mid (rounded down), else a fresh eligible trade, else
-    /// the configured opening price.
     fn reference(&self) -> Option<i64> {
-        self.mid()
-            .or_else(|| self.recent_trade(Instant::now()))
-            .or(self.config.reference_price)
+        self.reference_at(self.mid(), Instant::now())
+    }
+
+    /// Use the mid when present, bounded by the anchor's band. On a one-sided
+    /// or empty book, use the anchor directly.
+    fn reference_at(&self, mid: Option<i64>, now: Instant) -> Option<i64> {
+        let anchor = self.recent_trade(now).or(self.config.reference_price);
+        match (mid, anchor) {
+            (Some(mid), Some(anchor)) => Some(self.config.band(anchor).map_or(mid, |width| {
+                mid.clamp(anchor.saturating_sub(width), anchor.saturating_add(width))
+            })),
+            _ => mid.or(anchor),
+        }
     }
 
     /// Estimated sweep of a market order of `qty` on `side`: (cost in ticks x
@@ -502,16 +510,16 @@ impl Risk {
         self.book.set(side, price, qty);
     }
 
-    /// Only an in-band trade between distinct accounts can refresh the
-    /// fallback. Trade events precede the book delta for the filled level.
+    /// Only an in-band trade between distinct accounts on a two-sided book
+    /// can refresh the anchor. Trade events precede the filled level's delta.
     pub(crate) fn on_trade(&mut self, price: i64, same_account: bool) {
-        if !same_account
-            && self.config.reference_trade_ttl_s != 0
-            && self
-                .mid()
-                .is_some_and(|mid| !self.outside_band(Some(mid), price))
-        {
-            self.last_trade = Some((price, Instant::now()));
+        if same_account || self.config.reference_trade_ttl_s == 0 {
+            return;
+        }
+        let Some(mid) = self.mid() else { return };
+        let now = Instant::now();
+        if !self.outside_band(self.reference_at(Some(mid), now), price) {
+            self.last_trade = Some((price, now));
         }
     }
 
@@ -605,8 +613,8 @@ mod tests {
         r.on_level(Side::Sell, 103, 0);
         assert_eq!(r.reference(), Some(103), "one-sided book: last trade");
 
-        // Tick floor: 10% of 10 is 1, the floor is 2.
-        r.on_level(Side::Buy, 98, 0);
+        // With no anchor, test the tick floor at a low mid: 10% of 10 is 1.
+        let mut r = Risk::new(cfg());
         r.on_level(Side::Buy, 9, 1);
         r.on_level(Side::Sell, 11, 1);
         assert_eq!(r.reference(), Some(10));
@@ -659,6 +667,36 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn clamped_reference_follows_eligible_trades() {
+        let mut r = Risk::new(RiskConfig {
+            price_band_bps: 0,
+            price_band_ticks: 10,
+            reference_price: Some(100),
+            ..cfg()
+        });
+        r.on_level(Side::Buy, 115, 1);
+        r.on_level(Side::Sell, 125, 1);
+        // The raw mid of 120 would qualify this trade. The reference of 110 does not.
+        r.on_trade(125, false);
+        assert!(r.last_trade.is_none());
+        assert_eq!(r.reference(), Some(110));
+
+        r.on_level(Side::Sell, 125, 0);
+        r.on_level(Side::Sell, 150, 1);
+        // The bid is now outside the raw mid's band and inside the clamped band.
+        r.on_trade(115, false);
+        assert_eq!(r.last_trade.map(|(price, _)| price), Some(115));
+        assert_eq!(r.reference(), Some(125));
+        r.on_level(Side::Sell, 150, 0);
+        assert_eq!(r.reference(), Some(115));
+
+        r.on_level(Side::Buy, 115, 0);
+        r.on_level(Side::Buy, 90, 1);
+        r.on_level(Side::Sell, 100, 1);
+        assert_eq!(r.reference(), Some(105));
     }
 
     #[test]

@@ -170,10 +170,9 @@ impl Gateway {
     /// session reaper. Must be called inside a tokio runtime.
     ///
     /// # Errors
-    /// If a thread cannot be created.
+    /// If the gateway configuration is invalid or a thread cannot be created.
     pub fn start(config: GatewayConfig) -> io::Result<Self> {
         config
-            .risk
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let md = Arc::new(MarketData::new(config.md_buffer));
