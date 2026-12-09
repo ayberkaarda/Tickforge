@@ -31,12 +31,16 @@ esac
 exit 0
 FAKE
 # /stats reports the journal at FAKE_WRITTEN less FAKE_GROWTH (default 1) on
-# its first read and at FAKE_WRITTEN after that; /book is at FAKE_AFTER once the
-# gateway was killed and restarted, after failing FAKE_BOOK_FAILS times.
+# its first FAKE_STALE_READS reads (default 1) and at FAKE_WRITTEN after that;
+# /book is at FAKE_AFTER once the gateway was killed and restarted, after
+# failing FAKE_BOOK_FAILS times.
 cat >"$tmp/bin/curl" <<'FAKE'
 #!/usr/bin/env bash
-if [[ "${*: -1}" == */stats && "$FAKE_WRITTEN" =~ ^[0-9]+$ && ! -e "$FAKE_DIR/stats-read" ]]; then
-  touch "$FAKE_DIR/stats-read"
+if [[ "${*: -1}" == */stats && "$FAKE_WRITTEN" =~ ^[0-9]+$ ]]; then
+  n="$(cat "$FAKE_DIR/stats-reads" 2>/dev/null || echo 0)"
+  echo $((n + 1)) >"$FAKE_DIR/stats-reads"
+fi
+if [[ "${*: -1}" == */stats && "$FAKE_WRITTEN" =~ ^[0-9]+$ ]] && ((n < ${FAKE_STALE_READS:-1})); then
   FAKE_WRITTEN=$((FAKE_WRITTEN - ${FAKE_GROWTH:-1}))
   ((FAKE_WRITTEN >= 0)) || FAKE_WRITTEN=0
 fi
@@ -62,7 +66,7 @@ fails=0
 # engine sequence after it. Prints the exit status.
 scenario() {
   local written="$1" recovered="$2" after="$3" status=0
-  rm -f "$tmp/killed" "$tmp/book-calls" "$tmp/stats-read"
+  rm -f "$tmp/killed" "$tmp/book-calls" "$tmp/stats-reads"
   PATH="$tmp/bin:$PATH" FAKE_DIR="$tmp" FAKE_WRITTEN="$written" FAKE_RECOVERED="$recovered" \
     FAKE_AFTER="$after" FAKE_OLD="${FAKE_OLD:-999999}" \
     bash "$root/scripts/journal-crash.sh" >"$tmp/out.log" 2>&1 || status=$?
@@ -91,6 +95,7 @@ check "rejectsLossBeyondConfiguredBound" test "$(CRASH_LOSS_BOUND=16 scenario 10
 check "rejectsNoJournalProgressBeforeTheCrash" test "$(scenario 0 40 41)" -ne 0
 check "rejectsWrittenSeqThatDoesNotMoveBeforeTheKill" test "$(FAKE_GROWTH=0 scenario 100 100 101)" -ne 0
 check "  ...and did not kill the gateway" not_killed
+check "acceptsWrittenSeqThatGrowsAfterAnIdleMoment" test "$(FAKE_STALE_READS=6 scenario 100 100 101)" -eq 0
 check "rejectsGatewayWithoutJournalProgress" test "$(FAKE_NO_JOURNAL=1 scenario 100 100 101)" -ne 0
 check "ignoresRecoveryLineFromAnEarlierStart" test "$(FAKE_OLD=100 scenario 100 '' 101)" -ne 0
 check "rejectsEngineThatDoesNotMoveOn" test "$(scenario 100 100 100)" -ne 0
