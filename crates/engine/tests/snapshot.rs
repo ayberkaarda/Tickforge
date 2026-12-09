@@ -13,7 +13,11 @@ use engine::{
 };
 
 const SEED: u64 = 0x5a17_0000_0000_0001;
-const COMMANDS: usize = if cfg!(debug_assertions) { 3_000 } else { 60_000 };
+const COMMANDS: usize = if cfg!(debug_assertions) {
+    3_000
+} else {
+    60_000
+};
 
 fn narrow() -> DenseBook {
     DenseBook::with_config(
@@ -76,8 +80,16 @@ fn snapshot_restores_every_implementation_at_every_cut() {
         done = cut;
 
         let snap = baseline.resting_orders();
-        assert_eq!(dense.resting_orders(), snap, "dense lists orders differently");
-        assert_eq!(tight.resting_orders(), snap, "narrow dense lists orders differently");
+        assert_eq!(
+            dense.resting_orders(),
+            snap,
+            "dense lists orders differently"
+        );
+        assert_eq!(
+            tight.resting_orders(),
+            snap,
+            "narrow dense lists orders differently"
+        );
 
         let tail = &commands[cut..];
         check_restore::<BaselineBook, BaselineBook>("baseline->baseline", &baseline, tail);
@@ -97,7 +109,9 @@ fn resting_orders_are_in_priority_order() {
             Command::NewOrder {
                 id: OrderId(id),
                 side,
-                kind: OrderKind::Limit { price: Price(price) },
+                kind: OrderKind::Limit {
+                    price: Price(price),
+                },
                 qty: Qty(1),
                 account: engine::AccountId(0),
                 stp: StpMode::None,
