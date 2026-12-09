@@ -369,10 +369,11 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Owner, Response
         .and_then(|v| v.strip_prefix("Bearer "))
         .and_then(|token| state.rest_sessions.touch(token.trim()));
     owner
-        .map(|(id, account)| Owner {
+        .map(|(id, account, ended)| Owner {
             id,
             account,
             session: None,
+            ended,
         })
         .ok_or_else(|| {
             error_response(
@@ -712,4 +713,56 @@ fn upgrade_socket(
         .max_message_size(hard)
         .max_frame_size(hard)
         .on_upgrade(move |socket| ws::serve_socket(socket, state, enc, ip, slot, account))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::{OrderKind, Price, Qty, Side, StpMode};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    /// A REST order authenticated just before its session ended reaches the
+    /// bridge after `OwnerClosed`: it must not be left resting without an
+    /// owner that could cancel it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn order_of_an_ended_rest_session_never_rests() {
+        let gateway = Gateway::start(GatewayConfig::default()).unwrap();
+        let state = gateway.state().clone();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let account = state.accounts.ephemeral(state.next_session_id(), ip);
+        let token = state
+            .rest_sessions
+            .create(state.next_session_id(), ip, account.unwrap())
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        // `POST /orders` authenticated, then `DELETE /session` ran to the end
+        // before the order was queued for the bridge.
+        let owner = authenticate(&state, &headers).unwrap();
+        let ended = end_session(State(state.clone()), headers).await;
+        assert_eq!(ended.status(), StatusCode::NO_CONTENT);
+        let request = Request::New {
+            client_order_id: 1,
+            side: Side::Buy,
+            kind: OrderKind::Limit { price: Price(50) },
+            qty: Qty(1),
+            stp: StpMode::None,
+        };
+        let reject = ExecReport::rejected(None, 1, Reason::InvalidQty);
+        let _ = rest_round_trip(&state, owner, Ok(request), reject).await;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let resting = loop {
+            let snap = state.market_data().snapshot(usize::MAX);
+            let resting: i64 = snap.bids.iter().map(|l| l.qty).sum();
+            if resting > 0 || Instant::now() > deadline {
+                break resting;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(resting, 0, "an order without a live owner rests");
+        gateway.shutdown().await;
+    }
 }

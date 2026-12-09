@@ -64,6 +64,8 @@ pub(crate) struct Session {
     grace: Duration,
     /// Cancelled when the session must be closed (1008).
     pub kill: CancellationToken,
+    /// Cancelled once the socket has ended (see [`Owner::ended`]).
+    pub ended: CancellationToken,
 }
 
 impl Session {
@@ -81,6 +83,7 @@ impl Session {
             soft: soft.max(1),
             grace,
             kill: CancellationToken::new(),
+            ended: CancellationToken::new(),
         });
         (session, rx)
     }
@@ -141,6 +144,12 @@ pub(crate) struct Owner {
     /// `None` for REST: reports outside a REST request's own response are not
     /// delivered anywhere.
     pub session: Option<Arc<Session>>,
+    /// Cancelled when the owner ends, before the bridge is sent
+    /// [`BridgeMsg::OwnerClosed`]. A request authenticated earlier can still
+    /// reach the bridge after that message (a REST request racing
+    /// `DELETE /session` or expiry); the bridge refuses new orders and amends
+    /// from an ended owner, as nothing could cancel them any more.
+    pub ended: CancellationToken,
 }
 
 pub(crate) type RestReply = oneshot::Sender<Vec<ExecReport>>;
@@ -648,10 +657,15 @@ impl Bridge {
             reply,
             span,
         } = sub;
-        // Fail closed: once the journal cannot record commands, new orders
-        // and amends would be acknowledged and then forgotten by the next
-        // restart. Cancels still go through (they only reduce risk).
-        if !matches!(request, Request::Cancel { .. }) && self.journal_failed() {
+        // An ended owner's orders are being cancelled (`OwnerClosed` is
+        // queued behind this request or already handled); nothing could
+        // cancel what it adds now. Fail closed as well once the journal
+        // cannot record commands: new orders and amends would be acknowledged
+        // and then forgotten by the next restart. Cancels still go through
+        // (they only reduce risk).
+        if !matches!(request, Request::Cancel { .. })
+            && (owner.ended.is_cancelled() || self.journal_failed())
+        {
             let report = Self::local_reject(&request, Reason::ShuttingDown);
             reply_now(&self.stats, &owner, reply, report);
             return;

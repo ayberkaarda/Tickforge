@@ -6,6 +6,8 @@ use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio_util::sync::CancellationToken;
+
 use crate::accounts::AccountLease;
 
 #[derive(Debug)]
@@ -14,6 +16,8 @@ struct RestSession {
     last_used: Instant,
     ip: IpAddr,
     account: AccountLease,
+    /// Cancelled when the session ends (see `Owner::ended`).
+    ended: CancellationToken,
 }
 
 /// A REST session that ended (expired or deleted).
@@ -26,7 +30,9 @@ pub(crate) struct Ended {
 }
 
 impl RestSession {
-    fn ended(&self) -> Ended {
+    /// Marks the session ended, before its owner's orders are cancelled.
+    fn end(&self) -> Ended {
+        self.ended.cancel();
         Ended {
             owner: self.owner,
             account: self.account.id,
@@ -106,25 +112,27 @@ impl RestSessions {
                 last_used: Instant::now(),
                 ip,
                 account,
+                ended: CancellationToken::new(),
             },
         );
         Ok(token)
     }
 
-    /// The owner and account of a live token, refreshing its idle timer.
-    pub(crate) fn touch(&self, token: &str) -> Option<(u64, u64)> {
+    /// The owner, account and end signal of a live token, refreshing its
+    /// idle timer.
+    pub(crate) fn touch(&self, token: &str) -> Option<(u64, u64, CancellationToken)> {
         let mut map = self.lock();
         let s = map.get_mut(token)?;
         if s.last_used.elapsed() > self.idle {
             return None;
         }
         s.last_used = Instant::now();
-        Some((s.owner, s.account.id))
+        Some((s.owner, s.account.id, s.ended.clone()))
     }
 
     /// Ends a session.
     pub(crate) fn remove(&self, token: &str) -> Option<Ended> {
-        self.lock().remove(token).map(|s| s.ended())
+        self.lock().remove(token).map(|s| s.end())
     }
 
     /// Removes expired sessions.
@@ -133,7 +141,7 @@ impl RestSessions {
         self.lock().retain(|_, s| {
             let live = s.last_used.elapsed() <= self.idle;
             if !live {
-                gone.push(s.ended());
+                gone.push(s.end());
             }
             live
         });
@@ -168,13 +176,15 @@ mod tests {
             Err(CreateError::Full),
             "global cap"
         );
-        assert_eq!(s.touch(&a), Some((1, 11)));
+        let (owner, account, ended) = s.touch(&a).unwrap();
+        assert_eq!((owner, account), (1, 11));
         assert_eq!(s.touch("nope"), None);
         std::thread::sleep(Duration::from_millis(40));
         assert_eq!(s.touch(&a), None);
         let mut gone: Vec<u64> = s.expire().iter().map(|e| e.owner).collect();
         gone.sort_unstable();
         assert_eq!(gone, vec![1, 2, 4]);
-        assert_eq!(s.remove(&b), None);
+        assert!(ended.is_cancelled(), "expiry ends the session");
+        assert!(s.remove(&b).is_none());
     }
 }
