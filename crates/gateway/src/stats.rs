@@ -343,6 +343,13 @@ impl Rolling {
     }
 }
 
+/// Wall time in milliseconds since the Unix epoch.
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 fn new_histogram() -> Histogram<u64> {
     Histogram::new_with_bounds(1, Stats::MAX_NANOS, 3).expect("valid histogram bounds")
 }
@@ -394,6 +401,8 @@ pub struct Stats {
     pub(crate) md_subscribers: AtomicUsize,
     /// The input journal's progress, when the engine is journaled.
     journal: OnceLock<Arc<JournalStatus>>,
+    /// Wall time this process started counting, ms since the Unix epoch.
+    started_ms: u64,
 }
 
 impl Default for Stats {
@@ -433,6 +442,7 @@ impl Stats {
             connections: AtomicUsize::new(0),
             md_subscribers: AtomicUsize::new(0),
             journal: OnceLock::new(),
+            started_ms: unix_ms(),
         }
     }
 
@@ -561,9 +571,7 @@ impl Stats {
             let mut t = self.refresh();
             let p = percentiles(&t.second);
             t.second.reset();
-            let t_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let t_ms = unix_ms();
             LatencyPoint {
                 t_ms,
                 count: p.count,
@@ -614,6 +622,7 @@ impl Stats {
             window_s: ROLLING_WINDOW.as_secs(),
             window,
             window_index,
+            started_ms: self.started_ms,
             cumulative,
             series,
             rings: Rings {
@@ -837,6 +846,8 @@ mod tests {
         r.rotate(t0 + 10 * ROLLING_WINDOW);
         assert_eq!(r.last_index(), 10);
         assert_eq!(Stats::new().lab((2, 2)).window_index, 0);
+        let lab = Stats::new().lab((2, 2));
+        assert!(lab.started_ms > 1_600_000_000_000, "{}", lab.started_ms);
     }
 
     #[test]

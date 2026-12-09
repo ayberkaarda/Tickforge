@@ -523,8 +523,15 @@ pub struct LatencyLab {
     pub window: LatencyHistogram,
     /// Number of `window` since the gateway started (0 before the first
     /// window completed). Consecutive windows differ by 1; a larger step
-    /// means idle windows were skipped.
+    /// means idle windows were skipped. 0 from gateways that do not number
+    /// windows.
+    #[serde(default)]
     pub window_index: u64,
+    /// When this gateway process started, milliseconds since the Unix epoch:
+    /// window numbers only compare within one value. 0 from gateways that do
+    /// not report it.
+    #[serde(default)]
+    pub started_ms: u64,
     /// Every command since the gateway started.
     pub cumulative: LatencyHistogram,
     /// One point per second, oldest first, at most [`LATENCY_SERIES_LEN`].
@@ -571,6 +578,19 @@ pub struct StatsResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_lab_reads_a_response_without_window_numbers() {
+        let old = r#"{"buckets_per_octave":5,"window_s":10,
+            "window":{"count":0,"min_us":0.0,"mean_us":0.0,"buckets":[],"ladder":[]},
+            "cumulative":{"count":0,"min_us":0.0,"mean_us":0.0,"buckets":[],"ladder":[]},
+            "series":[],
+            "rings":{"inbound":{"capacity":2,"peak_1s":0,"high_water":0},
+                     "outbound":{"capacity":2,"peak_1s":0,"high_water":0}},
+            "orders_per_sec":0.0}"#;
+        let lab: LatencyLab = serde_json::from_str(old).expect("older /latency body");
+        assert_eq!((lab.window_index, lab.started_ms), (0, 0));
+    }
 
     #[test]
     fn reason_names_match_the_wire_and_the_index() {

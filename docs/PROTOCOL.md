@@ -581,8 +581,9 @@ terminal's Latency page.
   `ladder`.
 - `window_index` numbers `window` since the gateway started (0 until the
   first window completes). The next window has the next number; a jump of
-  more than 1 means idle windows went by unreported, and a smaller number
-  means the gateway restarted.
+  more than 1 means windows went by unreported. Numbers compare only within
+  one `started_ms` (when the gateway process started, ms since the Unix
+  epoch); a new value means the gateway restarted.
 - `buckets` lists only non-empty buckets. They are log2 spaced,
   `buckets_per_octave` (5) per doubling: bucket `index` holds latencies from
   `lo_us = 2^(index/5)` ns to `hi_us = 2^((index+1)/5)` ns.
